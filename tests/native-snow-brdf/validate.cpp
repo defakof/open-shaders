@@ -39,7 +39,7 @@ int main(){
    V h=unit({a*nh.x,a*nh.y,std::max(0.,nh.z)});
    V reflected=add(mul(h,2*dot(v,h)),mul(v,-1));
    if(reflected.z>0){
-     auto brdf=eval(reflected,v,1,r);
+     auto brdf=Evaluate(float(reflected.z),float(mu),float(h.z),float(dot(v,h)),float(reflected.x*v.x+reflected.y*v.y),1.0f,float(r));
      double pdf=Distribution(float(h.z),float(a))*G1(float(mu),float(a))/(4*mu);
      assert(std::isfinite(brdf.specular)&&brdf.specular>=0&&pdf>0);
      // Compute ratio using correlated Smith visibility; same as f*mu/pdf,
@@ -47,7 +47,9 @@ int main(){
      double t=reflected.z;
      double den=t*std::sqrt(a*a+(1-a*a)*mu*mu)+mu*std::sqrt(a*a+(1-a*a)*t*t);
      double weight=Fresnel(float(dot(v,h)))*2*mu*t/(den*G1(float(mu),float(a)));
-     spec+=weight/N;
+     double measured=brdf.specular*t/pdf;
+     assert(std::abs(measured-weight)<2e-5);
+     spec+=measured/N;
    }
    ++count;
   }

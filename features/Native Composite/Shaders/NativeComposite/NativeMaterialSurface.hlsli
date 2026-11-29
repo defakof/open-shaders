@@ -20,7 +20,9 @@
 #endif
 // Local evaluation metadata only; the published material is still 32 bytes.
 static const uint ProceduralIceEvaluated=1u, ProceduralIceDetailed=2u,
-    ProceduralIceIncompatible=4u, ProceduralSnowMaskMissing=8u, ProceduralSnowEvaluated=16u;
+    ProceduralIceIncompatible=4u, ProceduralSnowMaskMissing=8u, ProceduralSnowEvaluated=16u,
+    ProceduralProjectionRecordMissing=32u, ProceduralProjectionClassMismatch=64u,
+    ProceduralProjectionEvaluationFailed=128u, ProceduralTerrainOverlayUnavailable=256u;
 struct Sample { float4 color; float4 normal; float4 f0; float4 emission;
     uint proceduralFlags; float snowCoverage; };
 float3 SrgbToLinear(float3 v)
@@ -495,7 +497,10 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     result.normal = float4(normal,roughness);
     result.f0 = float4(f0,metallic);
     result.emission = float4(emission,saturate(packed.b));
-    if ((unsupportedRasterTechnique && !(proceduralSnow && raw.auxiliaryKind==2u)) ||
+    // Only ordinary authored projection can clear the generic auxiliary
+    // limitation. Tree/HD LOD still have unimplemented special appearance.
+    if ((unsupportedRasterTechnique && !(proceduralSnow && raw.auxiliaryKind==2u &&
+         ((raw.pixelDescriptor>>24u)&63u)==0u)) ||
         (triData.rasterLocal && (binding.flags & 512u)!=0u)) result.color.a = SurfaceFeatureLimited;
     // Model-space raster results remain feature-limited: legacy separate
     // specular maps and unsupported compressed model normals are not certified.

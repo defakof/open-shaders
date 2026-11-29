@@ -680,3 +680,18 @@ TEST_CASE("Representative FP32 publication is distinct from packed screen materi
 	REQUIRE(kPackedScreenSampleStride==32u);
 	REQUIRE(kPackedScreenSampleStride==kMaterialStride);
 }
+
+TEST_CASE("Special snow projector admission never retires ordinary appearance resources", "[dx12][materials][procedural]")
+{
+	using namespace NativePBR;
+	constexpr uint32_t snow=(1u<<15u)|(1u<<21u);
+	REQUIRE(IsSpecialSnowProjector(snow|(12u<<24u)));
+	REQUIRE(IsSpecialSnowProjector(snow|(15u<<24u)));
+	REQUIRE_FALSE(IsOrdinarySnowProjector(snow|(12u<<24u)));
+	REQUIRE_FALSE(IsOrdinarySnowProjector(snow|(15u<<24u)));
+	REQUIRE_FALSE(IsSpecialSnowProjector(snow|(15u<<24u)|4u));
+	REQUIRE_FALSE(IsSpecialSnowProjector(snow|(12u<<24u)|2u));
+	REQUIRE_FALSE(IsSpecialSnowProjector(snow|(14u<<24u)));
+	REQUIRE((kProjectedSnowStationaryCoordinates&kProjectedSnowPolicyMask)==0u);
+	REQUIRE((kProjectedSnowReducedDetail&kProjectedSnowPolicyMask)==0u);
+}

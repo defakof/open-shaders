@@ -241,6 +241,15 @@ private:
 		std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
 	};
 	std::vector<RasterMaterialCacheEntry> rasterMaterialCache;
+	// Render-thread-only, bounded placement witness. Compare to first
+	// observed transform (not just last frame) to detect gradual movement.
+	struct ProceduralPlacementWitness {
+		uint32_t reference=0;
+		uintptr_t material=0;
+		std::array<float,12> transform{};
+		bool moved=false;
+	};
+	std::unordered_map<uintptr_t,ProceduralPlacementWitness> proceduralPlacementWitnesses;
 	// Developer-only bounded collection. Snapshot pointers are weak and never
 	// retain engine or GPU resources. Serialize only on explicit export.
 	std::atomic<bool> collectMaterialDiscovery{false};

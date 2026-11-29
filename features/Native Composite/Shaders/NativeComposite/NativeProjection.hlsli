@@ -74,25 +74,29 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
     if (!all(isfinite(weights)) || dot(weights,1.0)<=0.0) return false;
     float3 worldMapped=normalize(mul(normal,worldToObject));
     float mask=NativeProjectionTriplanar(textures.w,(metadata.w>>6u)&3u,worldPosition,worldDx,worldDy,weights,params.z,noise,false).x;
-    float coverage=-params.x*mask+dot(worldMapped,normalize(direction))*vertexAlpha-params.w;
-    if (!isfinite(coverage)) return false;
-    // Only ordinary, explicitly snow-marked projected Lighting draws.
-    // A snow permutation alone never supplies coverage. Exclude techniques
-    // with different legacy projection equations until parity is established.
     uint descriptor=useRasterDirection?rasterDescriptor:metadata.y;
     uint technique=(descriptor>>24u)&63u;
+    bool special=technique==12u || technique==15u;
+    // Original Lighting projected UV equation: tree and HD object LOD
+    // use vertexAlpha=1; HD object LOD adds its original vertex correction.
+    // This is authored projector coverage, NOT environmental SnowCover.
+    if(special && !useRasterDirection) return false;
+    float coverage=-params.x*mask+dot(worldMapped,normalize(direction))*(special?1.0:vertexAlpha)-params.w;
+    if(technique==15u) coverage+=(-0.5+vertexAlpha)*2.5;
+    if (!isfinite(coverage)) return false;
     bool snowClassified=(descriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
-        (descriptor&(1u<<1u))==0u && (technique==0u || technique==1u || technique==2u);
+        (descriptor&(1u<<1u))==0u && (technique==0u || (special && (descriptor&4u)==0u));
     // Per-row CPU policy is authoritative for appearance residency. A row
     // whose textures were retired must never enter the texture path even
     // when another shader permutation uses a compile-time comparison switch.
     uint snowPolicy=metadata.w>>30u;
     if(snowPolicy!=0u) {
         uint rowDescriptor=metadata.y;
-        bool rowSnow=((rowDescriptor>>24u)&63u)==0u &&
+        uint rowTechnique=(rowDescriptor>>24u)&63u;
+        bool rowSnow=rowTechnique==technique &&
             (rowDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
             (rowDescriptor&(1u<<1u))==0u;
-        if(!rowSnow || !snowClassified) return false;
+        if(!rowSnow || !snowClassified || (special && snowPolicy==3u)) return false;
     }
     bool snowProjector=snowClassified && (snowPolicy!=0u?snowPolicy>=2u:NATIVE_PROCEDURAL_SNOW!=0);
     float weight=scales.w<=0.5 ? (coverage>0.0?1.0:0.0) : smoothstep(0.0,1.0,5.0*(0.1+coverage));
@@ -103,8 +107,12 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
         // Use world-space gradients and transform the resulting normal back
         // into the evaluator's normal space, including nonuniform scaling.
         NativeSnowSurface evaluated;
-        if (!NativeEvaluateSnowSurface(weight,worldPosition,worldN,
-            NativeProceduralFootprint(worldDx,worldDy),snowTint,true,evaluated)) return false;
+        // Keep authored world-space mask coordinates above. Only procedural
+        // appearance uses the independent stationarity and detail witness.
+        bool stationary=(metadata.w&(1u<<29u))!=0u;
+        bool fineGrain=(metadata.w&(1u<<28u))==0u;
+        if (!NativeEvaluateSnowSurface(weight,stationary?worldPosition:0.0.xxx,worldN,
+            stationary?NativeProceduralFootprint(worldDx,worldDy):0.0,snowTint,fineGrain,evaluated)) return false;
         if(weight>0.0) {
             float3 local=mul(evaluated.normal,objectToWorld);
             if(!all(isfinite(local)) || dot(local,local)<=1e-8) return false;

@@ -28,7 +28,7 @@ namespace DX12Native
 		static constexpr uint32_t kDiagnosticCounterCount = 9;
 		static_assert(kDiagnosticCounterStart == 29); // D02 shader counter offset, after unchanged specialized counters
 		static constexpr uint32_t kProceduralCounterStart = kDiagnosticCounterStart + kDiagnosticCounterCount;
-		static constexpr uint32_t kProceduralCounterCount = 6;
+		static constexpr uint32_t kProceduralCounterCount = 10;
 		static_assert(kProceduralCounterStart == 38);
 		static constexpr uint32_t kCounterCount = kProceduralCounterStart + kProceduralCounterCount;
 		static constexpr uint64_t kSpecializedCounterOffset = kCoverageCounterCount * sizeof(uint32_t);

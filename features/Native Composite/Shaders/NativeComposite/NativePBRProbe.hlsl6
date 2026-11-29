@@ -90,7 +90,7 @@ uint2 PackHalf4(float4 value)
     uint4 bits=f32tof16(clamp(value,-65504.0,65504.0));
     return uint2(bits.x | (bits.y<<16),bits.z | (bits.w<<16));
 }
-groupshared uint GroupCounts[27]; // 12 coverage, nine D02 outcomes, six procedural counters
+groupshared uint GroupCounts[31]; // 12 coverage, nine D02 outcomes, ten procedural counters
 
 // Non-opaque instances are marked in the TLAS; do not commit a candidate
 // without a resident alpha texture and an authoritative comparison function.
@@ -216,7 +216,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     bool terrainSnowReady=false;
     if(proceduralTerrain)
         terrainSnowReady=NativeEvaluateSnowSurface(1.0,worldPosition,raw.normal,
-            NativeProceduralFootprint(worldDx,worldDy),1.0.xxx,true,terrainSnow);
+            NativeProceduralFootprint(worldDx,worldDy),1.0.xxx,QualityMode!=kShadowQualityPerformance,terrainSnow);
     const bool disableVertexColors=RasterLandscapeRows.Load(address+40u)!=0u;
     const uint variation=RasterLandscapeRows.Load(address+44u);
     const float3 terrainTint=disableVertexColors ? 1.0.xxx : SrgbToLinear(raw.color.rgb);
@@ -350,8 +350,15 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         if (!sampled || !HasEvaluatedNativeBase(surface.color.a)) {
             result.color.a=SurfaceEvaluationFailed; return result;
         }
-        if (terrainRow!=0xffffffffu && (snowMask!=0u || (raw.pixelDescriptor&(1u<<21u))!=0u) && material.textures[0].x<NativeTextureIndexLimit)
-            snowAlpha+=saturate(NativeSurfaceTex(material.textures[0].x,raw.uv,material.properties.z,raw,MaterialMipBias).a)*weight;
+        if (terrainRow!=0xffffffffu && (snowMask!=0u || (raw.pixelDescriptor&(1u<<21u))!=0u)) {
+            bool alphaReady=false;
+            if(material.textures[0].x<NativeTextureIndexLimit) {
+                float alpha=NativeSurfaceTex(material.textures[0].x,raw.uv,material.properties.z,raw,MaterialMipBias).a;
+                alphaReady=isfinite(alpha);
+                if(alphaReady) snowAlpha+=saturate(alpha)*weight;
+            }
+            snowAlphaComplete=snowAlphaComplete&&alphaReady;
+        }
         blended.color.rgb+=surface.color.rgb*weight;
         blended.normal+=surface.normal*weight;
         blended.f0+=surface.f0*weight;
@@ -367,18 +374,31 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         blended.proceduralFlags|=ProceduralSnowEvaluated;
         blended.snowCoverage=saturate(proceduralWeight/used);
     }
+    // Original GetLandNormal applies only to legacy SNOW landscape,
+    // after the complete weighted diffuse alpha and mapped normal blend.
+    // Mark unavailable required inputs explicitly rather than classifying
+    // a silently omitted overlay as a successful authored evaluation.
+    bool legacyOverlay=(raw.pixelDescriptor&(1u<<21u))!=0u &&
+        (raw.pixelDescriptor&(1u<<3u))==0u && proceduralWeight<used;
+    if(legacyOverlay && terrainRow==0xffffffffu)
+        blended.proceduralFlags|=ProceduralTerrainOverlayUnavailable;
     if (terrainRow!=0xffffffffu) {
         const float4 snow=asfloat(ProjectionRecords.Load(int3(6,terrainRow,0)));
-        if ((raw.pixelDescriptor&(1u<<21u))!=0u && all(isfinite(snow)) &&
-            proceduralWeight<used && (snowAlphaComplete || snow.z==0.0) &&
-            snowAlpha/used*snow.z+(1.0-snow.z)>1e-5 && snow.w!=1.0 && snow.w>0.0 &&
-            row0.x<RasterBindingCount) {
-            Binding first=RasterMaterialBindings[row0.x];
-            if (first.materialIndex<RasterRecordCount) {
-                MaterialRecord mat=RasterMaterialRecords[first.materialIndex];
-                if (mat.textures[0].z<NativeTextureIndexLimit) {
+        if(legacyOverlay && (!all(isfinite(snow)) || (snow.z!=0.0 && !snowAlphaComplete)))
+            blended.proceduralFlags|=ProceduralTerrainOverlayUnavailable;
+        if (legacyOverlay && all(isfinite(snow)) &&
+            (snowAlphaComplete || snow.z==0.0) &&
+            snowAlpha/used*snow.z+(1.0-snow.z)>1e-5 && snow.w!=1.0) {
+            bool overlayReady=false;
+            if(row0.x<RasterBindingCount) {
+                Binding first=RasterMaterialBindings[row0.x];
+                if (first.materialIndex<RasterRecordCount) {
+                    MaterialRecord mat=RasterMaterialRecords[first.materialIndex];
+                    if (mat.textures[0].z<NativeTextureIndexLimit) {
                     RawRasterSurface tiled=raw; tiled.terrainVariation=false; tiled.dx*=snow.w; tiled.dy*=snow.w;
-                    float3 sn=(NativeSurfaceTex(mat.textures[0].z,raw.uv*snow.w,mat.properties.z,tiled,MaterialMipBias).xyz*2.0-1.0)*float3(-1,-1,1);
+                    float3 sn=NativeSurfaceTex(mat.textures[0].z,raw.uv*snow.w,mat.properties.z,tiled,MaterialMipBias).xyz*2.0-1.0;
+                    if((first.flags&256u)!=0u) sn.z=sqrt(saturate(1.0-dot(sn.xy,sn.xy)));
+                    sn*=float3(-1,-1,1);
                     float3 n=blended.normal.xyz;
                     float3 land=float3(dot(n,raw.tangent),dot(n,raw.bitangent),dot(n,raw.normal));
                     land.z+=1.0;
@@ -386,10 +406,15 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
                     float3 normal=combined.x*raw.tangent+combined.y*raw.bitangent+combined.z*raw.normal;
                     if (all(isfinite(normal)) && dot(normal,normal)>1e-8) {
                          float3 adjusted=lerp(blended.normal.xyz,normalize(normal),saturate(1.0-proceduralWeight/used));
-                         if(dot(adjusted,adjusted)>1e-8) blended.normal.xyz=normalize(adjusted);
+                         if(dot(adjusted,adjusted)>1e-8) {
+                             blended.normal.xyz=normalize(adjusted);
+                             overlayReady=true;
+                         }
                      }
+                    }
                 }
             }
+            if(!overlayReady) blended.proceduralFlags|=ProceduralTerrainOverlayUnavailable;
         }
         // Reconstruct the original terrain transition in local grid coordinates.
         // For a tilted object the original grid position cannot be recovered
@@ -959,20 +984,6 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     result=EvaluateMaterialTriangle(binding,material,tri,mapped.x,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
         identity,identity,ParallaxEnabled!=0u,false,ParallaxShadowEnabled!=0u,MaterialMipBias,
         projectionRow,worldPosition,noise,raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
-    // Missing required coverage input is diagnostic evidence, not an ownership gate.
-    bool ordinarySnow=raw.auxiliaryKind==2u &&
-        ((raw.pixelDescriptor>>24u)&63u)==0u &&
-        (raw.pixelDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
-        (raw.pixelDescriptor&(1u<<1u))==0u;
-    if(ordinarySnow) {
-        bool maskMissing=projectionRow==0xffffffffu;
-        if(!maskMissing) {
-            uint4 meta=ProjectionRecords.Load(int3(0,projectionRow,0));
-            uint4 roles=ProjectionRecords.Load(int3(7,projectionRow,0));
-            maskMissing=meta.z!=projectionRow || roles.w>=NativeProjectionTextureCapacity;
-        }
-        if(maskMissing) result.proceduralFlags|=ProceduralSnowMaskMissing;
-    }
     if (!rawUsed || result.color.a==SurfaceInvalidReceiver) {
         uint proceduralFailure=result.proceduralFlags&(ProceduralIceIncompatible|ProceduralSnowMaskMissing);
         result=(Sample)0; result.color.a=SurfaceEvaluationFailed;
@@ -1117,6 +1128,30 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         }
         result=EvaluateRasterLocal(visible,rasterMapped,delta,distance,origin+delta,dx,dy,
             Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        // Diagnose projection prerequisites even if upstream base material
+        // preparation failed. Keep record, class, mask and evaluation distinct.
+        uint technique=(visible.pixelDescriptor>>24u)&63u;
+        bool snowProjector=visible.auxiliaryKind==2u &&
+            (visible.pixelDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
+            (visible.pixelDescriptor&(1u<<1u))==0u && (technique==0u || technique==12u || technique==15u);
+        if(snowProjector) {
+            uint row=0xffffffffu;
+            if(ProjectionRowCount && visible.drawIdentity.x!=0u && visible.drawIdentity.x<=(HasRawInput&0x7fffffffu))
+                row=RasterProjectionLookup.Load((visible.drawIdentity.x-1u)*4u);
+            if(row>=ProjectionRowCount) result.proceduralFlags|=ProceduralProjectionRecordMissing;
+            else {
+                uint4 meta=ProjectionRecords.Load(int3(0,row,0));
+                uint4 roles=ProjectionRecords.Load(int3(7,row,0));
+                bool classOK=meta.z==row && !(meta.x>=0xfffffff9u && meta.x<=0xfffffffeu) &&
+                    ((meta.y>>24u)&63u)==technique &&
+                    (meta.y&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u));
+                if(!classOK) result.proceduralFlags|=ProceduralProjectionClassMismatch;
+                else if(roles.w>=NativeProjectionTextureCapacity) result.proceduralFlags|=ProceduralSnowMaskMissing;
+                else if((meta.w>>30u)>=2u && HasEvaluatedNativeBase(result.color.a) &&
+                    (result.proceduralFlags&ProceduralSnowEvaluated)==0u)
+                    result.proceduralFlags|=ProceduralProjectionEvaluationFailed;
+            }
+        }
         if (HasEvaluatedNativeBase(result.color.a)) {
             // Optional correspondence never revokes an otherwise valid material.
             if (rayRange && HasRasterRayMapping!=0u && rasterMapped.x<InstanceCount && rasterMapped.y<0x80000000u && visible.materialIndex!=0xffffffffu) {
@@ -1249,7 +1284,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
 void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     if (CollectStats != 0u) {
-        if (lane < 27) GroupCounts[lane]=0;
+        if (lane < 31) GroupCounts[lane]=0;
         GroupMemoryBarrierWithGroupSync();
     }
     const bool inBounds=all(id.xy<GridSize);
@@ -1311,6 +1346,10 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
             }
             if((result.proceduralFlags&ProceduralSnowMaskMissing)!=0u) InterlockedAdd(GroupCounts[25],1u);
             if((result.proceduralFlags&ProceduralIceIncompatible)!=0u) InterlockedAdd(GroupCounts[26],1u);
+            if((result.proceduralFlags&ProceduralProjectionRecordMissing)!=0u) InterlockedAdd(GroupCounts[27],1u);
+            if((result.proceduralFlags&ProceduralProjectionClassMismatch)!=0u) InterlockedAdd(GroupCounts[28],1u);
+            if((result.proceduralFlags&ProceduralProjectionEvaluationFailed)!=0u) InterlockedAdd(GroupCounts[29],1u);
+            if((result.proceduralFlags&ProceduralTerrainOverlayUnavailable)!=0u) InterlockedAdd(GroupCounts[30],1u);
         }
     }
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
@@ -1346,7 +1385,7 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
 #endif
     if (CollectStats != 0u) {
         GroupMemoryBarrierWithGroupSync();
-        if (lane < 27) {
+        if (lane < 31) {
             uint ignored;
             // Keep specialized counter words 12..28 unchanged.
             const uint word=lane<12u ? lane : 29u+lane-12u;

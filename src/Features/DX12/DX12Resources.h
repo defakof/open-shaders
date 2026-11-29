@@ -81,7 +81,7 @@ namespace DX12
 		bool discoveryIntrinsicOpaqueGeometry = false;
 		bool discoveryCollected = false, discoveryStationaryPlacement = false;
 		// Stationary placement evidence is independent of TLAS correspondence.
-		bool stationaryIceCoordinates = false;
+		bool stationaryIceCoordinates = false, stationarySnowCoordinates = false;
 		// Independently captured by accepted scene geometry, never by the raster witness.
 		bool secondaryOpaqueIceCandidate = false;
 		// Discovery-only provenance. Empty fields mean not acquired.

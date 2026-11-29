@@ -19,6 +19,7 @@
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSEffectShaderMaterial.h"
 #include "RE/N/NiSourceTexture.h"
+#include "RE/N/NiNode.h"
 #include "Features/FoliageLighting.h"
 #include "Features/SnowDeformation.h"
 #include "Features/LODBlending.h"
@@ -1222,6 +1223,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 		(!location->cell->IsExteriorCell() || location->worldspace))
 		draws.stamp.scope = location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
 	if (terrainSnapshotScope!=draws.stamp.scope) {
+		proceduralPlacementWitnesses.clear();
 		terrainSnapshotScope=draws.stamp.scope;
 		terrainSnapshotStart=0;
 	}
@@ -1535,7 +1537,8 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	// is empty, so toggling discovery reacquires already observed materials.
 	scalars.discoveryCollected=discovery;
 	scalars.discoveryIntrinsicOpaqueGeometry=discovery && intrinsicOpaque;
-	if (classifiedIce || discovery) {
+	const bool projected=(scalars.observedShaderFlags & static_cast<uint64_t>(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV))!=0u;
+	if (classifiedIce || projected || discovery) {
 		bool ancestryRead = false;
 		const auto* owner = Util::FindSceneOwner(&geometry,false,&ancestryRead);
 		const auto* ownerBase = owner && ancestryRead ? owner->data.objectReference : nullptr;
@@ -1547,10 +1550,34 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		for (uint32_t depth=0;node && depth<32u;++depth,node=node->parent)
 			if (node->GetControllers()!=nullptr) { uncontrolled=false; break; }
 		uncontrolled=uncontrolled && node==nullptr;
-		const bool stationary = uncontrolled && ownerBase && ownerBase->formType == RE::FormType::Static &&
+		const bool stationaryPlacement = uncontrolled && ownerBase && ownerBase->formType == RE::FormType::Static &&
 			!owner->IsDynamicForm() && !owner->IsActor() && !runtime.skinInstance &&
 			!geometry.AsDynamicTriShape() && geometry.GetControllers() == nullptr;
+		bool stationary=stationaryPlacement;
+		if (stationary && (classifiedIce || projected)) {
+			std::array<float,12> transform{};
+			for (uint32_t row=0;row<3u;++row)
+				for (uint32_t col=0;col<3u;++col) transform[row*4u+col]=geometry.world.rotate.entry[row][col]*geometry.world.scale;
+			transform[3]=geometry.world.translate.x; transform[7]=geometry.world.translate.y; transform[11]=geometry.world.translate.z;
+			const auto key=reinterpret_cast<uintptr_t>(&geometry);
+			auto found=proceduralPlacementWitnesses.find(key);
+			if(found==proceduralPlacementWitnesses.end() && proceduralPlacementWitnesses.size()<8192u)
+				found=proceduralPlacementWitnesses.try_emplace(key,ProceduralPlacementWitness{owner->GetFormID(),materialIdentity,transform,false}).first;
+			if(found==proceduralPlacementWitnesses.end()) stationary=false;
+			else {
+				auto& witness=found->second;
+				if(witness.reference!=owner->GetFormID() || witness.material!=materialIdentity)
+					witness={owner->GetFormID(),materialIdentity,transform,false};
+				for(uint32_t i=0;i<12u;++i) {
+					const float tolerance=(i%4u)==3u?0.01f:1e-5f;
+					if(!std::isfinite(transform[i]) || !std::isfinite(witness.transform[i]) ||
+						std::abs(transform[i]-witness.transform[i])>tolerance) witness.moved=true;
+				}
+				stationary=!witness.moved;
+			}
+		}
 		scalars.stationaryIceCoordinates = classifiedIce && stationary;
+		scalars.stationarySnowCoordinates = projected && stationary;
 		if (discovery) {
 			scalars.discoveryStationaryPlacement=stationary;
 			scalars.discoveryGeometryClass = runtime.skinInstance ? 3u : stationary ? 1u :
@@ -1978,10 +2005,11 @@ void DX12NativeScene::CaptureRasterProjectedDraw(uint32_t rasterDraw, uint32_t s
 	using Cache=SIE::ShaderCache;
 	using Flags=Cache::LightingShaderFlags;
 	const auto descriptor=state.currentPixelShader->id;
-	if (!(descriptor & static_cast<uint32_t>(Flags::ProjectedUV)) ||
-		Cache::GetLightingTechnique(descriptor)!=Cache::LightingShaderTechniques::None) return;
+	const bool ordinary=Cache::GetLightingTechnique(descriptor)==Cache::LightingShaderTechniques::None;
+	const bool special=NativePBR::IsSpecialSnowProjector(descriptor);
+	if (!(descriptor & static_cast<uint32_t>(Flags::ProjectedUV)) || (!ordinary && !special)) return;
 	const auto property=draws.projection.find(sceneInstance);
-	const bool secondary=sceneInstance!=UINT32_MAX && property!=draws.projection.end() &&
+	const bool secondary=ordinary && sceneInstance!=UINT32_MAX && property!=draws.projection.end() &&
 		property->second.ValidProjection() && !(descriptor & static_cast<uint32_t>(Flags::Skinned));
 	// Even a failed second observation invalidates secondary reuse.
 	if (secondary) {
@@ -2299,10 +2327,21 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			// Retire only the three appearance roles of the same ordinary
 			// snow projector whose coverage consumer is procedural. Keep
 			// authored mask, constants and all engine-owned views.
-			if (!terrain && NativePBR::IsOrdinarySnowProjector(observation.descriptor)) {
+			const bool ordinarySnow=NativePBR::IsOrdinarySnowProjector(observation.descriptor);
+			const bool specialSnow=NativePBR::IsSpecialSnowProjector(observation.descriptor);
+			if (!terrain && (ordinarySnow || specialSnow)) {
 				auto& input = inputs.back();
-				input.samplerModes = NativePBR::PackProjectedSnowPolicy(input.samplerModes, snowAppearance);
-				if (snowAppearance == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
+				// Special routes retain appearance resources regardless of selector.
+				const auto mode=specialSnow && snowAppearance==NativePBR::ProjectedSnowAppearance::ProceduralRetire?
+					NativePBR::ProjectedSnowAppearance::ProceduralRetain:snowAppearance;
+				input.samplerModes = NativePBR::PackProjectedSnowPolicy(input.samplerModes, mode);
+				const auto ordinal=draws.drawRecords[projectionDraw.rasterDraw-1u].materialOrdinal;
+				if (ordinal && ordinal<=draws.materialSources.size() && draws.materialSources[ordinal-1u] &&
+					draws.materialSources[ordinal-1u]->stationarySnowCoordinates)
+					input.samplerModes|=NativePBR::kProjectedSnowStationaryCoordinates;
+				if (fullRTQuality==DX12Native::kShadowQualityPerformance)
+					input.samplerModes|=NativePBR::kProjectedSnowReducedDetail;
+				if (ordinarySnow && mode == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
 					for (size_t role = 0; role < 3u; ++role) {
 						if (input.views[role]) ++input.retiredAppearanceRoles;
 						input.views[role] = nullptr;
@@ -2601,6 +2640,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 		globals::features::upscaling.nativeComposite.ResetShadowHistory();
 		fullNativeRasterDraws = {};
 		rasterMaterialCache = {};
+		proceduralPlacementWitnesses.clear();
 		rawInputCapture.Reset();
 		if (characterCasters) characterCasters->Reset();
 		ResetFullNativeEnvironment();
@@ -2651,6 +2691,7 @@ void DX12NativeScene::OnRuntimeDisabled()
 	globals::features::upscaling.nativeComposite.ResetShadowHistory();
 	fullNativeRasterDraws = {};
 		rasterMaterialCache = {};
+		proceduralPlacementWitnesses.clear();
 	ResetFullNativeEnvironment();
 	fullNativeDirect.reset();
 	if (globals::features::dx12Control.UsesExclusiveMaterials()) {

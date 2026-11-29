@@ -20,6 +20,18 @@ namespace NativePBR
 			(descriptor & (1u << 1u)) == 0u;
 	}
 
+	// Additional authored projector equations: TreeAnim and LODObjectHD.
+	// These are raster-only and retain appearance resources until validated.
+	inline constexpr bool IsSpecialSnowProjector(uint32_t descriptor)
+	{
+		const uint32_t technique=(descriptor>>24u)&63u;
+		return (technique==12u || technique==15u) &&
+			(descriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
+			!(descriptor&((1u<<1u)|(1u<<2u)|(1u<<18u)|(1u<<30u)|(1u<<31u)));
+	}
+	inline constexpr uint32_t kProjectedSnowStationaryCoordinates=1u<<29u;
+	inline constexpr uint32_t kProjectedSnowReducedDetail=1u<<28u;
+
 	// Mirrors the early raster consumer. No alpha, projected/base snow,
 	// skin, model-space normal, PBR, world map or fur auxiliary paths.
 	inline constexpr uint32_t kOpaqueIceExcludedPixelFlags =
