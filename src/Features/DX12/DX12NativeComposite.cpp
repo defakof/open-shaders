@@ -610,7 +610,7 @@ namespace DX12Native
 	{
 		const auto opaque = GetFullNativeFinalColor(engineFrame);
 		if (!device || !opaque || !opaque->color || !opaque->color->resource || !opaque->readyFence ||
-			!ValidProducerSignal(opaque->readyValue, opaque->readyFence->GetCompletedValue()) ||
+			!MaterialFrameContract::ValidProducerSignal(opaque->readyValue, opaque->readyFence->GetCompletedValue()) ||
 			opaque->width != width || opaque->height != height || opaque->applied) return {};
 		const auto desc = opaque->color->resource->GetDesc();
 		winrt::com_ptr<ID3D12Device> actual;
