@@ -211,6 +211,12 @@ private:
 		uint32_t draws = 0, candidates = 0, uniqueInstances = 0, ambiguous = 0, rejected = 0;
 		bool finalized = false, active = false, allWritersKnown = true;
 		uint32_t knownWriters = 0, unknownWriters = 0;
+		// D02: independent predicate counts; a draw can fail multiple tests.
+		bool diagnosticSample = false, diagnosticRT0Bypass = false, rt0Blend = false, rt0AlphaToCoverage = false;
+		uint32_t rt0WriteMask = 0, diagnosticDraws = 0, diagnosticAdmitted = 0, diagnosticBypassed = 0;
+		uint32_t rejectWriter = 0, rejectIdentityTargets = 0, rejectTargets = 0, rejectReplacement = 0, rejectDepth = 0;
+		uint32_t rejectOpaque = 0, rejectRT0Blend = 0, rejectRT0Mask = 0, rejectGeometry = 0, rejectTopology = 0, rejectRange = 0, rejectBounds = 0, admittedMissingMaterial = 0;
+		uint32_t geometryObservations = 0, geometryObservationRejected = 0, unknownClears = 0, unknownResets = 0;
 		bool targetsBound = false, identityTargetsBound = false, touchesVisibility = true, replacement = false, opaqueReplacement = false, depthTest = false;
 	};
 	ID3D11PixelShader* nativeInputPS = nullptr;

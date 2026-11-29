@@ -165,6 +165,14 @@ json NativePBR::FrameProducer::GetDiagnostics()
 		{ "coverageFrame", probe ? probe->stats.frame : 0u },
 		{ "sampledPixels", probe ? probe->stats.sampled : 0u }, { "evaluatedPixels", probe ? probe->stats.evaluated : 0u },
 		{ "baseOnlyPixels", probe ? probe->stats.baseOnly : 0u }, { "depthMismatchPixels", probe ? probe->stats.depthMismatch : 0u },
+		{ "invalidReceiverPixels", probe ? probe->stats.invalid : 0u }, { "noHitPixels", probe ? probe->stats.noHit : 0u },
+		{ "rawInputPixels", probe ? probe->stats.rawInputPixels : 0u }, { "rasterDerivedPixels", probe ? probe->stats.rasterDerivedPixels : 0u },
+		{ "primaryRayQueries", probe ? probe->stats.primaryRayQueries : 0u }, { "unresolvedUntracedPixels", probe ? probe->stats.unresolvedUntracedPixels : 0u },
+		{ "d02RasterValid", probe ? probe->stats.rasterRejections[0] : 0u }, { "d02NoDrawTable", probe ? probe->stats.rasterRejections[1] : 0u },
+		{ "d02ZeroIdentity", probe ? probe->stats.rasterRejections[2] : 0u }, { "d02DrawDecode", probe ? probe->stats.rasterRejections[3] : 0u },
+		{ "d02BasisFlags", probe ? probe->stats.rasterRejections[4] : 0u }, { "d02Participation", probe ? probe->stats.rasterRejections[5] : 0u },
+		{ "d02DepthDisagreement", probe ? probe->stats.rasterRejections[6] : 0u }, { "d02NonfiniteAttributes", probe ? probe->stats.rasterRejections[7] : 0u },
+		{ "d02DepthOrCameraRejected", probe ? probe->stats.rasterRejections[8] : 0u },
 		{ "missingMaterialPixels", probe ? probe->stats.missingMaterial : 0u }, { "unsupportedMaterialPixels", probe ? probe->stats.unsupportedMaterial : 0u },
 		{ "missingTexturePixels", probe ? probe->stats.missingTextures : 0u }, { "failure", probe ? probe->failure : "" } };
 }

@@ -80,7 +80,7 @@ uint2 PackHalf4(float4 value)
     uint4 bits=f32tof16(clamp(value,-65504.0,65504.0));
     return uint2(bits.x | (bits.y<<16),bits.z | (bits.w<<16));
 }
-groupshared uint GroupCounts[12];
+groupshared uint GroupCounts[21]; // first 12 coverage counters, then nine D02 visibility outcomes
 
 // Non-opaque instances are marked in the TLAS; do not commit a candidate
 // without a resident alpha texture and an authoritative comparison function.
@@ -954,10 +954,11 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     return result;
 }
 
-Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow, out bool rayIssued, out bool unresolvedUntraced NATIVE_SPECIALIZED_OUT)
+Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow, out bool rayIssued, out bool unresolvedUntraced, out uint rasterRejection NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
     rawUsed=false; rayIssued=false; unresolvedUntraced=false;
+    rasterRejection=8u; // invalid depth or camera reconstruction before raw visibility
     coat=(NativeCoatSample)0;
     shadow=(NativeParallaxShadowSample)0;
     hitIdentity = uint2(0xffffffffu, 0xffffffffu);
@@ -988,7 +989,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     // when the raster sidecar corroborates a concrete triangle and depth.
     const bool traced = NativeIsSampled(pixel, ViewSize, QualityMode, ProjectionFrame);
     uint2 rasterMapped;
-    RawRasterSurface visible=ReadRawVisibility(pixel,z,HasRawInput,rasterMapped);
+    RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection);
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
         if (visible.auxiliaryKind==2u) {
@@ -1136,7 +1137,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
 void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     if (CollectStats != 0u) {
-        if (lane < 12) GroupCounts[lane]=0;
+        if (lane < 21) GroupCounts[lane]=0;
         GroupMemoryBarrierWithGroupSync();
     }
     const bool inBounds=all(id.xy<GridSize);
@@ -1149,7 +1150,8 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
         NativeCoatSample coat;
         NativeParallaxShadowSample shadow;
         bool rawUsed, rayIssued, unresolvedUntraced;
-        Sample result=EvaluateScreen(id.xy, hitIdentity, rawUsed, coat, shadow, rayIssued, unresolvedUntraced NATIVE_SPECIALIZED_ARG);
+        uint rasterRejection;
+        Sample result=EvaluateScreen(id.xy, hitIdentity, rawUsed, coat, shadow, rayIssued, unresolvedUntraced, rasterRejection NATIVE_SPECIALIZED_ARG);
         uint ordinal = id.y*((GridSize.x+7u)&~7u)+id.x;
         uint offset=ordinal*NativeSurfaceStride;
         RayIdentity.Store2(ordinal*8u,hitIdentity);
@@ -1180,6 +1182,7 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
             result.color.a==SurfaceMissingTextures ? 7 : 4;
         if (CollectStats != 0u) {
             InterlockedAdd(GroupCounts[category],1u);
+            InterlockedAdd(GroupCounts[12u+rasterRejection],1u);
             if (rawUsed && HasEvaluatedNativeBase(result.color.a)) InterlockedAdd(GroupCounts[8],1u);
             if (rayIssued) InterlockedAdd(GroupCounts[9],1u);
             if (!rayIssued && rawUsed && HasEvaluatedNativeBase(result.color.a)) InterlockedAdd(GroupCounts[10],1u);
@@ -1219,9 +1222,11 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
 #endif
     if (CollectStats != 0u) {
         GroupMemoryBarrierWithGroupSync();
-        if (lane < 12) {
+        if (lane < 21) {
             uint ignored;
-            ProbeCounts.InterlockedAdd(lane*4,GroupCounts[lane],ignored);
+            // Keep specialized counter words 12..28 unchanged.
+            const uint word=lane<12u ? lane : 29u+lane-12u;
+            ProbeCounts.InterlockedAdd(word*4u,GroupCounts[lane],ignored);
         }
     }
 }

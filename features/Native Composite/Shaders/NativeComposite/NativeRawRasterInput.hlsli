@@ -20,25 +20,30 @@ float3 RawOct(uint v)
     }
     return normalize(n);
 }
-RawRasterSurface ReadRawVisibility(uint2 pixel, float depth, uint drawCount, out uint2 sceneIdentity)
+RawRasterSurface ReadRawVisibilityDiagnostic(uint2 pixel, float depth, uint drawCount, out uint2 sceneIdentity, out uint rejection)
 {
     RawRasterSurface result = (RawRasterSurface)0;
     sceneIdentity = uint2(0xffffffffu, 0xffffffffu);
+    rejection=1u;
     if (!drawCount) return result;
     uint4 a = RawRasterIdentityUV.Load(int3(pixel,0));
     uint address;
+    rejection=a.x==0u ? 2u : 3u;
     if (!DecodeRasterDraw(RawRasterDrawTable, drawCount, a.xy, address, sceneIdentity)) return result;
     result.drawIdentity=a.xy;
     uint4 drawIdentity=RawRasterDrawTable.Load4(address);
     result.geometryOrdinal=drawIdentity.y;
     result.materialOrdinal=drawIdentity.z;
     uint4 c = RawRasterBasisFlags.Load(int3(pixel,0));
+    rejection=4u;
     if ((c.w & 6u) != 6u) return result;
     // The pass certificate is supplied as a nonzero draw count. The witness
     // and final depth must agree with the integer visibility write.
+    rejection=5u;
     if (RawRasterParticipation.Load(int3(pixel,0)).z != 1.0) return result;
     uint4 b = RawRasterColorGradDepth.Load(int3(pixel,0));
     float rawDepth = asfloat(b.w);
+    rejection=6u;
     if (!isfinite(rawDepth) || !isfinite(depth) || abs(rawDepth-depth)>1e-6) return result;
     result.uv=asfloat(a.zw);
     result.dx=RawHalf2(b.y); result.dy=RawHalf2(b.z);
@@ -61,7 +66,13 @@ RawRasterSurface ReadRawVisibility(uint2 pixel, float depth, uint drawCount, out
     result.front=(c.w&1u)!=0u;
     result.valid=all(isfinite(result.uv)) && all(isfinite(result.dx)) && all(isfinite(result.dy)) &&
         all(isfinite(result.tangent)) && all(isfinite(result.bitangent)) && all(isfinite(result.normal));
+    rejection=result.valid ? 0u : 7u;
     return result;
+}
+RawRasterSurface ReadRawVisibility(uint2 pixel, float depth, uint drawCount, out uint2 sceneIdentity)
+{
+    uint ignored;
+    return ReadRawVisibilityDiagnostic(pixel,depth,drawCount,sceneIdentity,ignored);
 }
 RawRasterSurface ReadRawRaster(uint2 pixel, float depth, uint instance, uint primitive, uint drawCount)
 {

@@ -59,6 +59,7 @@ namespace
 {
 	// Session-only diagnostic switch. Never persisted or enabled outside developer mode.
 	std::atomic_bool diagnosticRasterBypass{false};
+	std::atomic_bool diagnosticRT0WriteMaskBypass{false};
 }
 
 void DX12NativeScene::DrawSettings()
@@ -111,7 +112,12 @@ void DX12NativeScene::DrawDevSettings()
 			diagnosticRasterBypass.store(bypass, std::memory_order_relaxed);
 			logger::warn("[D01] Raster certification bypass requested: {}", bypass);
 		}
-		ImGui::TextUnformatted("Temporary A/B test; uncertified pixels may be incorrect. Restart resets it.");
+		bool rt0Bypass = diagnosticRT0WriteMaskBypass.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("D02: ignore RT0 write mask (diagnostic)", &rt0Bypass)) {
+			diagnosticRT0WriteMaskBypass.store(rt0Bypass, std::memory_order_relaxed);
+			logger::warn("[D02] RT0 write-mask bypass requested: {}", rt0Bypass);
+		}
+		ImGui::TextUnformatted("Temporary A/B test; blending and depth checks remain active. Restart resets both.");
 		return;
 	}
 	if (!control.IsShadowOffloadMode() && !control.IsFullRTMode())
@@ -1043,6 +1049,8 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 	const auto grid = globals::features::dx12Resources.GetGrid();
 	draws.stamp.frame = frame;
 	draws.active = true;
+	draws.diagnosticSample = frame % 120u == 0u;
+	draws.diagnosticRT0Bypass = globals::state && globals::state->IsDeveloperMode() && diagnosticRT0WriteMaskBypass.load(std::memory_order_relaxed);
 	// Primary raster scope is the actual attached engine location, not the
 	// asynchronous streaming grid. A missing or old grid cannot establish
 	// secondary correspondence, but must not suppress original raster inputs.
@@ -1132,11 +1140,16 @@ void DX12NativeScene::ObserveNativeInputBlend(ID3D11BlendState* state, UINT samp
 	auto& draws = fullNativeRasterDraws;
 	if (!draws.active || draws.finalized) return;
 	draws.replacement = draws.opaqueReplacement = (sampleMask & 1u) != 0;
+	draws.rt0Blend = draws.rt0AlphaToCoverage = false;
+	draws.rt0WriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 	if (!state) return;
 	D3D11_BLEND_DESC desc{};
 	state->GetDesc(&desc);
 	draws.replacement &= !desc.AlphaToCoverageEnable;
 	const auto& color = desc.RenderTarget[0];
+	draws.rt0Blend = color.BlendEnable != FALSE;
+	draws.rt0AlphaToCoverage = desc.AlphaToCoverageEnable != FALSE;
+	draws.rt0WriteMask = color.RenderTargetWriteMask;
 	draws.opaqueReplacement = draws.replacement && !desc.AlphaToCoverageEnable && !color.BlendEnable && color.RenderTargetWriteMask == D3D11_COLOR_WRITE_ENABLE_ALL;
 	for (UINT i = 3; i < 8; ++i) {
 		const auto& rt = desc.RenderTarget[desc.IndependentBlendEnable ? i : 0];
@@ -1173,6 +1186,7 @@ void DX12NativeScene::ObserveNativeInputSourceViews(UINT start, UINT count, ID3D
 
 void DX12NativeScene::ResetNativeInputBindingState()
 {
+	if (fullNativeRasterDraws.active && !fullNativeRasterDraws.finalized && fullNativeRasterDraws.diagnosticSample) ++fullNativeRasterDraws.unknownResets;
 	InvalidateNativeInputVisibility();
 	nativeSourceSnapshot.reset();
 	nativeSourceViews={};
@@ -1194,9 +1208,9 @@ void DX12NativeScene::ObserveNativeInputClear(ID3D11View* view)
 	view->GetResource(resource.put());
 	auto& targets=globals::game::renderer->GetRuntimeData().renderTargets;
 	for (auto target : { ALBEDO, SPECULAR, REFLECTANCE, MASKS, MASKS2 })
-		if (resource.get()==Util::AsReal(targets[target].texture)) { InvalidateNativeInputVisibility(); return; }
+		if (resource.get()==Util::AsReal(targets[target].texture)) { if (fullNativeRasterDraws.diagnosticSample) ++fullNativeRasterDraws.unknownClears; InvalidateNativeInputVisibility(); return; }
 	const auto mainDepth=globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].texture;
-	if (resource.get()==Util::AsReal(mainDepth)) InvalidateNativeInputVisibility();
+	if (resource.get()==Util::AsReal(mainDepth)) { if (fullNativeRasterDraws.diagnosticSample) ++fullNativeRasterDraws.unknownClears; InvalidateNativeInputVisibility(); }
 }
 
 void DX12NativeScene::InvalidateNativeInputVisibility()
@@ -1359,11 +1373,14 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 {
 	using namespace DX12Native::MaterialFrameContract;
+	if (fullNativeRasterDraws.active && !fullNativeRasterDraws.finalized && fullNativeRasterDraws.diagnosticSample) ++fullNativeRasterDraws.geometryObservations;
 	if (!globals::deferred || !globals::deferred->deferredPass || !globals::game::graphicsState ||
 		!globals::state || globals::state->isMapMenuOpen || globals::features::dx12Resources.IsLoading() || globals::state->nativeFirstPersonDepth ||
 		(globals::state->permutationData.ExtraShaderDescriptor &
-			static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
+			static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections))) {
+		if (fullNativeRasterDraws.active && !fullNativeRasterDraws.finalized && fullNativeRasterDraws.diagnosticSample) ++fullNativeRasterDraws.geometryObservationRejected;
 		return;
+	}
 	const auto frame = globals::game::graphicsState->GetFrameCount();
 	auto& draws = fullNativeRasterDraws;
 	// Only known dynamic non-actor owners are admitted here. Actor attachments
@@ -1815,9 +1832,10 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	const bool coherent = localInvalidator && draws.targetsBound && draws.depthTest;
 	if (localInvalidator) ++draws.knownWriters;
 	else {
-		if (!draws.unknownWriters && draws.stamp.frame % 120u == 0u)
-			logger::warn("[D01] frame={} first unknown draw shader={} descriptor={:#x} writer={} identityTargets={} allTargets={} replacement={} depthTest={} indexed={} count={}",
-				draws.stamp.frame, state->currentShader ? uint32_t(state->currentShader->shaderType.get()) : UINT32_MAX, descriptor, writer, draws.identityTargetsBound, draws.targetsBound, draws.replacement, draws.depthTest, indexed, count);
+		if (draws.diagnosticSample && draws.unknownWriters == draws.unknownClears + draws.unknownResets)
+			logger::warn("[D02] frame={} first unknown draw shader={} shaderId={} descriptor={:#x} originalPSMatch={} writer={} identityTargets={} allTargets={} replacement={} depthTest={} rt0Blend={} rt0Mask={:#x} alphaToCoverage={} topology={} activeGeometry={} indexed={} count={}",
+				draws.stamp.frame, state->currentShader ? magic_enum::enum_name(state->currentShader->shaderType.get()) : std::string_view("none"), state->currentShader ? uint32_t(state->currentShader->shaderType.get()) : UINT32_MAX, descriptor,
+				bool(state->customPixelShader && nativeInputPS == Util::AsReal(state->customPixelShader->shader)), writer, draws.identityTargetsBound, draws.targetsBound, draws.replacement, draws.depthTest, draws.rt0Blend, draws.rt0WriteMask, draws.rt0AlphaToCoverage, uint32_t(nativeInputTopology), draws.activeGeometry, indexed, count);
 		InvalidateNativeInputVisibility();
 	}
 	// A recognized blended or unsupported writer still emits the zero
@@ -1835,14 +1853,34 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	// establish raster-local evidence, never exact scene correspondence.
 	const bool drawLocalFoliage = !draws.activeGeometry && state->currentShader &&
 		(state->currentShader->shaderType.get() == Type::Grass || state->currentShader->shaderType.get() == Type::DistantTree);
-	if (!coherent || !attributes || !draws.opaqueReplacement || (!draws.activeGeometry && !drawLocalFoliage) ||
-		(!strip && !list && !patch) || (!gpuCounted && (!directBound || !instances))) {
+	const bool geometryReady = draws.activeGeometry || drawLocalFoliage;
+	const bool topologyReady = strip || list || patch;
+	const bool rangeReady = gpuCounted || (directBound && instances);
+	// RT0 is not a material plane. Isolate only its write-mask predicate;
+	// genuine blend, alpha-to-coverage and all MRT/depth checks remain intact.
+	const bool maskBypassed = draws.diagnosticRT0Bypass && !draws.opaqueReplacement && draws.replacement &&
+		!draws.rt0Blend && !draws.rt0AlphaToCoverage && draws.rt0WriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
+	if (draws.diagnosticSample) {
+		++draws.diagnosticDraws;
+		draws.rejectWriter += !attributes;
+		draws.rejectIdentityTargets += !draws.identityTargetsBound;
+		draws.rejectTargets += !draws.targetsBound;
+		draws.rejectReplacement += !draws.replacement;
+		draws.rejectDepth += !draws.depthTest;
+		draws.rejectOpaque += !draws.opaqueReplacement;
+		draws.rejectRT0Blend += draws.rt0Blend;
+		draws.rejectRT0Mask += draws.rt0WriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
+		draws.rejectGeometry += !geometryReady;
+		draws.rejectTopology += !topologyReady;
+		draws.rejectRange += !rangeReady;
+	}
+	if (!coherent || !attributes || (!draws.opaqueReplacement && !maskBypassed) || !geometryReady || !topologyReady || !rangeReady) {
 		state->UpdatePermutationBuffer();
 		return;
 	}
 	// Partial ranges keep their own raster identity. Only an entire matched
 	// triangle list with an unshifted index binding maps to a TLAS ordinal.
-	const bool exact = !gpuCounted && list && indexed && instances == 1 && firstInstance == 0 &&
+	const bool exact = !maskBypassed && !gpuCounted && list && indexed && instances == 1 && firstInstance == 0 &&
 		draws.activeSceneInstance && start == 0 && base == 0 && nativeInputIndexOffset == 0 && nativeInputIndexElementBytes != 0 &&
 		NativePBR::InputOnly::WholeTriangleList(count, draws.activePrimitiveCount);
 	// GPU-generated arguments are not read back. Reserve a bounded
@@ -1852,10 +1890,17 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	if ((!instanceVarying && (instances != 1 || (gpuCounted && indexed))) ||
 		uint64_t(primitiveStride)*instanceLimit > uint64_t(UINT32_MAX)+1u ||
 		draws.nextRasterDraw >= UINT32_MAX/80u-1u) {
+		if (draws.diagnosticSample) ++draws.rejectBounds;
 		state->UpdatePermutationBuffer();
 		return;
 	}
 	const uint32_t encoded = uint32_t(draws.drawRecords.size()+1u);
+	if (maskBypassed) draws.allWritersKnown = false; // do not falsely certify experimental admission
+	if (draws.diagnosticSample) {
+		++draws.diagnosticAdmitted;
+		draws.diagnosticBypassed += maskBypassed;
+		draws.admittedMissingMaterial += !drawLocalFoliage && !draws.activeMaterial;
+	}
 	++draws.nextRasterDraw;
 	if (drawLocalFoliage) ++draws.draws;
 	data.nativeRasterInstance = encoded;
@@ -1963,6 +2008,8 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			logger::info("[D01] frame={} raster scope={} extent={}x{} draws={} rows={} known={} unknown={} published={} certified={} bypass={} failure={}",
 				draws.stamp.frame, draws.stamp.scope, world ? world->width : 0u, world ? world->height : 0u, draws.draws, draws.drawRecords.size(), draws.knownWriters, draws.unknownWriters,
 				bool(raw), raw && raw->evidence->winnerCertified, raw && raw->diagnosticBypass, rawInputCapture.Failure());
+			logger::info("[D02] frame={} drawCalls={} admitted={} bypassEnabled={} bypassAdmitted={} rejectWriter={} rejectIdentityTargets={} rejectAllTargets={} rejectMRTReplacement={} rejectDepth={} rejectOpaque={} rt0Blend={} rt0Mask={} rejectGeometry={} rejectTopology={} rejectRange={} rejectBounds={} admittedMissingMaterial={} geometryObservations={} geometryObservationRejected={} unknownClears={} unknownResets={}",
+				draws.stamp.frame, draws.diagnosticDraws, draws.diagnosticAdmitted, draws.diagnosticRT0Bypass, draws.diagnosticBypassed, draws.rejectWriter, draws.rejectIdentityTargets, draws.rejectTargets, draws.rejectReplacement, draws.rejectDepth, draws.rejectOpaque, draws.rejectRT0Blend, draws.rejectRT0Mask, draws.rejectGeometry, draws.rejectTopology, draws.rejectRange, draws.rejectBounds, draws.admittedMissingMaterial, draws.geometryObservations, draws.geometryObservationRejected, draws.unknownClears, draws.unknownResets);
 		}
 	}
 	// Primary projector rows are keyed by the original draw ordinal. A
