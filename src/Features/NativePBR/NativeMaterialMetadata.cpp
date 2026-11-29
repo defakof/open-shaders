@@ -10,7 +10,7 @@
 #include "RE/T/TESFile.h"
 #include "RE/N/NiIntegersExtraData.h"
 #include "RE/N/NiFloatsExtraData.h"
-#include "RE/N/NiPointer.h"
+#include "RE/N/NiSmartPointer.h"
 #include "Utils/StringUtils.h"
 
 #include <algorithm>
@@ -137,7 +137,7 @@ namespace NativePBR
 		struct TextureSource
 		{
 			// Retain the actual ref-counted conversion object, not its address.
-			RE::NiPointer<RE::BSShaderTextureSet> owner;
+			RE::NiPointer<RE::BSTextureSet> owner;
 			uint64_t identity = 0, revision = 0;
 			std::string signature, editorId;
 			uint32_t formID = 0, localFormID = 0;
@@ -326,7 +326,7 @@ namespace NativePBR
 		auto [it, inserted] = textureSources.try_emplace(converted);
 		auto& entry = it->second;
 		if (inserted) {
-			entry.owner = RE::NiPointer<RE::BSShaderTextureSet>{converted};
+			entry.owner = RE::NiPointer<RE::BSTextureSet>{converted};
 			entry.identity = ++nextTextureIdentity;
 		}
 		bool changed = false;
