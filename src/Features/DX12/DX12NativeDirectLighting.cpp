@@ -227,7 +227,7 @@ namespace DX12Native
 			}
 			slot->readyFence = completion; slot->readyValue = UINT64_MAX; slot->statsPending = false;
 			slot->root = root; slot->pipeline = pipeline;
-			slot->frame = material->frame; slot->quality = SanitizeRTQuality(quality); slot->material = std::move(material);
+			slot->frame = material->frame; slot->quality = SanitizeNativeQuality(quality); slot->material = std::move(material);
 			slot->timingSample=slot->frame%120u==0u && (slot->timing.heap || slot->timing.Initialize(device,backend.commandQueue.get()));
 			slot->characters = characters && characters->Submitted(slot->frame, slot->material->scope) ? std::move(characters) : nullptr;
 			slot->staticVisibilityAvailable = slot->material->HasSecondaryGeometry();

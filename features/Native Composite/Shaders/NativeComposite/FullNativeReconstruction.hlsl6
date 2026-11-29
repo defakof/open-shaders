@@ -175,6 +175,7 @@ float3 FilterSignal(uint2 pixel, uint contribution, float4 centerBase, float4 ce
     low = high = valid ? center.rgb : 0.0;
     // A traced but invalid receiver is not an intentionally missing sample.
     if (sampled && !valid) return 0.0;
+    if (!NativeSpatialEnabled(QualityMode)) return valid ? center.rgb : 0.0;
     uint2 centerDraw, centerScene;
     if (!ReadVisibleRaster(pixel,centerDraw,centerScene)) { valid = false; return 0.0; }
     if (valid && !ShadowFilterDirectSamples(QualityMode)) return center.rgb;
@@ -226,7 +227,7 @@ float3 FilterSignal(uint2 pixel, uint contribution, float4 centerBase, float4 ce
 bool HistorySurfaceMatches(uint2 p, float4 base, float4 normal, float depth, out uint2 oldPixel)
 {
     oldPixel = p;
-    if (HasHistory == 0u) return false;
+    if (HasHistory == 0u || !NativeTemporalEnabled(QualityMode)) return false;
     float2 velocity = HasMotion != 0u ? Motion.Load(int3(p,0)) : 0.0;
     if (!all(isfinite(velocity)) || any(abs(velocity) > 1.0)) return false;
     float2 oldPosition = float2(p) + 0.5 + velocity * float2(Size) + float2(JitterDeltaX, JitterDeltaY);
@@ -320,6 +321,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 indirectSpecular = FilterSignal(id.xy, ContributionIndirectSpecular, base, normal, depth, ispec, isLow, isHigh);
     float3 directTransmission = FilterSignal(id.xy, DirectTransmissionSignal, base, normal, depth, dt, dtLow, dtHigh);
     float3 indirectTransmission = FilterSignal(id.xy, IndirectTransmissionSignal, base, normal, depth, it, itLow, itHigh);
+    // Single-frame mode publishes the unblended current signals, never the accumulated result.
+    if (NativeSinglePreviousFrame(QualityMode)) {
+    HistorySignals.Store2(historyOffset, PackOpaqueRadiance(directDiffuse, dd ? ContributionDirectDiffuse : 0u));
+    HistorySignals.Store2(historyOffset + 8u, PackOpaqueRadiance(directSpecular, ds ? ContributionDirectSpecular : 0u));
+    HistorySignals.Store2(historyOffset + 16u, PackOpaqueRadiance(directTransmission, dt ? ContributionTransmission : 0u));
+    HistorySignals.Store2(historyOffset + 24u, PackOpaqueRadiance(indirectDiffuse, idiff ? ContributionIndirectDiffuse : 0u));
+    HistorySignals.Store2(historyOffset + 32u, PackOpaqueRadiance(indirectSpecular, ispec ? ContributionIndirectSpecular : 0u));
+    HistorySignals.Store2(historyOffset + 40u, PackOpaqueRadiance(indirectTransmission, it ? ContributionTransmission : 0u));
+    }
     uint2 oldPixel;
     if (HistorySurfaceMatches(id.xy, base, normal, depth, oldPixel)) {
         const uint oldOffset = (oldPixel.y * Size.x + oldPixel.x) * NativeHistoryStride;
@@ -353,12 +363,14 @@ void main(uint3 id : SV_DispatchThreadID)
         indirectTransmission = AccumulateStationary(indirectTransmission, it ? ContributionTransmission : 0u, oldOffset + 40u, itLow, itHigh);
         }
     }
+    if (NativeTemporalEnabled(QualityMode) && !NativeSinglePreviousFrame(QualityMode)) {
     HistorySignals.Store2(historyOffset, PackOpaqueRadiance(directDiffuse, dd ? ContributionDirectDiffuse : 0u));
     HistorySignals.Store2(historyOffset + 8u, PackOpaqueRadiance(directSpecular, ds ? ContributionDirectSpecular : 0u));
     HistorySignals.Store2(historyOffset + 16u, PackOpaqueRadiance(directTransmission, dt ? ContributionTransmission : 0u));
     HistorySignals.Store2(historyOffset + 24u, PackOpaqueRadiance(indirectDiffuse, idiff ? ContributionIndirectDiffuse : 0u));
     HistorySignals.Store2(historyOffset + 32u, PackOpaqueRadiance(indirectSpecular, ispec ? ContributionIndirectSpecular : 0u));
     HistorySignals.Store2(historyOffset + 40u, PackOpaqueRadiance(indirectTransmission, it ? ContributionTransmission : 0u));
+    }
     // Material emission does not require a ray match or a lighting producer.
     const float3 emission = ReadMaterial(id.xy, 24u).rgb;
     const bool emissionValid = (Available & ContributionEmission) != 0u && all(isfinite(emission));

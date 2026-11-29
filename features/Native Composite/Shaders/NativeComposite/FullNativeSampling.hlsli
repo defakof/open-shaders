@@ -7,7 +7,7 @@
 uint2 NativeSamplePixel(uint2 packed, uint2 size, uint quality, uint frame)
 {
     uint2 logicalSize = uint2(ShadowLogicalExtent(size.x, quality), ShadowLogicalExtent(size.y, quality));
-    uint2 logical = uint2(ShadowLogicalX(packed.x, packed.y, frame & 1u), packed.y);
+    uint2 logical = uint2(NativeCheckerboard(quality) ? ShadowLogicalX(packed.x, packed.y, frame & 1u) : packed.x, packed.y);
     if (any(logical >= logicalSize)) return size;
     return uint2(ShadowRenderCoordinate(logical.x, size.x, quality), ShadowRenderCoordinate(logical.y, size.y, quality));
 }

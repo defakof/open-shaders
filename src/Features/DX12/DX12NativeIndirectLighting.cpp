@@ -240,7 +240,7 @@ namespace DX12Native
         const uint32_t width = material->width, height = material->height;
         const RasterIdentityStamp stamp{material->frame, material->scope, material->geometryRevision, material->materialRevision};
         if (!ssrDirect || ssrDirect->material != material || ssrDirect->frame != material->frame ||
-            ssrDirect->quality != SanitizeRTQuality(quality) || ssrDirect->width != width || ssrDirect->height != height ||
+            ssrDirect->quality != SanitizeNativeQuality(quality) || ssrDirect->width != width || ssrDirect->height != height ||
             !ssrDirect->lights || ssrDirect->lightCount > DX12::kMaxPreparedLights ||
             !ssrDirect->samples || !ValidLayout(width,height,ssrDirect->rowPitch,kLightingStride) ||
             ssrDirect->samples->GetDesc().Width < uint64_t(ssrDirect->rowPitch)*height ||
@@ -310,7 +310,7 @@ namespace DX12Native
             const bool hasSecondary = slot->material->HasSecondaryGeometry();
             slot->screenSpaceReflections = hasSecondary && bool(slot->ssrDirect) && (available & IndirectSpecular);
             if (!hasSecondary) slot->ssrDirect.reset();
-            slot->frame = slot->material->frame; slot->quality = SanitizeRTQuality(quality); slot->available = available;
+            slot->frame = slot->material->frame; slot->quality = SanitizeNativeQuality(quality); slot->available = available;
             slot->timingPending=false;
             if(slot->frame%120u==0u && !slot->timingReadback) {
                 try {

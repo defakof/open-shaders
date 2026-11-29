@@ -131,7 +131,7 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
 
     // Independent weighted reservoirs bound shadow queries to two in Quality
     // and one in Performance, while considering every selected native light.
-    uint sampleCount=quality==kShadowQualityPerformance?1u:2u;
+    uint sampleCount=ShadowPerformanceSampling(quality)?1u:2u;
     SecondaryLight selected[2];
     selected[0]=(SecondaryLight)0;selected[1]=(SecondaryLight)0;
     float total=0.0;

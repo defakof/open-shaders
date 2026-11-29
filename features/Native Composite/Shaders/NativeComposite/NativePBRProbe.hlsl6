@@ -216,7 +216,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     bool terrainSnowReady=false;
     if(proceduralTerrain)
         terrainSnowReady=NativeEvaluateSnowSurface(1.0,worldPosition,raw.normal,
-            NativeProceduralFootprint(worldDx,worldDy),1.0.xxx,QualityMode!=kShadowQualityPerformance,terrainSnow);
+            NativeProceduralFootprint(worldDx,worldDy),1.0.xxx,!ShadowPerformanceSampling(QualityMode),terrainSnow);
     const bool disableVertexColors=RasterLandscapeRows.Load(address+40u)!=0u;
     const uint variation=RasterLandscapeRows.Load(address+44u);
     const float3 terrainTint=disableVertexColors ? 1.0.xxx : SrgbToLinear(raw.color.rgb);

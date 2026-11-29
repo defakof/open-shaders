@@ -137,7 +137,8 @@ namespace DX12Native
 		};
 		if (!matches(direct)) direct.reset();
 		if (!matches(indirect)) indirect.reset();
-		const uint32_t quality = direct ? direct->quality : (indirect ? indirect->quality : kShadowQualityQuality);
+		const uint32_t quality = material->quality;
+		if (direct && direct->quality != quality) direct.reset();
 		if (indirect && indirect->quality != quality) indirect.reset();
 		const uint32_t available = (direct ? DirectLightingFrame::available : 0u) | (indirect ? indirect->available : 0u) |
 			uint32_t(Emission);
@@ -168,7 +169,7 @@ namespace DX12Native
 			(material->raster->motionValid || sameCamera(history->material->raster->camera, material->raster->camera));
 		const bool experimentalHistory = (material->rawRasterEvidence && material->rawRasterEvidence->diagnosticBypass) ||
 			(oldEvidence && oldEvidence->diagnosticBypass);
-		const bool historyValid = history && history->material && history->readyFence && history->quality == quality &&
+		const bool historyValid = NativeTemporalEnabled(quality) && history && history->material && history->readyFence && history->quality == quality &&
 			(gates & DiagnosticGates::DefaultMask) == (oldGates & DiagnosticGates::DefaultMask) &&
 			stamp.CanReuse(history->historyIdentity) &&
 			!experimentalHistory && // D14: diagnostic raster evidence never admits radiance history.
@@ -178,6 +179,12 @@ namespace DX12Native
 			history->material->rasterMaterialRevision == material->rasterMaterialRevision &&
 			material->raster->jitter.valid && history->material->raster->jitter.valid &&
 			(material->raster->motionValid || sameCamera(history->material->raster->camera, material->raster->camera));
+		if (material->frame % 120u == 0u || (gates & DiagnosticGates::TraceMask))
+			logger::info("[NativeQuality] frame={} preset={} internal={}x{} trace={}x{} checkerboard={} spatial={} radius={} temporal={} blend={} singlePrevious={} historyAccepted={}",
+				material->frame, quality, material->width, material->height,
+				ShadowPhysicalWidth(ShadowLogicalExtent(material->width, quality), quality), ShadowLogicalExtent(material->height, quality),
+				NativeCheckerboard(quality), NativeSpatialEnabled(quality), ShadowReconstructionRadius(quality), NativeTemporalEnabled(quality),
+				ShadowTemporalFrames(quality), NativeSinglePreviousFrame(quality), historyValid);
 		if(gates & DiagnosticGates::TraceMask)
 			logger::info("[D13] frame={} historyAccepted={} comparison={} diagnostic={} predecessor={} sceneMatch={} rasterRevisionMatch={} stampMatch={} reset={}",
 				material->frame,historyValid,compare,experimentalHistory,history?history->frame:UINT32_MAX,
@@ -269,7 +276,7 @@ namespace DX12Native
 			slot->historyIdentity = stamp;
 			slot->quality = quality;
 			slot->historyInput = std::move(history);
-			slot->reconstruction = historyValid ? ReconstructionState::Temporal : ReconstructionState::Spatial;
+			slot->reconstruction = historyValid ? ReconstructionState::Temporal : (NativeSpatialEnabled(quality) ? ReconstructionState::Spatial : ReconstructionState::Raw);
 			slot->root = root;
 			slot->pipeline = pipeline;
 			slot->readyFence = completion;

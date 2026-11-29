@@ -181,6 +181,11 @@ void main(uint3 id:SV_DispatchThreadID)
     Result[p]=0;
     float3 world,direction;
     if(!Receiver(p,world,direction))return;
+    if (!NativeSpatialEnabled(Quality)) {
+        float4 current=Sparse[p];
+        Result[p]=NativeTemporalEnabled(Quality)?Accumulate(current,world,current.rgb,current.rgb):current;
+        return;
+    }
     bool direct=NativeIsSampled(p,OutputSize,Quality,Frame)&&!ShadowFilterDirectSamples(Quality);
     int radius=int(ShadowReconstructionRadius(Quality));
     float4 sum=0;float total=0;bool dynamicHit=false;

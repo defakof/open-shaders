@@ -44,7 +44,7 @@ struct DX12NativeScene final : OverlayFeature
 	bool CasterInTlas(RE::BSGeometry& geometry) const;
 	void AuditCasterCoverage(RE::BSGeometry& geometry) const;
 	bool WantsExactShadowOrigins() const { return frameExactShadowLights.load(std::memory_order_relaxed); }
-	uint32_t GetFullNativeQuality(uint32_t frame) const { return fullNativeQualityFrame == frame ? fullNativeFrameQuality : DX12Native::SanitizeRTQuality(fullRTQuality); }
+	uint32_t GetFullNativeQuality(uint32_t frame) const { return fullNativeQualityFrame == frame ? fullNativeFrameQuality : DX12Native::SanitizeNativeQuality(fullNativeQuality); }
 	uint32_t GetLightObservationFrames() const { return lightObservationFrames.load(std::memory_order_relaxed); }
 	DX12Native::NativeLightSettings GetFullNativeLightSettings() const
 	{
@@ -284,13 +284,14 @@ private:
 	std::atomic<bool> debugRTLights{ false };
 	bool WantsLightPreview(DX12::SCMNativeMode mode) const;
 	uint32_t fullRTQuality = DX12Native::kShadowQualityQuality;
+	uint32_t fullNativeQuality = DX12Native::kNativeQualityMedium;
 	uint32_t characterUpdateInterval = 1u;
 	uint32_t fullNativeQualityFrame = UINT32_MAX, fullNativeFrameQuality = DX12Native::kShadowQualityQuality;
 	uint32_t FullNativeFrameQuality(uint32_t frame)
 	{
 		if (fullNativeQualityFrame != frame) {
 			fullNativeQualityFrame = frame;
-			fullNativeFrameQuality = DX12Native::SanitizeRTQuality(fullRTQuality);
+			fullNativeFrameQuality = DX12Native::SanitizeNativeQuality(fullNativeQuality);
 		}
 		return fullNativeFrameQuality;
 	}

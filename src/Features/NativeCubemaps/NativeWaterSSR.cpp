@@ -158,7 +158,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
     if (!GraphicsBackend::CheckNativeDeviceHealth(backend.d3d12Device.get(), backend.d3d11Device.get())) return;
     if (active || !expected || world.width<2 || !world.height || !globals::d3d::context) return;
     if(!direct || direct->frame!=world.engineFrame || direct->width!=world.width || direct->height!=world.height ||
-        direct->quality!=SanitizeRTQuality(quality) || !direct->material || !direct->lights || direct->lightCount>DX12::kMaxPreparedLights ||
+        direct->quality!=SanitizeNativeQuality(quality) || !direct->material || !direct->lights || direct->lightCount>DX12::kMaxPreparedLights ||
         !direct->material->IsCoherent(world.engineFrame,world.width,world.height) || !direct->readyFence ||
         !ValidProducerSignal(direct->readyValue,direct->readyFence->GetCompletedValue())){++rejected;return;}
     const auto& material=*direct->material;
@@ -170,7 +170,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
     const auto characters=direct->characters;
     const auto& scene=*material.scene;
     const auto& evaluation=*scene.materialEvaluation;
-    quality=SanitizeRTQuality(quality);
+    quality=SanitizeNativeQuality(quality);
     CS_GPU_PASS("NativeCubemaps::WaterSSR");
     auto* context=backend.d3d11Context.get();
     if(!context) return;
@@ -267,14 +267,15 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         const Policy::WaterHistoryIdentity identity{world.engineFrame,world.pluginFrame,world.width,world.height,ow,oh,
             material.scope,quality,uint32_t(encoding),world.cameraIdentity,material.geometryRevision,material.materialRevision,
             slot->environment?slot->environment->stamp.epoch:0u,sky?sky->revision:0u,emitterRadius,world.resetHistory};
-        const auto previous=latest && identity.CanReuse(latest->historyIdentity) &&
+        const auto previous=NativeTemporalEnabled(quality) && latest && identity.CanReuse(latest->historyIdentity) &&
             GpuFenceRetired(outputFence.fence12.get(),latest->ready) &&
             GpuFenceRetired(consumedFence.fence12.get(),latest->consumed) ? latest : nullptr;
         slot->historyInput=previous;slot->historyIdentity=identity;
         slot->viewProjection=world.camera.CameraViewProj;slot->positionAdjust=world.camera.CameraPosAdjust;
         view(previous?previous->raw->resource.get():nullptr,DXGI_FORMAT_R32_FLOAT,kHistoryOffset);
         view(previous?previous->mask->resource.get():nullptr,DXGI_FORMAT_R32_FLOAT,kHistoryOffset+1);
-        view(previous?previous->result->resource.get():nullptr,DXGI_FORMAT_R16G16B16A16_FLOAT,kHistoryOffset+2);
+        auto* previousSignal = previous ? (NativeSinglePreviousFrame(quality) ? previous->sparse->resource.get() : previous->result->resource.get()) : nullptr;
+        view(previousSignal,DXGI_FORMAT_R16G16B16A16_FLOAT,kHistoryOffset+2);
         auto* opaqueDepth=material.raster->depth->resource.get();
         view(opaqueDepth,DXGI_FORMAT_R32_FLOAT,3);
         view(nullptr,DXGI_FORMAT_R16G16B16A16_UNORM,4);
@@ -298,7 +299,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         Transition(cmd,slot->result->resource.get(),common,write);
         Transition(cmd,slot->sparse->resource.get(),common,write);
         Transition(cmd,opaqueDepth,common,read);
-        if(previous){Transition(cmd,previous->raw->resource.get(),common,read);Transition(cmd,previous->mask->resource.get(),common,read);Transition(cmd,previous->result->resource.get(),common,read);}
+        if(previous){Transition(cmd,previous->raw->resource.get(),common,read);Transition(cmd,previous->mask->resource.get(),common,read);Transition(cmd,previousSignal,common,read);}
         ID3D12DescriptorHeap* heaps[]{slot->descriptors.get()};cmd->SetDescriptorHeaps(1,heaps);cmd->SetComputeRootSignature(root.get());
         cmd->SetComputeRootDescriptorTable(0,slot->descriptors->GetGPUDescriptorHandleForHeapStart());
         const Constants constants{world.camera.CameraProj,world.camera.CameraProjInverse,world.camera.CameraViewInverse,world.camera.CameraView,
@@ -342,7 +343,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         Transition(cmd,slot->result->resource.get(),write,common);
         Transition(cmd,slot->sparse->resource.get(),write,common);
         Transition(cmd,opaqueDepth,read,common);
-        if(previous){Transition(cmd,previous->raw->resource.get(),read,common);Transition(cmd,previous->mask->resource.get(),read,common);Transition(cmd,previous->result->resource.get(),read,common);}
+        if(previous){Transition(cmd,previous->raw->resource.get(),read,common);Transition(cmd,previous->mask->resource.get(),read,common);Transition(cmd,previousSignal,read,common);}
         DX::ThrowIfFailed(cmd->Close());
         // Capture only engine water coverage and native-depth values.
         const CaptureConstants cap{world.width,world.height,scale.x,scale.y};

@@ -342,6 +342,7 @@ namespace DX12Native
 			std::shared_ptr<const ProjectedInputFrame> projection;
 			winrt::com_ptr<ID3D12Resource> projectionLookup;
 			uint32_t abiVersion=MaterialFrameContract::kMaterialAbiVersion, sampleStride=kSampleStride, rowPitch=0;
+			uint32_t quality = kNativeQualityMedium;
 			static constexpr D3D12_RESOURCE_STATES publishedState = D3D12_RESOURCE_STATE_COMMON;
 			MaterialFrameContract::SurfaceCorrespondence correspondence = MaterialFrameContract::SurfaceCorrespondence::DepthOnly;
 			winrt::com_ptr<ID3D12Fence> producerFence;
@@ -786,7 +787,7 @@ namespace DX12Native
 					transformScene = slot->scene;
 				}
 				slot->transforms = transformTable;
-				slot->frame=frame; slot->width=gridWidth; slot->height=gridHeight; slot->fullResolution=fullResolution; slot->sampleQuality=SanitizeRTQuality(quality); slot->collectStats=collectStats; slot->fence=fence; slot->root=root; slot->pipeline=pipeline;
+				slot->frame=frame; slot->width=gridWidth; slot->height=gridHeight; slot->fullResolution=fullResolution; slot->sampleQuality=SanitizeNativeQuality(quality); slot->collectStats=collectStats; slot->fence=fence; slot->root=root; slot->pipeline=pipeline;
 				slot->output=reusableOutput;
 				slot->counters=Eval::Buffer(device,kCounterBytes,D3D12_HEAP_TYPE_DEFAULT,
 					D3D12_RESOURCE_STATE_COPY_DEST,
@@ -798,7 +799,7 @@ namespace DX12Native
 				}
 				slot->camera=Eval::Buffer(device,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
 				const Camera constants{slot->raster->camera.CameraProjInverse,slot->raster->camera.CameraViewInverse,
-					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,parallaxEnabled ? 1u : 0u,parallaxWarpFixEnabled ? 1u : 0u,shadowPlane ? 1u : 0u,std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeRTQuality(quality), transformCount,
+					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,parallaxEnabled ? 1u : 0u,parallaxWarpFixEnabled ? 1u : 0u,shadowPlane ? 1u : 0u,std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
 					slot->rasterEvaluation ? slot->rasterEvaluation->instanceCount : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->recordCount : 0u, evaluation.recordCount,
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
@@ -992,7 +993,7 @@ namespace DX12Native
 					materialFrame->descriptors=pending->descriptors;
 					materialFrame->producerValue=value; materialFrame->geometryRevision=pending->geometryRevision;
 					materialFrame->materialRevision=seed ? seed->revision : 0;
-					materialFrame->frame=frame; materialFrame->scope=pending->scope;
+					materialFrame->frame=frame; materialFrame->scope=pending->scope; materialFrame->quality=pending->sampleQuality;
 					materialFrame->width=gridWidth; materialFrame->height=gridHeight; materialFrame->rowPitch=pitchPixels*kSampleStride;
 					published=std::move(materialFrame);
 					if (trace || frame % 120u == 0u) logger::info("[D01] frame={} NativePBR submitted fence={} coherent={} bypass={}", frame, value, bool(GetMaterialFrame(frame)), pending->rawInputs && pending->rawInputs->diagnosticBypass);

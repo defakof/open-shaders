@@ -67,16 +67,25 @@ void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
 	if (control.IsFullRTMode() || control.UsesExclusiveMaterials()) {
-		const char* qualities[]{ T("menu.dx12.scene.rt_quality", "Quality"), T("menu.dx12.scene.rt_performance", "Performance") };
-		int quality = fullRTQuality == DX12Native::kShadowQualityPerformance ? 1 : 0;
-		if (ImGui::Combo(control.UsesExclusiveMaterials() ? "Ray query quality" : T("menu.dx12.scene.shadow_quality", "Shadow quality"), &quality, qualities, int(std::size(qualities))))
-			fullRTQuality = quality == 0 ? DX12Native::kShadowQualityQuality : DX12Native::kShadowQualityPerformance;
 		if (control.UsesExclusiveMaterials()) {
+			constexpr uint32_t ids[]{ DX12Native::kNativeQualityRaw, DX12Native::kNativeQualityQuality, DX12Native::kNativeQualityMedium, DX12Native::kNativeQualityPerformance };
+			const char* qualities[]{ "Raw", T("menu.dx12.scene.rt_quality", "Quality"), "Medium", T("menu.dx12.scene.rt_performance", "Performance") };
+			int quality = 2;
+			for (int i = 0; i < int(std::size(ids)); ++i)
+				if (ids[i] == fullNativeQuality) quality = i;
+			if (ImGui::Combo("Ray query quality", &quality, qualities, int(std::size(qualities))))
+				fullNativeQuality = ids[quality];
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Raw: full resolution, no reconstruction. Quality: full resolution, one previous frame. Medium: checkerboard, default. Performance: reduced checkerboard with Medium reconstruction.");
 			bool alternate = characterUpdateInterval == 2u;
 			if (ImGui::Checkbox("Update characters every second frame", &alternate))
 				characterUpdateInterval = alternate ? 2u : 1u;
 			return;
 		}
+		const char* qualities[]{ T("menu.dx12.scene.rt_quality", "Quality"), T("menu.dx12.scene.rt_performance", "Performance") };
+		int quality = fullRTQuality == DX12Native::kShadowQualityPerformance ? 1 : 0;
+		if (ImGui::Combo(T("menu.dx12.scene.shadow_quality", "Shadow quality"), &quality, qualities, int(std::size(qualities))))
+			fullRTQuality = quality == 0 ? DX12Native::kShadowQualityQuality : DX12Native::kShadowQualityPerformance;
 		bool outdoor = outdoorFullRT.load(std::memory_order_relaxed);
 		if (ImGui::Checkbox(T("menu.dx12.scene.outdoor_shadow_offloading", "Enable outdoor shadow offloading (DX12 only)"), &outdoor))
 			outdoorFullRT.store(outdoor, std::memory_order_relaxed);
@@ -240,6 +249,7 @@ void DX12NativeScene::LoadSettings(json& input)
 	outdoorFullRT = profile.value("OutdoorShadowOffloading", false);
 	debugRTLights.store(profile.value("DebugNativeLights", false), std::memory_order_relaxed);
 	fullRTQuality = DX12Native::SanitizeRTQuality(profile.value("ShadowQualityMode", DX12Native::kShadowQualityQuality));
+	fullNativeQuality = DX12Native::SanitizeNativeQuality(input.value("FullNativeQualityMode", fullRTQuality));
 	characterUpdateInterval = std::clamp(input.value("CharacterUpdateInterval", 1u), 1u, 2u);
 	uint32_t unify = profile.value("RuntimeUnificationRadius", DX12Native::kDefaultRuntimeUnificationRadius);
 	uint32_t exclude = profile.value("PreparedExclusionRadius", DX12Native::kDefaultPreparedExclusionRadius);
@@ -262,6 +272,7 @@ void DX12NativeScene::SaveSettings(json& output)
 	output = { { "OutdoorShadowOffloading", outdoorShadowOffloading.load(std::memory_order_relaxed) },
 		{ "DebugNativeLights", debugOffloadLights.load(std::memory_order_relaxed) },
 		{ "CharacterUpdateInterval", characterUpdateInterval },
+		{ "FullNativeQualityMode", fullNativeQuality },
 		{ "FullRT", { { "OutdoorShadowOffloading", outdoorFullRT.load(std::memory_order_relaxed) }, { "ShadowQualityMode", fullRTQuality },
 						{ "DebugNativeLights", debugRTLights.load(std::memory_order_relaxed) },
 						{ "RuntimeUnificationRadius", runtimeUnificationRadius.load(std::memory_order_relaxed) },
@@ -277,6 +288,7 @@ void DX12NativeScene::RestoreDefaultSettings()
 	debugOffloadLights.store(false, std::memory_order_relaxed);
 	debugRTLights.store(false, std::memory_order_relaxed);
 	fullRTQuality = DX12Native::kShadowQualityQuality;
+	fullNativeQuality = DX12Native::kNativeQualityMedium;
 	characterUpdateInterval = 1u;
 	runtimeUnificationRadius.store(DX12Native::kDefaultRuntimeUnificationRadius, std::memory_order_relaxed);
 	preparedExclusionRadius.store(DX12Native::kDefaultPreparedExclusionRadius, std::memory_order_relaxed);
@@ -2339,7 +2351,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 				if (ordinal && ordinal<=draws.materialSources.size() && draws.materialSources[ordinal-1u] &&
 					draws.materialSources[ordinal-1u]->stationarySnowCoordinates)
 					input.samplerModes|=NativePBR::kProjectedSnowStationaryCoordinates;
-				if (fullRTQuality==DX12Native::kShadowQualityPerformance)
+				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
 					input.samplerModes|=NativePBR::kProjectedSnowReducedDetail;
 				if (ordinarySnow && mode == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
 					for (size_t role = 0; role < 3u; ++role) {
