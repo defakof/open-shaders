@@ -1,4 +1,5 @@
 #include "DX12FullNativeReconstruction.h"
+#include "DX12NativeDiagnosticGates.h"
 #include "DX12Control.h"
 #include "Globals.h"
 #include <bit>
@@ -156,18 +157,34 @@ namespace DX12Native
 		const auto gates = material->rawRasterEvidence ? material->rawRasterEvidence->diagnosticGates : 0u;
 		const auto oldEvidence = history && history->material ? history->material->rawRasterEvidence : nullptr;
 		const auto oldGates = oldEvidence ? oldEvidence->diagnosticGates : 0u;
+		// Diagnostic comparison uses a separately qualified predecessor, not
+		// permission to reuse its radiance. No extra retained frame or GPU wait.
+		const bool compare = (gates & DiagnosticGates::TemporalView) && history && history->material &&
+			history->readyFence && ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) &&
+			!stamp.reset && stamp.frame - history->frame == 1u && stamp.pluginFrame - history->historyIdentity.pluginFrame == 1u &&
+			stamp.scope == history->material->scope && material->width == history->width && material->height == history->height &&
+			history->material->IsCoherent(history->frame, history->width, history->height) &&
+			material->raster->jitter.valid && history->material->raster->jitter.valid &&
+			(material->raster->motionValid || sameCamera(history->material->raster->camera, material->raster->camera));
 		const bool experimentalHistory = (material->rawRasterEvidence && material->rawRasterEvidence->diagnosticBypass) ||
-			(oldEvidence && oldEvidence->diagnosticBypass) || ((gates | oldGates) & DiagnosticGates::PixelMask);
-		if (!history || !history->material || !history->readyFence || history->quality != quality ||
-			gates != oldGates || !stamp.CanReuse(history->historyIdentity, gates) ||
-			(experimentalHistory && !DiagnosticGates::Enabled(gates, DiagnosticGates::DiagnosticHistory)) ||
-			!ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) ||
-			!history->material->IsCoherent(history->frame, history->width, history->height) ||
-			(!DiagnosticGates::Enabled(gates, DiagnosticGates::ScenePointerHistory) && history->material->scene != material->scene) ||
-			(!DiagnosticGates::Enabled(gates, DiagnosticGates::RasterMaterialHistory) && history->material->rasterMaterialRevision != material->rasterMaterialRevision) ||
-			!material->raster->jitter.valid || !history->material->raster->jitter.valid ||
-			(!material->raster->motionValid && !sameCamera(history->material->raster->camera, material->raster->camera)))
-			history.reset();
+			(oldEvidence && oldEvidence->diagnosticBypass);
+		const bool historyValid = history && history->material && history->readyFence && history->quality == quality &&
+			(gates & DiagnosticGates::DefaultMask) == (oldGates & DiagnosticGates::DefaultMask) &&
+			stamp.CanReuse(history->historyIdentity) &&
+			(!experimentalHistory || DiagnosticGates::Enabled(gates, DiagnosticGates::DiagnosticHistory)) &&
+			ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) &&
+			history->material->IsCoherent(history->frame, history->width, history->height) &&
+			history->material->scene == material->scene &&
+			history->material->rasterMaterialRevision == material->rasterMaterialRevision &&
+			material->raster->jitter.valid && history->material->raster->jitter.valid &&
+			(material->raster->motionValid || sameCamera(history->material->raster->camera, material->raster->camera));
+		if(gates & DiagnosticGates::TraceMask)
+			logger::info("[D13] frame={} historyAccepted={} comparison={} diagnostic={} predecessor={} sceneMatch={} rasterRevisionMatch={} stampMatch={} reset={}",
+				material->frame,historyValid,compare,experimentalHistory,history?history->frame:UINT32_MAX,
+				history&&history->material&&history->material->scene==material->scene,
+				history&&history->material&&history->material->rasterMaterialRevision==material->rasterMaterialRevision,
+				history&&stamp.CanReuse(history->historyIdentity),stamp.reset);
+		if (!historyValid && !compare) history.reset();
 
 		std::shared_ptr<FullNativeReconstructionFrame>* selected = nullptr;
 		bool submitted = false;
@@ -252,7 +269,7 @@ namespace DX12Native
 			slot->historyIdentity = stamp;
 			slot->quality = quality;
 			slot->historyInput = std::move(history);
-			slot->reconstruction = slot->historyInput ? ReconstructionState::Temporal : ReconstructionState::Spatial;
+			slot->reconstruction = historyValid ? ReconstructionState::Temporal : ReconstructionState::Spatial;
 			slot->root = root;
 			slot->pipeline = pipeline;
 			slot->readyFence = completion;
@@ -314,13 +331,13 @@ namespace DX12Native
 			cmd->SetComputeRoot32BitConstants(18,4,specializedConstants,0);
 			const uint32_t constants[]{ slot->width, slot->height, slot->material->rowPitch,
 				slot->direct ? slot->direct->rowPitch : 0u, slot->indirect ? slot->indirect->rowPitch : 0u, available,
-				previous ? previous->material->rowPitch : 0u, previous ? 1u : 0u,
+				previous ? previous->material->rowPitch : 0u, historyValid ? 1u : 0u,
 				slot->material->rayIdentityRowPitch, previous ? previous->material->rayIdentityRowPitch : 0u, evidence ? evidence->ConsumerDrawCount({slot->frame,slot->material->scope,slot->material->scene ? slot->material->scene->geometryRevision : 0u,slot->material->scene ? slot->material->materialRevision : 0u}) : 0u,
 				(evidence && evidence->AllowsRasterEvaluation()) ? 1u : 0u, slot->completeLightingCoverage ? 1u : 0u,
 				slot->direct ? DirectLightingFrame::available : 0u, slot->indirect ? slot->indirect->available : 0u, quality, slot->frame,
 				motion ? 1u : 0u, std::bit_cast<uint32_t>(jitterDelta.x), std::bit_cast<uint32_t>(jitterDelta.y),
-				previous && stamp.CanReuseIndirect(previous->historyIdentity, gates) ? 1u : 0u,
-				previous && stamp.SameEnvironmentContent(previous->historyIdentity, gates) ? 1u : 0u, gates };
+				historyValid && previous && stamp.CanReuseIndirect(previous->historyIdentity) ? 1u : 0u,
+				historyValid && previous && stamp.SameEnvironmentContent(previous->historyIdentity) ? 1u : 0u, gates | (compare ? (1u << 19) : 0u) };
 			cmd->SetComputeRoot32BitConstants(5, 23, constants, 0);
 			const D3D12_RESOURCE_BARRIER begin[]{
 				CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),

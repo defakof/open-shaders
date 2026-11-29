@@ -1,27 +1,13 @@
-# Full Native positive-validity diagnostics (D02 checkpoint)
+# D13 — Native visibility and material stability diagnostics
 
-Developer mode / DX12 / Dev. Every checkbox ON treats the named logical predicate as positive; OFF restores the original check. Session-only. D01 and D02 default ON; new switches default OFF. The engine-frame mask is latched once at the first camera/raster observation, then retained in raw publication and supplied to NativePBR and reconstruction. No composition, forward rendering or upscaler execution-route migration. No legacy fallback.
+On the D02 composition checkpoint. DX12 > Dev retains D01, D02 and D11a, all ON by default in developer mode. Other experimental overrides have been removed from runtime and menu. No new admission changes. D11a permits CPU-side diagnostic history, not an override of shader-level correspondence.
 
-| Switch | Override |
-| --- | --- |
-| D01 | Global winner admission, never certification |
-| D02 | RT0 full mask, not blending or material writes |
-| D03 | All eight targets, still require slots 3–7 and main depth |
-| D04 | Previous camera mismatch, only finite matrices; reset temporal history |
-| D05 | CPU geometry observation for recognized writers; raster-local only, material may still be unavailable |
-| D06 | Raw/final depth numerical agreement; finite depth still required |
-| D07 | Participation witness value |
-| D08 | Basis presence flags; finite attributes still required |
-| D09 | Cubemap streaming grid; prefer real attached engine scope |
-| D11a | Diagnostic-history rejection |
-| D11b | History scene pointer identity |
-| D11c | History geometry revision |
-| D11d | History scene material revision |
-| D11e | History raster material revision |
-| D12 | Retry a nonquarantined runtime FSR failure without latching/downgrade; never claim dispatch succeeded |
+D13 is a display selector, not a validity override:
+- Normal rendering: ordinary D02 output.
+- Native pixel validity: red = missing/undecodable draw identity or draw table; blue = raw basis/participation/depth/attribute rejection or reconstruction rejection; pink = missing prepared material row; yellow = missing texture/material residency; purple = unsupported material or missing source ordinal; orange = evaluation failure; green = evaluated with direct and indirect contributions; cyan = evaluated with a missing lighting family; dark gray = no receiver or pre-raster depth/camera rejection.
+- Temporal material validity changes: red = previously evaluated and now not evaluated; green = previously invalid and now evaluated; gray = unchanged; blue = no safe comparison. Uses consecutive compatible depth/motion/jitter reprojection of material status, not proof of persistent object identity; independent of radiance history acceptance. Diagnostic-only high ownership bits do not authorize rendering. No stale radiance substitution.
+- Trace frame/material failures: logs frame-stamped D01/D02 and D13 stage decisions, cache revisions, unmatched rows, first missing texture path, bounded preparation rejection, queue age, material rows lost on replacement, and history admission. The view modes enable the same logging. Existing asynchronous GPU counters remain at their original sampling cadence. A generation replacement does not prove texture eviction; missing remaps and resident recipe counts are reported separately.
 
-D03/D05 recover only recognized original raster draws with valid material MRT replacement, depth and bounded primitive encoding. Such draws do not certify exact scene correspondence or global winner status; D01 may be required to admit their frame. Pixel overrides suppress optional ray correspondence; both NativePBR and reconstruction use the same mask. History still requires matching mask, consecutive frames, valid camera/motion/jitter, compatible dimensions, producer safety and shader-level surface checks. D12 is a failure-policy diagnostic, not a successful output override.
+Views are applied at native opaque color application; later forward rendering and postprocessing/upscaling can affect their appearance. A missing whole-frame publication cannot draw a diagnostic view; consult stage logs (including failed application). The view is not a final display overlay. Diagnostic status values are negative (invalid), encoded only in view modes; they never make a failed receiver valid. Normal rendering preserves the existing material statuses. Temporal comparison is intentionally conservative on depth change or camera cut; no comparison when no valid predecessor exists.
 
-Do not bypass absent/incorrect shader ABI, actual material MRT or depth-resource binding, blend/coverage semantics, unsupported topology or range encoding, draw-table bounds, missing scope/camera/resource, format/layout, residency, slot availability, device health, fence validity or ownership. D10 DALC/cubemap and independent environment contributions require explicit validity-aware producer contracts; no fabricated zero ambient or nonexistent environment resources. Empty draws, optional ray-identity allocation and material-property-specific availability need separate producer/consumer changes, not a forced positive boolean.
-
-Rebuild both native DXIL and plugin together. Inspect [NativeGate] mask and recovered counters, [D01] and [D02] logs. Test D01/D02 defaults, then each added switch independently ON/OFF/ON in the same scene; changes become effective next frame. No Windows build or runtime result is implied by this source checkpoint.
+Use stationary camera then repeat the same movement with validity and temporal views. Return to normal rendering for performance measurement. Rebuild C++ and DXIL together. No Windows build or runtime validation is claimed.

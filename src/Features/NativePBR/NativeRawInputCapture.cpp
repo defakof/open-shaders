@@ -34,7 +34,7 @@ namespace NativePBR
 	{
 		return RasterDrawCountForConsumer(uint32_t(drawRecords.size()),
 			AllowsRasterEvaluation() && stamp.scope && MatchesRasterPublication(stamp,requested),
-			evidence && evidence->winnerCertified && !(diagnosticGates & DX12Native::DiagnosticGates::PixelMask) && MatchesRayGeneration(requested));
+			evidence && evidence->winnerCertified && MatchesRayGeneration(requested));
 	}
 
 	RawInputCapture::~RawInputCapture()

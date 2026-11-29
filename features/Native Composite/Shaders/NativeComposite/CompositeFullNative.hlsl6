@@ -11,6 +11,7 @@ cbuffer FinalConstants : register(b0)
     uint2 Size;
     uint MaterialPitch;
     uint Available;
+    uint DiagnosticView;
 };
 
 float4 UnpackHalf4(uint2 p)
@@ -36,6 +37,35 @@ void main(uint3 id : SV_DispatchThreadID)
     FinalColor[id.xy] = 0.0;
     uint pixel = id.y * Size.x + id.x;
     uint ownership = Ownership.Load(pixel * 4u);
+    if (DiagnosticView != 0u) {
+        float3 c=float3(0.08,0.08,0.08);
+        if ((DiagnosticView & (1u<<17)) != 0u) {
+            uint change=(ownership>>24)&3u;
+            c=change==1u ? float3(1,0,0) : change==2u ? float3(0,1,0) :
+                change==3u ? float3(0.04,0.12,0.8) : float3(0.12,0.12,0.12);
+        } else {
+            float status=UnpackHalf4(Materials.Load2(id.y*MaterialPitch+id.x*NativeSurfaceStride)).a;
+            if (status==-18.0 || status==-19.0 || status==-17.0) c=float3(1,0,0);
+            else if (status==-20.0 || status==-21.0 || status==-22.0 || status==-23.0) c=float3(0.05,0.15,1);
+            else if (status==-25.0) c=float3(1,0.15,0.65);
+            else if (status==SurfaceMissingTextures) c=float3(1,0.8,0);
+            else if (status==SurfaceUnsupportedMaterial || status==-26.0) c=float3(0.55,0.05,0.8);
+            else if (status==SurfaceEvaluationFailed || status==SurfaceDepthMismatch || status==SurfaceMissingGeometry) c=float3(1,0.25,0);
+            else if (HasEvaluatedNativeBase(status)) {
+                if ((ownership & (1u<<4))==0u) c=float3(0.05,0.15,1);
+                else {
+                    uint o=pixel*6u*NativeOpaqueRadianceStride;
+                    bool dd=UnpackHalf4(Signals.Load2(o)).a==float(ContributionDirectDiffuse);
+                    bool ds=UnpackHalf4(Signals.Load2(o+8u)).a==float(ContributionDirectSpecular);
+                    bool idiff=UnpackHalf4(Signals.Load2(o+24u)).a==float(ContributionIndirectDiffuse);
+                    bool ispec=UnpackHalf4(Signals.Load2(o+32u)).a==float(ContributionIndirectSpecular);
+                    c=(dd||ds)&&(idiff||ispec) ? float3(0,0.75,0.04) : float3(0,0.65,0.85);
+                }
+            }
+        }
+        FinalColor[id.xy]=float4(c,1);
+        return;
+    }
     // Worker 09 publishes raster-local visibility independently of ray identity.
     // No ExactRasterWinner, CompleteOpaqueRadiance or legacy replacement gate.
     if ((ownership & RasterIdentityCandidate) == 0u) return;

@@ -867,9 +867,12 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     if (raw.auxiliaryKind==10u) return EvaluatePbrGrass(raw,viewRay,rawUsed,coat NATIVE_SPECIALIZED_ARG);
     if (raw.auxiliaryKind>=5u && raw.auxiliaryKind<=7u)
         return EvaluateNonLightingRaster(raw,viewRay,rawUsed,coat NATIVE_SPECIALIZED_ARG);
-    if (raw.materialOrdinal==0u || raw.materialOrdinal>RasterSourceCount) return result;
+    if (raw.materialOrdinal==0u || raw.materialOrdinal>RasterSourceCount) {
+        if ((DiagnosticGates & 0x30000u)!=0u) result.color.a=-26.0; // missing source ordinal
+        return result;
+    }
     uint preparedRow=RasterMaterialLookup.Load((raw.materialOrdinal-1u)*4u);
-    if (preparedRow>=RasterPreparedSourceCount) { result.color.a=SurfaceMissingTextures; return result; }
+    if (preparedRow>=RasterPreparedSourceCount) { result.color.a=(DiagnosticGates & 0x30000u)!=0u ? -25.0 : SurfaceMissingTextures; return result; }
     raw.materialOrdinal=preparedRow+1u;
     if (raw.auxiliaryKind==1u)
         return EvaluateRasterLandscape(raw,viewRay,distance,worldPosition,noise,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
@@ -990,7 +993,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     // when the raster sidecar corroborates a concrete triangle and depth.
     const bool traced = NativeIsSampled(pixel, ViewSize, QualityMode, ProjectionFrame);
     uint2 rasterMapped;
-    RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection,DiagnosticGates);
+    RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection);
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
         if (visible.auxiliaryKind==2u) {
@@ -1153,6 +1156,8 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
         bool rawUsed, rayIssued, unresolvedUntraced;
         uint rasterRejection;
         Sample result=EvaluateScreen(id.xy, hitIdentity, rawUsed, coat, shadow, rayIssued, unresolvedUntraced, rasterRejection NATIVE_SPECIALIZED_ARG);
+        if ((DiagnosticGates & 0x30000u)!=0u && rasterRejection!=0u && result.color.a==SurfaceInvalidReceiver)
+            result.color.a=-16.0-float(rasterRejection); // diagnostic-only invalid status, still not an evaluated receiver
         uint ordinal = id.y*((GridSize.x+7u)&~7u)+id.x;
         uint offset=ordinal*NativeSurfaceStride;
         RayIdentity.Store2(ordinal*8u,hitIdentity);
@@ -1180,7 +1185,7 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
         uint category = result.color.a==SurfaceEvaluatedBase ? 0 : result.color.a==SurfaceMissingGeometry ? 1 :
             result.color.a==SurfaceDepthMismatch ? 2 : result.color.a==SurfaceEvaluationFailed ? 3 :
             result.color.a==SurfaceFeatureLimited ? 5 : result.color.a==SurfaceUnsupportedMaterial ? 6 :
-            result.color.a==SurfaceMissingTextures ? 7 : 4;
+            (result.color.a==SurfaceMissingTextures || result.color.a==-25.0) ? 7 : result.color.a==-26.0 ? 6 : 4;
         if (CollectStats != 0u) {
             InterlockedAdd(GroupCounts[category],1u);
             InterlockedAdd(GroupCounts[12u+rasterRejection],1u);

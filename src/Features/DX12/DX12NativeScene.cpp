@@ -102,34 +102,32 @@ void DX12NativeScene::DrawDevSettings()
 	if (control.UsesExclusiveMaterials()) {
 		DrawLightConsolidationSettings();
 		using namespace DX12Native::DiagnosticGates;
-		ImGui::TextUnformatted("Diagnostic gate overrides: ON = positive validity; OFF = original check.");
-		ImGui::TextUnformatted("Session only. Experimental pixels may be incorrect. Resource safety is never bypassed.");
 		const auto gate = [](const char* label, Gate bit) {
 			bool enabled = Enabled(requested.load(std::memory_order_relaxed), bit);
 			if (ImGui::Checkbox(label, &enabled)) {
 				if (enabled) requested.fetch_or(uint32_t(bit), std::memory_order_relaxed);
 				else requested.fetch_and(~uint32_t(bit), std::memory_order_relaxed);
-				logger::warn("[NativeGate] {} positive={}", label, enabled);
 			}
 		};
-		gate("D01: global raster certification", Winner);
-		gate("D02: RT0 full write mask", RT0Mask);
-		gate("D03: all eight render targets", AllTargets);
-		gate("D04: previous camera agreement", PreviousCamera);
-		gate("D05: CPU geometry observation", GeometryObservation);
-		gate("D06: raw/final depth agreement", DepthAgreement);
-		gate("D07: participation witness", Participation);
-		gate("D08: required basis flags", BasisFlags);
-		gate("D09: cubemap streaming grid", CubemapGrid);
-		gate("D11a: diagnostic history admission", DiagnosticHistory);
-		gate("D11b: history scene pointer", ScenePointerHistory);
-		gate("D11c: history geometry revision", GeometryRevisionHistory);
-		gate("D11d: history scene material revision", SceneMaterialHistory);
-		gate("D11e: history raster material revision", RasterMaterialHistory);
-		gate("D12: retry nonquarantined FSR failure", ProviderRetry);
-		if (ImGui::Button("Restore D02 diagnostic defaults")) requested.store(DefaultMask, std::memory_order_relaxed);
-		ImGui::SameLine();
-		if (ImGui::Button("Disable all overrides")) requested.store(0u, std::memory_order_relaxed);
+		gate("D01: bypass global raster certification", Winner);
+		gate("D02: ignore RT0 write mask", RT0Mask);
+		gate("D11a: admit diagnostic reconstruction history", DiagnosticHistory);
+		const auto mask=requested.load(std::memory_order_relaxed);
+		int view=(mask & TemporalView) ? 2 : (mask & ValidityView) ? 1 : 0;
+		const char* views[]{"Normal rendering", "Native pixel validity", "Temporal material validity changes"};
+		if (ImGui::Combo("D13: native visibility view", &view, views, 3)) {
+			requested.store((mask & ~ViewMask) | (view==1 ? uint32_t(ValidityView) : view==2 ? uint32_t(TemporalView) : 0u), std::memory_order_relaxed);
+		}
+		gate("D13: trace frame/material failures", TraceVisibility);
+		if (view==1) {
+			ImGui::TextUnformatted("Green: evaluated; cyan: missing direct/indirect; yellow: missing textures");
+			ImGui::TextUnformatted("Red: missing raster identity; purple: unsupported; orange: evaluation failed");
+			ImGui::TextUnformatted("Pink: unprepared source; blue: invalid raster witness/depth/basis; gray: no receiver");
+		} else if (view==2) {
+			ImGui::TextUnformatted("Red: lost material validity; green: recovered; gray: unchanged; blue: no safe comparison");
+		}
+		ImGui::TextUnformatted("Session-only. Diagnostic views replace opaque color for inspection.");
+		if (ImGui::Button("Restore diagnostic defaults")) requested.store(DefaultMask, std::memory_order_relaxed);
 		return;
 	}
 	if (!control.IsShadowOffloadMode() && !control.IsFullRTMode())
@@ -694,7 +692,7 @@ std::shared_ptr<const DX12Native::NativeWorldFrame> DX12NativeScene::GetWorldFra
 void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 {
 	using namespace DX12Native;
-	auto* state = globals::state;
+	const auto* state = globals::state;
 	if (!globals::features::dx12Control.UsesExclusiveMaterials() || globals::game::isVR ||
 		!state || !globals::game::graphicsState || !state->inWorld || state->nativeFirstPersonDepth ||
 		(state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
@@ -715,16 +713,10 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 			}
 		return true;
 	};
-	const auto gates = DiagnosticGates::FrameMask(engine, state->IsDeveloperMode());
-	const auto previousMatrix = camera.CameraPreviousViewProjUnjittered.Transpose();
-	const bool previousMatches = world && sameMatrix(previousMatrix, world->previousViewProjection);
-	const bool previousBypassed = !previousMatches && world && sameMatrix(previousMatrix, previousMatrix) &&
-		sameMatrix(world->previousViewProjection, world->previousViewProjection) &&
-		DiagnosticGates::Enabled(gates, DiagnosticGates::PreviousCamera);
 	if (!world || !identity || !std::isfinite(camera.CameraPosAdjust.x) || !std::isfinite(camera.CameraPosAdjust.y) ||
 		!std::isfinite(camera.CameraPosAdjust.z) || !std::isfinite(world->origin.x) || !std::isfinite(world->origin.y) ||
 		!std::isfinite(world->origin.z) || !sameMatrix(camera.CameraViewProjUnjittered.Transpose(), world->viewProjection) ||
-		(!previousMatches && !previousBypassed) ||
+		!sameMatrix(camera.CameraPreviousViewProjUnjittered.Transpose(), world->previousViewProjection) ||
 		std::abs(camera.CameraPosAdjust.x-world->origin.x) > 0.001f ||
 		std::abs(camera.CameraPosAdjust.y-world->origin.y) > 0.001f ||
 		std::abs(camera.CameraPosAdjust.z-world->origin.z) > 0.001f) {
@@ -761,7 +753,7 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 		frame->previousDynamicResolution1 = previous->camera.DynamicResolutionParams1;
 		frame->previousDynamicResolution2 = previous->camera.DynamicResolutionParams2;
 	}
-	frame->resetHistory = previousBypassed || !consecutive || state->ShouldResetHistory();
+	frame->resetHistory = !consecutive || state->ShouldResetHistory();
 	worldFrame.store(std::move(frame), std::memory_order_release);
 }
 
@@ -808,7 +800,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame));
 	}
 	const auto material = globals::features::nativePBR.Get(frame);
-	if (frame % 120u == 0u) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
+	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
 	if (!material)
 		return;
 	if (fullNativeDirect && fullNativeDirect->Get(frame))
@@ -869,7 +861,7 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 	// must not overwrite the legacy environment contributions.
 	globals::features::upscaling.nativeComposite.ReconstructFullNative(*backend, material, GetFullNativeDirect(frame), GetFullNativeIndirect(frame),
 		globals::state->frameCount, world->resetHistory || globals::state->ShouldResetHistory());
-	if (frame % 120u == 0u) logger::info("[D01] frame={} direct={} indirect={} reconstructed={} finalColor={}", frame,
+	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} direct={} indirect={} reconstructed={} finalColor={}", frame,
 		bool(GetFullNativeDirect(frame)), bool(GetFullNativeIndirect(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeFinalColor(frame)));
 }
 
@@ -1067,8 +1059,8 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 	const auto grid = globals::features::dx12Resources.GetGrid();
 	draws.stamp.frame = frame;
 	draws.active = true;
-	draws.diagnosticSample = frame % 120u == 0u;
 	draws.diagnosticGates = DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode());
+	draws.diagnosticSample = frame % 120u == 0u || (draws.diagnosticGates & DX12Native::DiagnosticGates::TraceMask);
 	draws.diagnosticRT0Bypass = DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::RT0Mask);
 	// Primary raster scope is the actual attached engine location, not the
 	// asynchronous streaming grid. A missing or old grid cannot establish
@@ -1131,15 +1123,14 @@ void DX12NativeScene::ObserveNativeInputTargets(UINT count, ID3D11RenderTargetVi
 {
 	auto& draws = fullNativeRasterDraws;
 	if (!draws.active || draws.finalized || count == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL) return;
-	draws.targetsBound = draws.identityTargetsBound = draws.nativeDepthBound = false;
+	draws.targetsBound = draws.identityTargetsBound = false;
 	draws.touchesVisibility = true;
 	if (!globals::game::renderer) return;
 	auto& targets = globals::game::renderer->GetRuntimeData().renderTargets;
 	winrt::com_ptr<ID3D11Resource> boundDepth;
 	if (depth) depth->GetResource(boundDepth.put());
 	const auto mainDepth = globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].texture;
-	draws.nativeDepthBound = boundDepth && boundDepth.get() == Util::AsReal(mainDepth);
-	draws.touchesVisibility = draws.nativeDepthBound;
+	draws.touchesVisibility = boundDepth && boundDepth.get() == Util::AsReal(mainDepth);
 	if (views) for (UINT i=0;i<count;++i)
 		for (auto target : { RE::RENDER_TARGET::kMAIN, ALBEDO, SPECULAR, REFLECTANCE, MASKS, MASKS2 })
 			draws.touchesVisibility |= views[i] && views[i] == Util::AsReal(targets[target].RTV);
@@ -1849,9 +1840,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 		}
 	}
 	const bool localInvalidator = writer && draws.identityTargetsBound && draws.replacement;
-	const bool targetsBypassed = !draws.targetsBound && draws.identityTargetsBound && draws.nativeDepthBound &&
-		DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::AllTargets);
-	const bool coherent = localInvalidator && (draws.targetsBound || targetsBypassed) && draws.depthTest;
+	const bool coherent = localInvalidator && draws.targetsBound && draws.depthTest;
 	if (localInvalidator) ++draws.knownWriters;
 	else {
 		if (draws.diagnosticSample && draws.unknownWriters == draws.unknownClears + draws.unknownResets)
@@ -1875,10 +1864,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	// establish raster-local evidence, never exact scene correspondence.
 	const bool drawLocalFoliage = !draws.activeGeometry && state->currentShader &&
 		(state->currentShader->shaderType.get() == Type::Grass || state->currentShader->shaderType.get() == Type::DistantTree);
-	const bool geometryBypassed = !draws.activeGeometry && !drawLocalFoliage &&
-		DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::GeometryObservation);
-	const bool drawLocalOnly = drawLocalFoliage || geometryBypassed;
-	const bool geometryReady = draws.activeGeometry || drawLocalOnly;
+	const bool geometryReady = draws.activeGeometry || drawLocalFoliage;
 	const bool topologyReady = strip || list || patch;
 	const bool rangeReady = gpuCounted || (directBound && instances);
 	// RT0 is not a material plane. Isolate only its write-mask predicate;
@@ -1895,7 +1881,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 		draws.rejectOpaque += !draws.opaqueReplacement;
 		draws.rejectRT0Blend += draws.rt0Blend;
 		draws.rejectRT0Mask += draws.rt0WriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
-		draws.rejectGeometry += !draws.activeGeometry && !drawLocalFoliage;
+		draws.rejectGeometry += !geometryReady;
 		draws.rejectTopology += !topologyReady;
 		draws.rejectRange += !rangeReady;
 	}
@@ -1905,7 +1891,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	}
 	// Partial ranges keep their own raster identity. Only an entire matched
 	// triangle list with an unshifted index binding maps to a TLAS ordinal.
-	const bool exact = !maskBypassed && !targetsBypassed && !geometryBypassed && !gpuCounted && list && indexed && instances == 1 && firstInstance == 0 &&
+	const bool exact = !maskBypassed && !gpuCounted && list && indexed && instances == 1 && firstInstance == 0 &&
 		draws.activeSceneInstance && start == 0 && base == 0 && nativeInputIndexOffset == 0 && nativeInputIndexElementBytes != 0 &&
 		NativePBR::InputOnly::WholeTriangleList(count, draws.activePrimitiveCount);
 	// GPU-generated arguments are not read back. Reserve a bounded
@@ -1920,16 +1906,14 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 		return;
 	}
 	const uint32_t encoded = uint32_t(draws.drawRecords.size()+1u);
-	if (maskBypassed || targetsBypassed || geometryBypassed) draws.allWritersKnown = false; // do not certify experimental admission
+	if (maskBypassed) draws.allWritersKnown = false; // do not falsely certify experimental admission
 	if (draws.diagnosticSample) {
 		++draws.diagnosticAdmitted;
 		draws.diagnosticBypassed += maskBypassed;
-		draws.diagnosticTargetsRecovered += targetsBypassed;
-		draws.diagnosticGeometryRecovered += geometryBypassed;
 		draws.admittedMissingMaterial += !drawLocalFoliage && !draws.activeMaterial;
 	}
 	++draws.nextRasterDraw;
-	if (drawLocalOnly) ++draws.draws;
+	if (drawLocalFoliage) ++draws.draws;
 	data.nativeRasterInstance = encoded;
 	data.nativeRasterPrimitiveCount = primitiveStride;
 	const uint32_t sceneInstance = exact ? draws.activeSceneInstance-1u : UINT32_MAX;
@@ -1986,7 +1970,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 		nativeSourceViewsDirty=false;
 	}
 	draws.drawSourceViews.push_back(nativeSourceSnapshot);
-	draws.drawRecords.push_back({ encoded, draws.activeGeometry, drawLocalOnly ? 0u : draws.activeMaterial, sceneInstance,
+	draws.drawRecords.push_back({ encoded, draws.activeGeometry, drawLocalFoliage ? 0u : draws.activeMaterial, sceneInstance,
 		primitiveStride, 0u, data.nativeRasterMaterialIndex, count, start, nativeInputIndexOffset, nativeInputIndexElementBytes,
 		base, descriptor, state->modifiedVertexDescriptor, data.ExtraShaderDescriptor, data.ExtraFeatureDescriptor,
 		instanceLimit, firstInstance, indexed ? 1u : 0u, (gpuCounted ? 1u : 0u) | (strip ? 2u : 0u) | (automatic ? 4u : 0u) | (patch ? 8u : 0u) });
@@ -2030,9 +2014,8 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			world ? world->width : 0u, world ? world->height : 0u,
 			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr,
 			DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::Winner), draws.diagnosticGates);
-		if (draws.stamp.frame % 120u == 0u) {
+		if (draws.diagnosticSample) {
 			const auto raw = rawInputCapture.GetForFrame(draws.stamp.frame);
-			logger::info("[NativeGate] frame={} mask={:#x} targetsRecovered={} geometryRecovered={}", draws.stamp.frame, draws.diagnosticGates, draws.diagnosticTargetsRecovered, draws.diagnosticGeometryRecovered);
 			logger::info("[D01] frame={} raster scope={} extent={}x{} draws={} rows={} known={} unknown={} published={} certified={} bypass={} failure={}",
 				draws.stamp.frame, draws.stamp.scope, world ? world->width : 0u, world ? world->height : 0u, draws.draws, draws.drawRecords.size(), draws.knownWriters, draws.unknownWriters,
 				bool(raw), raw && raw->evidence->winnerCertified, raw && raw->diagnosticBypass, rawInputCapture.Failure());
@@ -2557,8 +2540,7 @@ json DX12NativeScene::GetStatus() const
 			{ "staticOwnerBypasses", draws.staticOwnerBypasses },
 			{ "integerIdentity", true }, { "rasterDrawRecords", draws.drawRecords.size() },
 			{ "rawInputPublished", bool(rawInputCapture.GetForFrame(draws.stamp.frame)) },
-			{ "rawInputFailure", rawInputCapture.Failure() }, { "diagnosticGateMask", draws.diagnosticGates },
-			{ "diagnosticTargetsRecovered", draws.diagnosticTargetsRecovered }, { "diagnosticGeometryRecovered", draws.diagnosticGeometryRecovered },
+			{ "rawInputFailure", rawInputCapture.Failure() },
 			{ "knownVisibilityWriters", draws.knownWriters }, { "unknownVisibilityWriters", draws.unknownWriters },
 			{ "exactPixelIdentity", rawInputCapture.GetForFrame(draws.stamp.frame) &&
 				rawInputCapture.GetForFrame(draws.stamp.frame)->evidence->winnerCertified }, { "rasterReplacement", false } };

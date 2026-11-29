@@ -459,7 +459,7 @@ void Deferred::FinishNativeInputs()
 		auto& main = globals::game::renderer->GetRuntimeData().renderTargets[forwardRenderTargets[0]];
 		const auto frame = globals::game::graphicsState->GetFrameCount();
 		const bool applied = globals::features::upscaling.nativeComposite.ApplyFullNativeOpaque(frame, Util::AsReal(main.UAV));
-		if (frame % 120u == 0u) logger::info("[D01] frame={} opaque application returned={} targetIndex={}", frame, applied, uint32_t(forwardRenderTargets[0]));
+		if (!applied || frame % 120u == 0u) logger::info("[D01] frame={} opaque application returned={} targetIndex={}", frame, applied, uint32_t(forwardRenderTargets[0]));
 	}
 }
 

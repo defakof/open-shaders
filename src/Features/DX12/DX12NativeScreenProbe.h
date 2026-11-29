@@ -91,7 +91,7 @@ namespace DX12Native
 		using Source = std::shared_ptr<const DX12::PreparedMaterialSource>;
 		struct RasterPreparation
 		{
-			uint32_t scope = 0;
+			uint32_t scope = 0, queuedFrame = 0, budgetRejected = 0;
 			uint64_t revision = 0;
 			std::vector<Source> sources;
 			std::shared_ptr<const Eval> seed, previous;
@@ -168,14 +168,15 @@ namespace DX12Native
 		{
 			if (!gate || rasterJob || (lastRasterFailure!=UINT32_MAX && frame-lastRasterFailure<30u)) return;
 			auto job=std::make_shared<RasterPreparation>();
-			job->scope=scope; job->revision=++nextRasterRevision; job->catalog=std::move(catalog);
+			job->scope=scope; job->queuedFrame=frame; job->revision=++nextRasterRevision; job->catalog=std::move(catalog);
 			job->seed=std::move(seed); job->previous=rasterCache;
 			uint64_t bytes=0;
 			std::unordered_set<const DX12::PreparedMaterialSource*> unique;
 			const auto append=[&](const Source& source) {
-				if (!source || unique.contains(source.get()) || job->sources.size()>=kMaxRasterPreparationSources) return;
+				if (!source || unique.contains(source.get())) return;
+				if (job->sources.size()>=kMaxRasterPreparationSources) { ++job->budgetRejected; return; }
 				const auto size=source->ByteSize();
-				if (size>kMaxRasterSnapshotBytes-bytes) return;
+				if (size>kMaxRasterSnapshotBytes-bytes) { ++job->budgetRejected; return; }
 				bytes+=size; unique.insert(source.get()); job->sources.push_back(source);
 			};
 			for (const auto& source:sources) append(source);
@@ -481,7 +482,12 @@ namespace DX12Native
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr)
 		{
-			if (!WantsFrame(frame,continuous)) return;
+			if (!WantsFrame(frame,continuous)) {
+				if (fullResolution && rawInputs && (rawInputs->diagnosticGates & DiagnosticGates::TraceMask))
+					logger::info("[D13] frame={} material dispatch unavailable: submission admission",frame);
+				return;
+			}
+			const bool trace = fullResolution && rawInputs && (rawInputs->diagnosticGates & DiagnosticGates::TraceMask);
 			// Sparse occupancy is sampled at bounded cadence even outside Dev mode.
 			collectStats=collectStats || (fullResolution && frame%120u==0u);
 			if(fullResolution && (specializedWidth!=width || specializedHeight!=height)) {
@@ -545,6 +551,21 @@ namespace DX12Native
 								return false;
 							}())
 						QueueRasterPreparation(backend,taskGate,scope,frame,sources,desiredSeed,catalog);
+					if (trace) {
+						const auto missing=selectedRaster ? uint32_t(std::count(rasterRemap.begin(),rasterRemap.end(),UINT32_MAX)) : uint32_t(sources.size());
+						uint32_t lost=0;
+						if (preparedJob && rasterCache && rasterCacheScope==scope && rasterCatalog==catalog) {
+							const auto old=MapRasterSources(sources,rasterSources);
+							for (size_t n=0;n<old.size();++n)
+								lost += old[n]!=UINT32_MAX && rasterRemap[n]==UINT32_MAX;
+						}
+						logger::info("[D13] frame={} material sources={} missing={} lostOnReplacement={} selectedRevision={} cacheRevision={} queuedRevision={} queuedAge={} budgetRejected={} lastFailure={}",
+							frame,sources.size(),missing,lost,selectedRaster?selectedRaster->revision:0u,rasterCache?rasterCache->revision:0u,
+							rasterJob?rasterJob->revision:0u,rasterJob?frame-rasterJob->queuedFrame:0u,rasterJob?rasterJob->budgetRejected:0u,lastRasterFailure);
+						for(size_t n=0;n<sources.size();++n) if(sources[n] && (!selectedRaster || rasterRemap[n]==UINT32_MAX)) {
+							logger::info("[D13] frame={} first unmatched material source={} texture={}",frame,n+1,sources[n]->texturePaths[0]); break;
+						}
+					}
 					if (!selectedRaster) {
 						selectedRaster=UnavailableRasterBindings(device,desiredSeed);
 						rasterRemap.assign(sources.size(),UINT32_MAX);
@@ -557,7 +578,7 @@ namespace DX12Native
 				const auto seed=scene ? scene->materialEvaluation : nullptr;
 				const Eval emptyEvaluation{};
 				const auto& evaluation=seed ? *seed : emptyEvaluation;
-				const bool mappedScene=scene && rawInputs && !rawInputs->diagnosticBypass && !(rawInputs->diagnosticGates & DiagnosticGates::PixelMask) && rawInputs->MatchesRayGeneration(
+				const bool mappedScene=scene && rawInputs && !rawInputs->diagnosticBypass && rawInputs->MatchesRayGeneration(
 					{frame,scene->scope,scene->geometryRevision,evaluation.revision});
 				const uint32_t gridWidth=fullResolution?width:kWidth, gridHeight=fullResolution?height:kHeight;
 				const uint64_t count=uint64_t(gridWidth)*gridHeight;
@@ -860,6 +881,9 @@ namespace DX12Native
 				Eval::Check(backend.commandQueue->Signal(fence.get(),value));
 				nextValue=value; pending->value=value;
 				if (preparedJob) {
+					if(trace) logger::info("[D13] frame={} material generation replaced old={} new={} rows={} recipes={} age={}",frame,
+						rasterCache?rasterCache->revision:0u,pending->rasterEvaluation->revision,preparedJob->sources.size(),
+						pending->rasterEvaluation->residentRecipes,frame-preparedJob->queuedFrame);
 					rasterCache=pending->rasterEvaluation;
 					rasterCatalog=preparedJob->catalog;
 					rasterCacheScope=preparedJob->scope;
@@ -898,7 +922,7 @@ namespace DX12Native
 					materialFrame->frame=frame; materialFrame->scope=pending->scope;
 					materialFrame->width=gridWidth; materialFrame->height=gridHeight; materialFrame->rowPitch=pitchPixels*kSampleStride;
 					published=std::move(materialFrame);
-					if (frame % 120u == 0u) logger::info("[D01] frame={} NativePBR submitted fence={} coherent={} bypass={}", frame, value, bool(GetMaterialFrame(frame)), pending->rawInputs && pending->rawInputs->diagnosticBypass);
+					if (trace || frame % 120u == 0u) logger::info("[D01] frame={} NativePBR submitted fence={} coherent={} bypass={}", frame, value, bool(GetMaterialFrame(frame)), pending->rawInputs && pending->rawInputs->diagnosticBypass);
 				}
 				failure.clear();
 			} catch (const std::exception& error) {

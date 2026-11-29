@@ -44,7 +44,7 @@ namespace DX12Native
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
 		parameters[3].InitAsDescriptorTable(1, &range);
-		parameters[4].InitAsConstants(4, 0);
+		parameters[4].InitAsConstants(5, 0);
 		CD3DX12_ROOT_SIGNATURE_DESC signature(5, parameters);
 		winrt::com_ptr<ID3DBlob> blob, errors;
 		winrt::com_ptr<ID3D12RootSignature> newRoot;
@@ -180,8 +180,8 @@ namespace DX12Native
 			cmd->SetComputeRootShaderResourceView(2, slot->input->ownershipMask->GetGPUVirtualAddress());
 			cmd->SetComputeRootDescriptorTable(3, slot->descriptors->GetGPUDescriptorHandleForHeapStart());
 			const uint32_t constants[]{ slot->width, slot->height, slot->input->material->rowPitch,
-				slot->input->available };
-			cmd->SetComputeRoot32BitConstants(4, 4, constants, 0);
+				slot->input->available, slot->input->material->rawRasterEvidence ? slot->input->material->rawRasterEvidence->diagnosticGates & DiagnosticGates::ViewMask : 0u };
+			cmd->SetComputeRoot32BitConstants(4, 5, constants, 0);
 			auto transition = CD3DX12_RESOURCE_BARRIER::Transition(texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			cmd->ResourceBarrier(1, &transition);
 			cmd->Dispatch((slot->width + 7) / 8, (slot->height + 7) / 8, 1);
