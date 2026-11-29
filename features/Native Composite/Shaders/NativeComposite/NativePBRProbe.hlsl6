@@ -1067,8 +1067,9 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     Binding binding=RasterMaterialBindings[prepared];
                     if(binding.materialIndex<RasterRecordCount) {
                         uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
+                        uint controls=RasterMaterialRecords[binding.materialIndex].controls.y;
                         needsMaterialFootprint=profile>=NativeIceClear && profile<=NativeIceFractured &&
-                            (RasterMaterialRecords[binding.materialIndex].controls.y&(1u<<27u))==0u;
+                            ((controls&(1u<<27u))==0u || (controls&(1u<<28u))!=0u);
                     }
                 }
             }

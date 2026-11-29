@@ -87,8 +87,9 @@ namespace NativePBR
 		bool texturePathsComplete = false;
 		bool textureSetParametersResolved = false;
 		uint32_t nativeIceProfile = 0;
-		// Immutable raster-only replacement policy; classification is independent.
+		// Immutable replacement policy; classification and coordinate evidence are independent.
 		bool nativeOpaqueIceReplacement = false;
+		bool nativeStationaryIceCoordinates = false, nativeSecondaryIceReplacement = false;
 		bool operator==(const MaterialData&) const = default;
 	};
 

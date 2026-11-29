@@ -27,6 +27,8 @@
 #include "ScenePrepEngineBridge.h"
 #include "TilePreparationPolicy.h"
 #include "Utils/PerfUtils.h"
+#include "Utils/Game.h"
+#include "Features/NativePBR/MaterialCatalog.h"
 #include "Utils/TracyZones.h"
 
 #include <ankerl/unordered_dense.h>
@@ -246,6 +248,22 @@ namespace DX12
 			source->observedShaderFlags = static_cast<uint64_t>(property->flags.underlying());
 			source->authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
 			source->textureSetEditorId = NativePBR::ResolveTextureSet(textures);
+			// InspectGeometry already independently excluded alpha properties,
+			// refraction, skin and dynamic geometry before this capture.
+			// Only attached, stationary static placements qualify for early
+			// secondary retirement; detached/demand models retain old policy.
+			const auto catalog=NativePBR::MaterialCatalog::Shared().GetSnapshot();
+			if (catalog && catalog->RetiresOpaqueIceAppearance(source->textureSetEditorId)) {
+				bool read=false;
+				const auto* owner=Util::FindSceneOwner(&geometry,false,&read);
+				const auto* base=owner && read ? owner->data.objectReference : nullptr;
+				const auto feature=material->GetFeature();
+				source->secondaryOpaqueIceCandidate=base && base->formType==RE::FormType::Static &&
+					!owner->IsDynamicForm() && !owner->IsActor() && !runtime.alphaProperty &&
+					!runtime.skinInstance && !geometry.AsDynamicTriShape() && geometry.GetControllers()==nullptr &&
+					(feature==RE::BSShaderMaterial::Feature::kDefault || feature==RE::BSShaderMaterial::Feature::kMultilayerParallax);
+				source->stationaryIceCoordinates=source->secondaryOpaqueIceCandidate;
+			}
 			NativePBR::ReadNifParameters(*property, source->nifThinSurface, source->nifFuzz);
 			source->vertexStride = extracted.stride;
 			source->vertexCount = extracted.vertexCount;

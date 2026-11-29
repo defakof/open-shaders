@@ -16,6 +16,7 @@
 #include "SCMNativePolicy.h"
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -195,6 +196,7 @@ private:
 		std::vector<NativePBR::RasterDrawRecord> drawRecords;
 		std::vector<std::shared_ptr<const NativePBR::RasterSourceViews>> drawSourceViews;
 		std::vector<std::shared_ptr<const DX12::PreparedMaterialSource>> materialSources;
+		std::unordered_map<uint32_t,uint32_t> incompatibleIceRows;
 		uint32_t materialSnapshotHits = 0, materialSnapshotMisses = 0;
 		uint32_t staticOwnerBypasses = 0;
 		uint32_t activeGeometry = 0, activeMaterial = 0, nextRasterDraw = 0;
@@ -239,6 +241,20 @@ private:
 		std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
 	};
 	std::vector<RasterMaterialCacheEntry> rasterMaterialCache;
+	// Developer-only bounded collection. Snapshot pointers are weak and never
+	// retain engine or GPU resources. Serialize only on explicit export.
+	std::atomic<bool> collectMaterialDiscovery{false};
+	struct DiscoverySeen {
+		std::weak_ptr<const DX12::PreparedMaterialSource> source;
+		uint32_t pixel = 0, vertex = 0;
+	};
+	std::array<DiscoverySeen,4096> materialDiscoverySeen{};
+	std::mutex materialDiscoveryMutex;
+	std::map<std::string,json> materialDiscoveryRows;
+	uint32_t materialDiscoveryOverflow = 0;
+	std::string materialDiscoveryExportStatus;
+	void ObserveMaterialDiscovery(const std::shared_ptr<const DX12::PreparedMaterialSource>& source, uint32_t pixel, uint32_t vertex);
+	void DrawMaterialDiscovery();
 	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry);
 	NativePBR::RawInputCapture rawInputCapture;
 	std::unique_ptr<DX12Native::DirectLightingTrace> fullNativeDirect;

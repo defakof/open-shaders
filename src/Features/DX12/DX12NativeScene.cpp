@@ -10,6 +10,11 @@
 #include "Features/NativePBR/NativePBRFrameProducer.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
 #include "Features/NativePBR/ProceduralAppearancePolicy.h"
+#include "Features/NativePBR/MaterialCatalog.h"
+#include "DX12PreparedMaterialFrame.h"
+#include "RE/T/TESModel.h"
+#include "RE/T/TESObjectREFR.h"
+#include <fstream>
 #include "RE/B/BSTextureSet.h"
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSEffectShaderMaterial.h"
@@ -109,6 +114,7 @@ void DX12NativeScene::DrawDevSettings()
 		if (ImGui::Combo("Experimental ordinary projected snow", &snowMode, snowModes, 3))
 			NativePBR::projectedSnowAppearance.store(uint32_t(snowMode + 1), std::memory_order_relaxed);
 		ImGui::TextUnformatted("Projected snow only; terrain and ice policies are independent.");
+		DrawMaterialDiscovery();
 		using namespace DX12Native::DiagnosticGates;
 		const auto gate = [](const char* label, Gate bit) {
 			bool enabled = Enabled(requested.load(std::memory_order_relaxed), bit);
@@ -1030,6 +1036,123 @@ void DX12NativeScene::OnOpaqueRasterReady()
 	shadows.Dispatch(*backend, raster.Get(frame), built, submittedLights, frame, controls);
 }
 
+void DX12NativeScene::ObserveMaterialDiscovery(const std::shared_ptr<const DX12::PreparedMaterialSource>& source,
+	uint32_t pixel, uint32_t vertex)
+{
+	if (!source) return;
+	std::unique_lock lock(materialDiscoveryMutex,std::try_to_lock);
+	if (!lock.owns_lock()) return;
+	auto& seen = materialDiscoverySeen[((reinterpret_cast<uintptr_t>(source.get())>>4u)^pixel^vertex)%materialDiscoverySeen.size()];
+	if (seen.pixel==pixel && seen.vertex==vertex && seen.source.lock()==source) return;
+	seen = {source,pixel,vertex};
+	if (materialDiscoveryRows.size()>=4096u) { ++materialDiscoveryOverflow; return; }
+	// Full canonical signature is the dedup key; no pointer-derived identity.
+	// Length delimiters keep distinct role/path sequences distinct.
+	std::string signature;
+	const auto field = [&](std::string_view value) {
+		signature += std::to_string(value.size()) + ":" + std::string(value);
+	};
+	const auto canonical = [](std::string_view path) {
+		auto name=Util::ToLowerAscii(std::string(path));
+		std::ranges::replace(name,'/','\\');
+		if (name.starts_with("data\\textures\\")) name.erase(0,14);
+		else if (name.starts_with("textures\\")) name.erase(0,9);
+		return name;
+	};
+	field(Util::ToLowerAscii(source->textureSetEditorId));
+	field(Util::ToLowerAscii(source->discoveryTxstPlugin));
+	field(std::to_string(source->discoveryTxstFormID));
+	field(canonical(source->discoveryMeshPath));
+	field(source->discoveryShapeName);
+	field(std::to_string(source->authoredShaderFlags.value_or(0)));
+	field(source->authoredShaderFlags?"authored":"unknown-authored");
+	field(std::to_string(source->observedShaderFlags));
+	field(std::to_string(pixel)); field(std::to_string(vertex));
+	field(std::to_string(std::bit_cast<uint32_t>(source->alpha)));
+	field(std::to_string(source->clampMode));
+	field(std::to_string(source->discoveryGeometryClass));
+	field(source->discoveryAlphaProperty?"alpha-property":"no-alpha-property");
+	field(source->rasterOpaqueIceCandidate?"candidate":"not-candidate");
+	field(source->rasterMaterialObjectEditorId);
+	std::array<std::string,8> texturePaths{};
+	for (size_t i=0;i<texturePaths.size();++i) {
+		texturePaths[i]=canonical(source->texturePaths[i]);
+		field(texturePaths[i]);
+	}
+	for (size_t i=0;i<source->rasterLandscapeEditorIds.size();++i) {
+		field(source->rasterLandscapeEditorIds[i]);
+		for (const auto& path:source->rasterLandscapeTextures[i]) field(canonical(path));
+		field(std::to_string(std::bit_cast<uint32_t>(source->rasterLandscapeSnow[i])));
+	}
+	if (materialDiscoveryRows.contains(signature)) return;
+	const auto catalog=NativePBR::MaterialCatalog::Shared().GetSnapshot();
+	const uint32_t profile=catalog?catalog->FindIceProfile(source->textureSetEditorId):0u;
+	const auto recipe=DX12Native::CompilePreparedMeshRecipe(*source,1u,1u,catalog.get(),
+		source->rasterMaterialObjectEditorId,nullptr,nullptr,true);
+	const bool replacement=recipe && recipe->parameters.nativeOpaqueIceReplacement &&
+		NativePBR::IsOpaqueIceRasterDraw(pixel,vertex);
+	const char* reason=replacement?"eligible":
+		profile<2u?"unknown or explicitly non-ice":
+		!source->rasterOpaqueIceCandidate?"not opted in or incompatible geometry/draw":
+		!recipe?"unsupported preparation flags":
+		"retirement policy or permutation excluded";
+	uint64_t fingerprint=14695981039346656037ull;
+	for (const unsigned char c:signature) { fingerprint^=c; fingerprint*=1099511628211ull; }
+	json row={
+		{"signatureFingerprint",std::format("{:016x}",fingerprint)},
+		{"observationRevision",materialDiscoveryRows.size()+1u},
+		{"textureMetadataRevision",source->discoveryMetadataRevision},
+		{"txstEditorId",source->textureSetEditorId},{"txstFormID",source->discoveryTxstFormID},
+		{"txstPlugin",source->discoveryTxstPlugin},{"ownerBaseFormID",source->discoveryBaseFormID},
+		{"ownerBaseMeshPath",source->discoveryMeshPath},{"shapeName",source->discoveryShapeName},
+		{"lightingTechnique",(pixel>>24u)&63u},{"pixelDescriptor",pixel},{"vertexDescriptor",vertex},
+		{"authoredFlags",source->authoredShaderFlags?json(*source->authoredShaderFlags):json(nullptr)},
+		{"observedFlags",source->observedShaderFlags},{"texturePathsByEngineSlot",texturePaths},
+		{"materialAlpha",source->alpha},{"alphaProperty",source->discoveryAlphaProperty},
+		{"geometryClass",source->discoveryGeometryClass},{"stationaryCoordinateWitness",source->stationaryIceCoordinates},
+		{"materialObjectEditorId",source->rasterMaterialObjectEditorId},{"iceProfile",profile},
+		{"opaqueIceReplacementEligible",replacement},{"reason",reason},
+		{"landscapeEditorIds",source->rasterLandscapeEditorIds},
+		{"landscapeTexturePaths",source->rasterLandscapeTextures},{"landscapeSnow",source->rasterLandscapeSnow}
+	};
+	materialDiscoveryRows.emplace(std::move(signature),std::move(row));
+}
+
+void DX12NativeScene::DrawMaterialDiscovery()
+{
+	bool collect=collectMaterialDiscovery.load(std::memory_order_relaxed);
+	if (ImGui::Checkbox("Collect observed NativePBR materials", &collect))
+		collectMaterialDiscovery.store(collect,std::memory_order_relaxed);
+	size_t count=0; uint32_t overflow=0;
+	{
+		std::scoped_lock lock(materialDiscoveryMutex);
+		count=materialDiscoveryRows.size(); overflow=materialDiscoveryOverflow;
+	}
+	ImGui::Text("Material observations: %zu / 4096 (capacity misses: %u)",count,overflow);
+	if (ImGui::Button("Export observed material catalog")) {
+		json exported={{"schemaVersion",1},{"geometryClassLegend",{"unknown","stationary","moving_or_unverified","posed"}},
+			{"materials",json::array()}};
+		{
+			std::scoped_lock lock(materialDiscoveryMutex);
+			exported["capacityMisses"]=materialDiscoveryOverflow;
+			for (const auto& [key,row]:materialDiscoveryRows) exported["materials"].push_back(row);
+		}
+		try {
+			// Explicit developer action only. No frame-loop serialization.
+			std::ofstream file("Data/SKSE/Plugins/NativePBRMaterialDiscovery.json",std::ios::trunc);
+			file << exported.dump(2) << '\n';
+			file.close();
+			materialDiscoveryExportStatus=file?"Exported Data/SKSE/Plugins/NativePBRMaterialDiscovery.json":"Material export write failed";
+		} catch (const std::exception& e) { materialDiscoveryExportStatus=e.what(); }
+	}
+	ImGui::SameLine();
+	if (ImGui::Button("Clear material observations")) {
+		std::scoped_lock lock(materialDiscoveryMutex);
+		materialDiscoveryRows.clear(); materialDiscoverySeen={}; materialDiscoveryOverflow=0;
+	}
+	if (!materialDiscoveryExportStatus.empty()) ImGui::TextUnformatted(materialDiscoveryExportStatus.c_str());
+}
+
 void DX12NativeScene::BeginFullNativeRasterInputs()
 {
 	if (!globals::features::dx12Control.UsesExclusiveMaterials() || !globals::game::graphicsState) return;
@@ -1380,6 +1503,43 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		source.clampMode = static_cast<int32_t>(effect->effectClampMode.get());
 	}
 	scalars.colorOffset = runtime.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) ? 0u : UINT32_MAX;
+	const bool discovery = collectMaterialDiscovery.load(std::memory_order_relaxed) &&
+		globals::state && globals::state->IsDeveloperMode();
+	if (scalars.rasterOpaqueIceCandidate) {
+		const auto catalog = NativePBR::MaterialCatalog::Shared().GetSnapshot();
+		const auto& id = textures ? textures->editorId : scalars.textureSetEditorId;
+		scalars.rasterOpaqueIceCandidate = catalog && catalog->RetiresOpaqueIceAppearance(id);
+	}
+	if (scalars.rasterOpaqueIceCandidate || discovery) {
+		bool ancestryRead = false;
+		const auto* owner = Util::FindSceneOwner(&geometry,false,&ancestryRead);
+		const auto* ownerBase = owner && ancestryRead ? owner->data.objectReference : nullptr;
+		// Static base placement, not membership in a TLAS, establishes the
+		// stationary coordinate route. Controlled/dynamic/posed shapes are
+		// deliberately reduced-detail until local/rest coordinates exist.
+		const bool stationary = ownerBase && ownerBase->formType == RE::FormType::Static &&
+			!owner->IsDynamicForm() && !owner->IsActor() && !runtime.skinInstance &&
+			!geometry.AsDynamicTriShape() && geometry.GetControllers() == nullptr;
+		scalars.stationaryIceCoordinates = scalars.rasterOpaqueIceCandidate && stationary;
+		if (discovery) {
+			scalars.discoveryGeometryClass = runtime.skinInstance ? 3u : stationary ? 1u :
+				(owner && ancestryRead ? 2u : 0u);
+			scalars.discoveryAlphaProperty = bool(runtime.alphaProperty);
+			if (textures) {
+				scalars.discoveryTxstFormID = textures->formID;
+				scalars.discoveryTxstPlugin = textures->plugin;
+				scalars.discoveryMetadataRevision = textures->metadataRevision;
+			}
+			if (ownerBase) {
+				scalars.discoveryBaseFormID = ownerBase->GetFormID();
+				if (const auto* model = ownerBase->As<RE::TESModel>())
+					if (const auto* path = model->GetModel(); path && std::string_view(path).size() <= 260u)
+						scalars.discoveryMeshPath = path;
+			}
+			if (const auto* name = geometry.name.c_str(); name && std::string_view(name).size() <= 260u)
+				scalars.discoveryShapeName = name;
+		}
+	}
 	if (rasterMaterialCache.empty()) rasterMaterialCache.resize(4096);
 	const auto identity = (scalars.rasterLandscapeLayers || (scalars.observedShaderFlags & static_cast<uint64_t>(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV))) ?
 		reinterpret_cast<uintptr_t>(&geometry) : reinterpret_cast<uintptr_t>(base);
@@ -1988,7 +2148,28 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 		nativeSourceViewsDirty=false;
 	}
 	draws.drawSourceViews.push_back(nativeSourceSnapshot);
-	draws.drawRecords.push_back({ encoded, draws.activeGeometry, drawLocalFoliage ? 0u : draws.activeMaterial, sceneInstance,
+	uint32_t materialOrdinal = drawLocalFoliage ? 0u : draws.activeMaterial;
+	if (materialOrdinal && materialOrdinal <= draws.materialSources.size()) {
+		const auto source = draws.materialSources[materialOrdinal-1u];
+		// The actual draw descriptor is authoritative, not the material
+		// feature observed before the engine selected its permutation.
+		if (source && source->rasterOpaqueIceCandidate &&
+			(state->currentShader->shaderType.get()!=Type::Lighting ||
+			 !NativePBR::IsOpaqueIceRasterDraw(descriptor,state->modifiedVertexDescriptor) || patch)) {
+			const auto [it, inserted] = draws.incompatibleIceRows.try_emplace(materialOrdinal,0u);
+			if (inserted) {
+				auto ordinary = std::make_shared<DX12::PreparedMaterialSource>(*source);
+				ordinary->rasterOpaqueIceCandidate = false;
+				ordinary->stationaryIceCoordinates = false;
+				draws.materialSources.push_back(std::move(ordinary));
+				it->second = uint32_t(draws.materialSources.size());
+			}
+			materialOrdinal = it->second;
+		}
+		if (collectMaterialDiscovery.load(std::memory_order_relaxed) && globals::state && globals::state->IsDeveloperMode())
+			ObserveMaterialDiscovery(draws.materialSources[materialOrdinal-1u],descriptor,state->modifiedVertexDescriptor);
+	}
+	draws.drawRecords.push_back({ encoded, draws.activeGeometry, materialOrdinal, sceneInstance,
 		primitiveStride, 0u, data.nativeRasterMaterialIndex, count, start, nativeInputIndexOffset, nativeInputIndexElementBytes,
 		base, descriptor, state->modifiedVertexDescriptor, data.ExtraShaderDescriptor, data.ExtraFeatureDescriptor,
 		instanceLimit, firstInstance, indexed ? 1u : 0u, (gpuCounted ? 1u : 0u) | (strip ? 2u : 0u) | (automatic ? 4u : 0u) | (patch ? 8u : 0u) });

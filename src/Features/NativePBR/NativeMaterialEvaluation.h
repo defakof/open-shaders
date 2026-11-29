@@ -255,9 +255,14 @@ namespace DX12Native
 			std::vector<BindingSource> sources(scene.geometry.size());
 			for (size_t i = 0; i < scene.geometry.size(); ++i) {
 				const auto& geometry = scene.geometry[i];
-				if (!geometry || !geometry->material || !geometry->material->authoredShaderFlags) continue;
+				if (!geometry || !geometry->material) continue;
 				const auto& source = *geometry->material;
-				sources[i] = { *source.authoredShaderFlags, source.observedShaderFlags, true,
+				if (!source.authoredShaderFlags) {
+					if (i>=prepared.candidateIndices.size()) continue;
+					const auto candidate=prepared.candidateIndices[i];
+					if (candidate>=prepared.recipes.size() || !prepared.recipes[candidate].parameters.nativeSecondaryIceReplacement) continue;
+				}
+				sources[i] = { source.authoredShaderFlags.value_or(source.observedShaderFlags), source.observedShaderFlags, true,
 					source.colorOffset != UINT32_MAX, !geometry->materialObjectEditorId.empty() };
 			}
 			return PrepareForBindings(device, prepared, sources, previous, uploads);
@@ -486,7 +491,8 @@ namespace DX12Native
 				const bool projectionKnown = projectedUv || !source.hasMaterialObject;
 				if (recipe.parameters.nativeOpaqueIceReplacement) {
 					// CPU and shader consume the same immutable recipe policy.
-					// Do not advertise this raster-only binding to secondary rays.
+					// Scene bindings are admitted only by independent scene evidence;
+					// raster-only replacements are never copied into scene tables.
 					NativePBR::ScreenSurfaceCapability capability{};
 					result->surfaceCapabilities.Observe(recipe, capability, false);
 					continue;

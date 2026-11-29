@@ -20,6 +20,18 @@ namespace NativePBR
 			(descriptor & (1u << 1u)) == 0u;
 	}
 
+	// Mirrors the early raster consumer. No alpha, projected/base snow,
+	// skin, model-space normal, PBR, world map or fur auxiliary paths.
+	inline constexpr uint32_t kOpaqueIceExcludedPixelFlags =
+		(1u<<1u)|(1u<<2u)|(1u<<3u)|(1u<<6u)|(1u<<15u)|(1u<<18u)|
+		(1u<<19u)|(1u<<20u)|(1u<<21u)|(1u<<23u)|(1u<<30u)|(1u<<31u);
+	inline constexpr bool IsOpaqueIceRasterDraw(uint32_t pixel, uint32_t vertex)
+	{
+		const uint32_t technique = (pixel >> 24u) & 63u;
+		return (technique == 0u || technique == 11u) &&
+			!(pixel & kOpaqueIceExcludedPixelFlags) && !(vertex & ((1u<<1u)|(1u<<2u)));
+	}
+
 	inline constexpr uint32_t PackProjectedSnowPolicy(uint32_t samplerModes, ProjectedSnowAppearance mode)
 	{
 		return (samplerModes & ~kProjectedSnowPolicyMask) | (static_cast<uint32_t>(mode) << kProjectedSnowPolicyShift);

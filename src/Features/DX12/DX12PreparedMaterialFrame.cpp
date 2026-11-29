@@ -61,8 +61,10 @@ namespace DX12Native
 		// Ordinary Lighting materials have no PBR NIF marker snapshot. For
 		// certified raster-local visibility their current non-PBR flags are
 		// authoritative. An unclassified MenuScreen marker is not PBR proof.
+		const bool secondaryIceWitness = !rasterLocal && source.secondaryOpaqueIceCandidate &&
+			catalog && catalog->RetiresOpaqueIceAppearance(source.textureSetEditorId);
 		if (!source.authoredShaderFlags &&
-			(!rasterLocal || HasFlag(source.observedShaderFlags, F::kMenuScreen))) return {};
+			((!rasterLocal && !secondaryIceWitness) || HasFlag(source.observedShaderFlags, F::kMenuScreen))) return {};
 		const auto flags = source.authoredShaderFlags.value_or(source.observedShaderFlags);
 		const bool pbr = HasFlag(flags, F::kMenuScreen);
 		const uint32_t iceProfile = catalog && !source.textureSetEditorId.empty() ? catalog->FindIceProfile(source.textureSetEditorId) : 0u;
@@ -74,9 +76,9 @@ namespace DX12Native
 		// Only an explicitly opted-in raster recipe with a captured opaque
 		// geometry witness may omit appearance resources. Preserve alpha,
 		// projection, real displacement and unsupported technique exclusions.
-		const bool earlyIce = rasterLocal && !pbr && iceProfile >= 2u &&
+		const bool earlyIce = !pbr && iceProfile >= 2u &&
 			catalog && catalog->RetiresOpaqueIceAppearance(source.textureSetEditorId) &&
-			source.rasterOpaqueIceCandidate && source.alpha == 1.0f &&
+			(rasterLocal ? source.rasterOpaqueIceCandidate : secondaryIceWitness) && source.alpha == 1.0f &&
 			!source.rasterPbrGrass && materialObject.empty() &&
 			!HasFlag(liveFlags, F::kProjectedUV) && !HasFlag(liveFlags, F::kVertexAlpha) &&
 			!HasFlag(liveFlags, F::kFace) && !HasFlag(liveFlags, F::kHairTint) &&
@@ -84,15 +86,18 @@ namespace DX12Native
 			!(liveFlags & ((1ull << 12u) | kParallax)) &&
 			(!legacyEnvironment || multilayer);
 		if (multilayer && !earlyIce) return {};
-		if (HasFlag(flags, F::kLODLandscape) || HasFlag(flags, F::kMultiTextureLandscape) ||
-			HasFlag(flags, F::kRefraction) || HasFlag(flags, F::kTempRefraction) ||
-			HasFlag(flags, F::kGrayscaleToPaletteAlpha) || source.clampMode < 0 || source.clampMode > 3 ||
+		if (secondaryIceWitness && !earlyIce && !source.authoredShaderFlags) return {};
+		if (HasFlag(liveFlags, F::kLODLandscape) || HasFlag(liveFlags, F::kMultiTextureLandscape) ||
+			HasFlag(liveFlags, F::kRefraction) || HasFlag(liveFlags, F::kTempRefraction) ||
+			HasFlag(liveFlags, F::kGrayscaleToPaletteAlpha) || source.clampMode < 0 || source.clampMode > 3 ||
 			(!rasterLocal && (HasFlag(flags, F::kFace) || HasFlag(flags, F::kHairTint) || HasFlag(flags, F::kTreeAnim) ||
 				HasFlag(flags, F::kVertexAlpha) || source.alpha != 1.0f))) return {};
 		constexpr std::array<size_t, 7> slots{ 0, 1, 5, 2, 3, 7, 6 };
 		NativePBR::MaterialData material;
 		material.nativeIceProfile = iceProfile;
 		material.nativeOpaqueIceReplacement = earlyIce;
+		material.nativeStationaryIceCoordinates = earlyIce && source.stationaryIceCoordinates;
+		material.nativeSecondaryIceReplacement = earlyIce && !rasterLocal;
 		material.materialAlpha = source.alpha;
 		material.clampMode = uint32_t(source.clampMode);
 		material.uvOffsetScale[0] = source.uvTransform;
@@ -167,10 +172,12 @@ namespace DX12Native
 			++result->sources;
 			const auto& source = *shape->material;
 			// An observed legacy flag or a slot-5 path does not establish PBR authorship.
-			if (!source.authoredShaderFlags) {
+			if (!source.authoredShaderFlags && !(source.secondaryOpaqueIceCandidate &&
+				!shape->runtimeObjectKey && catalog && catalog->RetiresOpaqueIceAppearance(source.textureSetEditorId))) {
 				++result->unknownAuthored;
 				continue;
 			}
+			if (source.secondaryOpaqueIceCandidate && shape->runtimeObjectKey) { ++result->limited; continue; }
 			if (!ValidVertexInputs(source)) {
 				++result->limited;
 				continue;

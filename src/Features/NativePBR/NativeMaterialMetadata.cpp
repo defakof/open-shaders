@@ -7,6 +7,7 @@
 #include "RE/B/BSShaderTextureSet.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/B/BGSTextureSet.h"
+#include "RE/T/TESFile.h"
 #include "RE/N/NiIntegersExtraData.h"
 #include "RE/N/NiFloatsExtraData.h"
 #include "Utils/StringUtils.h"
@@ -135,6 +136,8 @@ namespace NativePBR
 		struct TextureSource
 		{
 			std::string signature, editorId;
+			uint32_t formID = 0;
+			std::string plugin;
 			bool ambiguous = false;
 		};
 		std::mutex textureMutex;
@@ -293,8 +296,10 @@ namespace NativePBR
 		if (!record || !converted)
 			return;
 		const char* id = record->GetFormEditorID();
-		if (!id || !*id || std::string_view(id).size() > 256)
-			return;
+		const std::string editorId = id && std::string_view(id).size() <= 256 ? id : "";
+		const auto* file = record->GetFile(0);
+		const std::string plugin = file ? std::string(file->GetFilename()) : std::string{};
+		const uint32_t formID = record->GetFormID();
 		auto signature = TextureSignature(converted);
 		if (signature.empty())
 			return;
@@ -306,9 +311,9 @@ namespace NativePBR
 		}
 		auto& entry = textureSources[converted];
 		if (entry.signature != signature) {
-			entry = { std::move(signature), id, false };
+			entry = { std::move(signature), editorId, formID, plugin, false };
 			changed = true;
-		} else if (entry.editorId != id && !entry.ambiguous) {
+		} else if ((entry.editorId != editorId || entry.formID != formID || entry.plugin != plugin) && !entry.ambiguous) {
 			entry.ambiguous = true;
 			changed = true;
 		}
@@ -360,7 +365,22 @@ namespace NativePBR
 			return entry.snapshot;
 		auto result = std::make_shared<TextureSetSnapshot>();
 		result->oversized = oversized;
-		result->editorId = ResolveTextureSet(textures);
+		result->metadataRevision = revision;
+		if (const auto* record = skyrim_cast<RE::BGSTextureSet*>(textures)) {
+			const char* id = record->GetFormEditorID();
+			if (id && std::string_view(id).size() <= 256) result->editorId = id;
+			result->formID = record->GetFormID();
+			if (const auto* file = record->GetFile(0)) result->plugin = file->GetFilename();
+		} else {
+			const auto signature = TextureSignature(textures);
+			std::scoped_lock lock(textureMutex);
+			const auto it = textureSources.find(textures);
+			if (!signature.empty() && it != textureSources.end() && !it->second.ambiguous && it->second.signature == signature) {
+				result->editorId = it->second.editorId;
+				result->formID = it->second.formID;
+				result->plugin = it->second.plugin;
+			}
+		}
 		for (size_t i = 0; i < paths.size(); ++i)
 			if (paths[i].size() <= 260) result->paths[i] = paths[i];
 		if (!oversized && textureMetadataRevision.load(std::memory_order_acquire) == revision)

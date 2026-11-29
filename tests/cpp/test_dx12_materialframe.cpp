@@ -634,3 +634,40 @@ TEST_CASE("Only explicitly opted-in opaque ice recipes omit appearance roles", "
 	material.materialAlpha = 0.5f;
 	REQUIRE((CompileRecipe({ 1u, 4u, material }).issues & InvalidSnapshot) != 0u);
 }
+
+TEST_CASE("Opaque ice live draw classification excludes incompatible auxiliary routes", "[dx12][materials][procedural]")
+{
+	using namespace NativePBR;
+	REQUIRE(IsOpaqueIceRasterDraw(0u,0u));
+	REQUIRE(IsOpaqueIceRasterDraw(11u<<24u,0u));
+	for (uint32_t bit=0;bit<32u;++bit) {
+		const uint32_t flag=1u<<bit;
+		if (kOpaqueIceExcludedPixelFlags&flag) REQUIRE_FALSE(IsOpaqueIceRasterDraw(flag,0u));
+	}
+	REQUIRE_FALSE(IsOpaqueIceRasterDraw(0u,2u));
+	REQUIRE_FALSE(IsOpaqueIceRasterDraw(0u,4u));
+	REQUIRE_FALSE(IsOpaqueIceRasterDraw(4u<<24u,0u));
+}
+
+TEST_CASE("Ice coordinate and secondary evidence is independent from texture roles", "[dx12][materials][procedural]")
+{
+	using namespace NativePBR;
+	MaterialData material{};
+	material.legacyMaterial=true;
+	material.nativeIceProfile=3u;
+	material.nativeOpaqueIceReplacement=true;
+	material.nativeStationaryIceCoordinates=true;
+	material.nativeSecondaryIceReplacement=true;
+	auto recipe=CompileRecipe({1u,1u,material});
+	REQUIRE((recipe.issues&InvalidSnapshot)==0u);
+	GpuTextureLocations missing{};
+	for(auto& entry:missing) entry={kGpuMissingTexture,0u};
+	const auto record=PackGpuMaterialRecord(recipe,missing);
+	REQUIRE((record.controls[1]&kGpuStationaryIceCoordinates)!=0u);
+	REQUIRE((record.controls[1]&kGpuSecondaryIceReplacement)!=0u);
+	REQUIRE(GpuBaseRequestedTextureRoles(recipe)==0u);
+	material.nativeStationaryIceCoordinates=false;
+	REQUIRE((CompileRecipe({1u,2u,material}).issues&InvalidSnapshot)!=0u);
+	material.nativeSecondaryIceReplacement=false;
+	REQUIRE((CompileRecipe({1u,3u,material}).issues&InvalidSnapshot)==0u);
+}

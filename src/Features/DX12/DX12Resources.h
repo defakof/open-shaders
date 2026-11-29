@@ -78,6 +78,16 @@ namespace DX12
 		bool rasterPbrGrass=false;
 		// Render-thread geometry/material witness. Never set for scene-only recipes.
 		bool rasterOpaqueIceCandidate = false;
+		// Stationary placement evidence is independent of TLAS correspondence.
+		bool stationaryIceCoordinates = false;
+		// Independently captured by accepted scene geometry, never by the raster witness.
+		bool secondaryOpaqueIceCandidate = false;
+		// Discovery-only provenance. Empty fields mean not acquired.
+		uint32_t discoveryTxstFormID = 0, discoveryBaseFormID = 0;
+		uint64_t discoveryMetadataRevision = 0;
+		std::string discoveryTxstPlugin, discoveryMeshPath, discoveryShapeName;
+		uint32_t discoveryGeometryClass = 0; // unknown/static/moving/posed
+		bool discoveryAlphaProperty = false;
 		// Raster-only vanilla terrain inputs; never retain engine texture pointers.
 		uint32_t rasterLandscapeLayers = 0;
 		bool rasterLandscapeDisableVertexColors=false;
@@ -90,7 +100,8 @@ namespace DX12
 		bool operator==(const PreparedMaterialSource&) const = default;
 		uint64_t ByteSize() const
 		{
-			uint64_t bytes = sizeof(PreparedMaterialSource) + vertexBytes.size() + textureSetEditorId.size() + rasterMaterialObjectEditorId.size();
+			uint64_t bytes = sizeof(PreparedMaterialSource) + vertexBytes.size() + textureSetEditorId.size() + rasterMaterialObjectEditorId.size() +
+				discoveryTxstPlugin.size() + discoveryMeshPath.size() + discoveryShapeName.size();
 			for (const auto& path : texturePaths)
 				bytes += path.size();
 			if (rasterEffect)

@@ -187,30 +187,51 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     Sample result = (Sample)0;
     if (binding.materialIndex == 0xffffffffu ||
         any(material.identity.xy != binding.identity) || any(material.identity.zw != binding.revision)) return result;
-    // Immutable opaque raster replacement recipes deliberately have no
-    // appearance descriptors. Original raster visibility already established
-    // geometry and opacity; never use this route for secondary or ray alpha.
+    // Immutable opaque replacement recipe. Raster and independently admitted
+    // scene opacity evidence are distinct. Neither path needs appearance SRVs.
     if ((material.controls.y&(1u<<27u))!=0u) {
         uint profile=(material.controls.y>>24u)&7u;
-        uint technique=(raw.pixelDescriptor>>24u)&63u;
-        if(!triData.rasterLocal || !raw.valid || !raw.covered || raw.auxiliaryKind!=0u ||
-           projectionRow!=0xffffffffu || (raw.pixelDescriptor&(1u<<15u))!=0u ||
-           (technique!=0u && technique!=11u)) {
-            // No valid base is published for a mismatched retirement recipe.
-            result.color.a=SurfaceInvalidReceiver;
-            return result;
+        bool stationary=(material.controls.y&(1u<<28u))!=0u;
+        bool secondary=(material.controls.y&(1u<<29u))!=0u;
+        float3 n=0.0, color=1.0.xxx;
+        float footprint=0.0;
+        if(triData.rasterLocal) {
+            uint technique=(raw.pixelDescriptor>>24u)&63u;
+            const uint excluded=(1u<<1u)|(1u<<2u)|(1u<<3u)|(1u<<6u)|(1u<<15u)|(1u<<18u)|
+                (1u<<19u)|(1u<<20u)|(1u<<21u)|(1u<<23u)|(1u<<30u)|(1u<<31u);
+            if(secondary || !raw.valid || !raw.covered || raw.auxiliaryKind!=0u ||
+               projectionRow!=0xffffffffu || (raw.pixelDescriptor&excluded)!=0u ||
+               (raw.vertexDescriptor&6u)!=0u || (technique!=0u && technique!=11u)) return result;
+            n=raw.normal;
+            color=raw.color.rgb;
+            if(stationary) footprint=NativeProceduralFootprint(rayOffsetX,rayOffsetY);
+        } else {
+            if(!secondary || !stationary || !triData.hasPositions || projectionRow!=0xffffffffu) return result;
+            float3 localNormal=0.0;
+            color=0.0;
+            [unroll] for(uint i=0u;i<3u;++i) {
+                localNormal+=weights[i]*triData.normals[i];
+                color+=weights[i]*triData.colors[i].rgb;
+            }
+            n=mul(localNormal,worldToObject);
+            float3 e1=triData.positions[1]-triData.positions[0],e2=triData.positions[2]-triData.positions[0];
+            float2 bx,by; float3 dx,dy;
+            if(NativeTriangleDifferential(rayObject,rayOffsetX,rayScale,e1,e2,bx,dx) &&
+               NativeTriangleDifferential(rayObject,rayOffsetY,rayScale,e1,e2,by,dy))
+                footprint=NativeProceduralFootprint(mul(objectToWorld,dx),mul(objectToWorld,dy));
         }
         NativeIceSurface ice;
-        // No persistent object-local coordinates in the raster ABI yet.
-        // Use a stable profile response rather than sliding world noise.
-        if(!NativeEvaluateIceSurface(profile,0.0.xxx,raw.normal,0.0,ice)) return result;
-        float3 tint=(binding.flags&1u)!=0u?SrgbToLinear(raw.color.rgb):1.0.xxx;
-        if(!all(isfinite(tint))) return result;
+        // Both stationary paths use absolute position in the existing
+        // native scene coordinate system. Unsupported motion stays uniform.
+        if(!NativeEvaluateIceSurface(profile,stationary?worldPosition:0.0.xxx,n,footprint,ice)) return result;
+        float3 tint=(binding.flags&1u)!=0u?SrgbToLinear(color):1.0.xxx;
+        float3 local=triData.rasterLocal?ice.normal:mul(ice.normal,objectToWorld);
+        if(!all(isfinite(tint)) || !all(isfinite(local)) || dot(local,local)<=1e-8) return result;
         result.color=float4(ice.diffuseReflectance*tint,SurfaceEvaluatedBase);
-        result.normal=float4(ice.normal,ice.roughness);
+        result.normal=float4(normalize(local),ice.roughness);
         result.f0=float4(NativeSnowF0.xxx,0.0);
         result.emission=float4(0,0,0,1);
-        rawUsed=true;
+        rawUsed=triData.rasterLocal;
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
         NativeSpecializedKnownMissing(specialized,NativeSpecializedKnownBits);
 #endif
