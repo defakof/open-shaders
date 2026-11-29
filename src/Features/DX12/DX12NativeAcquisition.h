@@ -347,7 +347,7 @@ namespace DX12Native::Acquisition
 
 		// Only the coordinator owner may issue an explicit bounded retry.
 		// Issue a fresh serial so an old asynchronous completion cannot win.
-		Status Retry(const Ticket& ticket)
+		Status Retry(const Ticket& ticket, bool replacePublication = false)
 		{
 			auto lock = AcquireLock();
 			auto* e = Find(ticket);
@@ -361,6 +361,7 @@ namespace DX12Native::Acquisition
 			e->route = Route::Prepared;
 			e->exhausted = 0;
 			e->unsupported = 0;
+			if (replacePublication) e->acquired = 0;
 			e->started = Clock::now();
 			Emit(ticket.key, *e);
 			return View(ticket.key, *e, true);
