@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <cstdint>
 #include <cstddef>
 #include <functional>
@@ -23,6 +25,14 @@ namespace Util
 		return ValidRuntimePreparationLane(lane) && queued < kRuntimePreparationLaneLimits[static_cast<std::size_t>(lane)];
 	}
 
+	enum class RuntimeReservationStatus : uint8_t { Admitted, AwaitingCapacity, Closed, Unavailable, Failed };
+	struct RuntimeReservationResult
+	{
+		uint64_t id = 0;
+		RuntimeReservationStatus status = RuntimeReservationStatus::Unavailable;
+		uint64_t capacityGeneration = 0;
+	};
+
 	/** @brief Lifetime-safe access to the existing runtime task dispatcher.
 	 * Fence callbacks may outlive the feature, but cannot call a closed dispatcher. */
 	class RuntimeTaskGate
@@ -33,20 +43,39 @@ namespace Util
 		using TaggedSubmitter = std::function<bool(RuntimePreparationLane, Task)>;
 		using Reserver = std::function<uint64_t(RuntimePreparationLane)>;
 		using Completer = std::function<bool(uint64_t, Task)>;
+		using DetailedReserver = std::function<RuntimeReservationResult(RuntimePreparationLane)>;
 
 		explicit RuntimeTaskGate(Submitter submit) :
 			submitter([submit = std::move(submit)](RuntimePreparationLane, Task task) { return submit && submit(std::move(task)); }) {}
 		explicit RuntimeTaskGate(TaggedSubmitter submit, Reserver reserve = {}, Completer complete = {}) :
 			submitter(std::move(submit)), reserver(std::move(reserve)), completer(std::move(complete)) {}
 
+		explicit RuntimeTaskGate(TaggedSubmitter submit, DetailedReserver reserve, Completer complete,
+			std::shared_ptr<const std::atomic<uint64_t>> generation) :
+			submitter(std::move(submit)), completer(std::move(complete)), detailedReserver(std::move(reserve)),
+			capacityGeneration(std::move(generation)) {}
+
+		// A coalesced scheduler permission signal, independent of preparation work.
+		// The retained atomic may be read safely after dispatcher shutdown.
+		uint64_t CapacityGeneration() const
+		{
+			return capacityGeneration ? capacityGeneration->load(std::memory_order_acquire) : 0;
+		}
+
 		// A placeholder counts against admission quotas but is not dispatchable.
 		// Acquisition occurs outside all scheduler locks. Complete with an empty
 		// task to cancel, including on exception or a rejected engine snapshot.
-		uint64_t TryReserve(RuntimePreparationLane lane)
+		RuntimeReservationResult TryReserveDetailed(RuntimePreparationLane lane)
 		{
 			std::scoped_lock lock(mutex);
-			return reserver && ValidRuntimePreparationLane(lane) ? reserver(lane) : 0;
+			if (!submitter) return {0, RuntimeReservationStatus::Closed, CapacityGeneration()};
+			if (!ValidRuntimePreparationLane(lane)) return {0, RuntimeReservationStatus::Unavailable, CapacityGeneration()};
+			if (detailedReserver) return detailedReserver(lane);
+			if (!reserver) return {0, RuntimeReservationStatus::Unavailable, CapacityGeneration()};
+			const auto id = reserver(lane);
+			return {id, id ? RuntimeReservationStatus::Admitted : RuntimeReservationStatus::Failed, CapacityGeneration()};
 		}
+		uint64_t TryReserve(RuntimePreparationLane lane) { return TryReserveDetailed(lane).id; }
 		bool CompleteReservation(uint64_t id, Task task = {})
 		{
 			std::scoped_lock lock(mutex);
@@ -66,6 +95,7 @@ namespace Util
 			submitter = {};
 			reserver = {};
 			completer = {};
+			detailedReserver = {};
 		}
 
 	private:
@@ -73,6 +103,8 @@ namespace Util
 		TaggedSubmitter submitter;
 		Reserver reserver;
 		Completer completer;
+		DetailedReserver detailedReserver;
+		const std::shared_ptr<const std::atomic<uint64_t>> capacityGeneration;
 	};
 
 	// Legacy immediate admission predicate, retained for policy tests and clients.

@@ -536,6 +536,8 @@ namespace SIE
 		uint32_t runtimePreparationRunning = 0;
 		std::array<uint32_t, Util::kRuntimePreparationLaneCount> runtimePreparationQueuedByLane{}, runtimePreparationRunningByLane{};
 		uint64_t runtimePreparationRejected = 0;
+		// Shared with the lifetime-safe gate; increments only on queue capacity release or closure.
+		std::shared_ptr<std::atomic<uint64_t>> runtimePreparationCapacityGeneration = std::make_shared<std::atomic<uint64_t>>(1);
 		uint64_t nextRuntimeReservation = 0;
 		uint32_t shaderDispatchBurst = 0;
 		std::condition_variable_any conditionVariable;
@@ -1452,7 +1454,7 @@ namespace SIE
 		bool runtimeTaskAdmissionClosed = false;
 		std::shared_ptr<Util::RuntimeTaskGate> runtimeTaskGate;
 		bool TrySubmitRuntimeTask(Util::RuntimePreparationLane lane, std::function<void()> a_work);
-		uint64_t ReserveRuntimeTask(Util::RuntimePreparationLane lane);
+		Util::RuntimeReservationResult ReserveRuntimeTask(Util::RuntimePreparationLane lane);
 		bool CompleteRuntimeReservation(uint64_t id, std::function<void()> work);
 		void CloseRuntimeTaskAdmission();
 		ankerl::unordered_dense::map<std::string, ShaderCacheResult> shaderMap{};

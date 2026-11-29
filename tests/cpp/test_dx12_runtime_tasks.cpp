@@ -103,6 +103,43 @@ TEST_CASE("Closing a runtime gate serializes against concurrent submitters", "[d
 	CHECK_FALSE(gate.TrySubmit([] {}));
 }
 
+TEST_CASE("Detailed runtime reservation preserves capacity permission and legacy admission", "[dx12][runtime-task]")
+{
+	using namespace Util;
+	auto generation=std::make_shared<std::atomic<uint64_t>>(1);
+	bool full=true;
+	uint32_t attempts=0;
+	RuntimeTaskGate gate(
+		[](RuntimePreparationLane, RuntimeTaskGate::Task) { return true; },
+		[&](RuntimePreparationLane) {
+			++attempts;
+			return RuntimeReservationResult{full ? 0u : 7u,
+				full ? RuntimeReservationStatus::AwaitingCapacity : RuntimeReservationStatus::Admitted,
+				generation->load()};
+		},
+		[](uint64_t id, RuntimeTaskGate::Task) { return id==7; }, generation);
+	const auto denied=gate.TryReserveDetailed(RuntimePreparationLane::Material);
+	CHECK(denied.id==0);
+	CHECK(denied.status==RuntimeReservationStatus::AwaitingCapacity);
+	CHECK(denied.capacityGeneration==1);
+	for (uint32_t frame=0; frame<600; ++frame) {
+		if (gate.CapacityGeneration()!=denied.capacityGeneration)
+			(void)gate.TryReserveDetailed(RuntimePreparationLane::Material);
+	}
+	CHECK(attempts==1);
+	full=false;
+	generation->fetch_add(1);
+	CHECK(gate.CapacityGeneration()!=denied.capacityGeneration);
+	const auto admitted=gate.TryReserveDetailed(RuntimePreparationLane::Material);
+	CHECK(admitted.status==RuntimeReservationStatus::Admitted);
+	CHECK(admitted.id==7);
+	CHECK(gate.CompleteReservation(admitted.id, [] {}));
+	CHECK(gate.TryReserve(RuntimePreparationLane::Material)==7);
+	gate.Close();
+	CHECK(gate.TryReserveDetailed(RuntimePreparationLane::Material).status==RuntimeReservationStatus::Closed);
+	CHECK(gate.TryReserve(RuntimePreparationLane::Material)==0);
+}
+
 TEST_CASE("GPU retirement requires a real completion or device removal", "[dx12][fence]")
 {
 	using DX12Native::FenceValueRetired;

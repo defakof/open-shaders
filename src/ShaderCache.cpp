@@ -3512,7 +3512,8 @@ namespace SIE
 			runtimeTaskGate = std::make_shared<Util::RuntimeTaskGate>(
 				[this](Util::RuntimePreparationLane lane, std::function<void()> work) { return TrySubmitRuntimeTask(lane, std::move(work)); },
 				[this](Util::RuntimePreparationLane lane) { return ReserveRuntimeTask(lane); },
-				[this](uint64_t id, std::function<void()> work) { return CompleteRuntimeReservation(id, std::move(work)); });
+				[this](uint64_t id, std::function<void()> work) { return CompleteRuntimeReservation(id, std::move(work)); },
+				compilationSet.runtimePreparationCapacityGeneration);
 		return runtimeTaskGate;
 	}
 
@@ -3526,6 +3527,7 @@ namespace SIE
 			gate = std::move(runtimeTaskGate);
 			abandoned.swap(compilationSet.pendingRuntimePreparation);
 			compilationSet.runtimePreparationQueuedByLane = {};
+			compilationSet.runtimePreparationCapacityGeneration->fetch_add(1, std::memory_order_release);
 		}
 		// Release queued closures outside the dispatch lock.
 		compilationSet.conditionVariable.notify_all();
@@ -3560,24 +3562,27 @@ namespace SIE
 		return true;
 	}
 
-	uint64_t ShaderCache::ReserveRuntimeTask(Util::RuntimePreparationLane lane)
+	Util::RuntimeReservationResult ShaderCache::ReserveRuntimeTask(Util::RuntimePreparationLane lane)
 	{
-		if (!Util::ValidRuntimePreparationLane(lane)) return 0;
+		using Util::RuntimeReservationStatus;
 		std::scoped_lock lock(compilationSet.compilationMutex);
+		const auto generation = compilationSet.runtimePreparationCapacityGeneration->load(std::memory_order_relaxed);
+		if (!Util::ValidRuntimePreparationLane(lane)) return {0, RuntimeReservationStatus::Unavailable, generation};
+		if (runtimeTaskAdmissionClosed) return {0, RuntimeReservationStatus::Closed, generation};
 		const auto index = static_cast<size_t>(lane);
 		if (!Util::CanQueueRuntimePreparation(runtimeTaskAdmissionClosed,
 				static_cast<uint32_t>(compilationSet.pendingRuntimePreparation.size())) ||
 			!Util::RuntimePreparationLaneHasCapacity(lane, compilationSet.runtimePreparationQueuedByLane[index])) {
 			TracyPlot("CS::RuntimePreparationRejected", int64_t(++compilationSet.runtimePreparationRejected));
-			return 0;
+			return {0, RuntimeReservationStatus::AwaitingCapacity, generation};
 		}
 		const auto id = ++compilationSet.nextRuntimeReservation;
 		try {
 			compilationSet.pendingRuntimePreparation.push_back({ {}, 0, lane, id });
 			++compilationSet.runtimePreparationQueuedByLane[index];
 			TracyPlot("CS::RuntimePreparationQueued", int64_t(compilationSet.pendingRuntimePreparation.size()));
-			return id;
-		} catch (...) { return 0; }
+			return {id, RuntimeReservationStatus::Admitted, generation};
+		} catch (...) { return {0, RuntimeReservationStatus::Failed, generation}; }
 	}
 
 	bool ShaderCache::CompleteRuntimeReservation(uint64_t id, std::function<void()> work)
@@ -3596,6 +3601,7 @@ namespace SIE
 			} else {
 				--compilationSet.runtimePreparationQueuedByLane[static_cast<size_t>(it->lane)];
 				queue.erase(it);
+				compilationSet.runtimePreparationCapacityGeneration->fetch_add(1, std::memory_order_release);
 				TracyPlot("CS::RuntimePreparationQueued", int64_t(queue.size()));
 			}
 		}
@@ -5908,6 +5914,7 @@ namespace SIE
 			pendingRuntimePreparation.erase(it);
 			const auto lane = static_cast<size_t>(pending.lane);
 			--runtimePreparationQueuedByLane[lane];
+			runtimePreparationCapacityGeneration->fetch_add(1, std::memory_order_release);
 			++runtimePreparationRunningByLane[lane];
 			++runtimePreparationRunning;
 			shaderDispatchBurst = 0;

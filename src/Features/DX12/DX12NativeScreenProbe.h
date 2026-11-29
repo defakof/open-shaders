@@ -113,6 +113,8 @@ namespace DX12Native
 		std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> rasterCatalog;
 		std::vector<Source> rasterSources;
 		uint64_t nextRasterRevision = 0;
+		std::weak_ptr<Util::RuntimeTaskGate> blockedRasterGate;
+		uint64_t blockedRasterGeneration = 0;
 		uint32_t rasterCacheScope = 0, lastRasterFailure = UINT32_MAX, lastRasterAttempt = UINT32_MAX;
 		static constexpr uint32_t kTextureRetryFrames = 30u;
 		static constexpr size_t kMaxRasterPreparationSources = 32768;
@@ -173,6 +175,27 @@ namespace DX12Native
 			std::shared_ptr<const Eval> seed, std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalog)
 		{
 			if (!gate || rasterJob || (lastRasterFailure!=UINT32_MAX && frame-lastRasterFailure<30u)) return;
+			// A saturated scheduler is not a missing material revision. Wait for
+			// its coalesced capacity permission before rebuilding the input batch.
+			if (blockedRasterGate.lock()==gate && blockedRasterGeneration==gate->CapacityGeneration()) return;
+			const auto admission=gate->TryReserveDetailed(Util::RuntimePreparationLane::Material);
+			if (!admission.id) {
+				if (admission.status==Util::RuntimeReservationStatus::AwaitingCapacity ||
+					admission.status==Util::RuntimeReservationStatus::Closed) {
+					blockedRasterGate=gate;
+					blockedRasterGeneration=admission.capacityGeneration;
+				} else {
+					// Allocation/unsupported reservation is not capacity recovery.
+					// Preserve the existing bounded failure policy for this case.
+					lastRasterFailure=frame;
+				}
+				return;
+			}
+			blockedRasterGate.reset();
+			uint64_t reservation=admission.id;
+			const SKSE::stl::scope_exit cancelReservation([&]() noexcept {
+				if (reservation) (void)gate->CompleteReservation(reservation);
+			});
 			auto job=std::make_shared<RasterPreparation>();
 			job->scope=scope; job->queuedFrame=frame; job->revision=++nextRasterRevision; job->catalog=std::move(catalog);
 			job->seed=std::move(seed); job->previous=rasterCache;
@@ -208,7 +231,7 @@ namespace DX12Native
 			// Even a frame with no acquired material metadata needs an explicit
 			// invalid-material publication, not a failed raster submission.
 			std::weak_ptr<RasterPreparation> weak=job;
-			if (!gate->TrySubmit(Util::RuntimePreparationLane::Material,[weak,device=backend.d3d12Device] {
+			if (!gate->CompleteReservation(reservation,[weak,device=backend.d3d12Device] {
 				const auto retained=weak.lock();
 				if (!retained) return;
 				try {
@@ -222,6 +245,7 @@ namespace DX12Native
 				catch (...) { retained->failure="Raster material preparation failed"; }
 				retained->finished.store(true,std::memory_order_release);
 			})) return;
+			reservation=0;
 			rasterJob=std::move(job);
 			lastRasterAttempt=frame;
 		}
@@ -424,6 +448,7 @@ namespace DX12Native
 			rasterJob.reset(); rasterCache.reset(); rasterCatalog.reset(); rasterSources.clear();
 			unavailableRaster.reset(); unavailableSeed.reset();
 			rasterCacheScope=0; lastRasterFailure=UINT32_MAX; lastRasterAttempt=UINT32_MAX;
+			blockedRasterGate.reset(); blockedRasterGeneration=0;
 			reusedAllocations=0; submittedFrames=0;
 			specializedSaturationSamples=0; specializedTileMode=false; specializedWidth=0; specializedHeight=0;
 			for (auto& pending : submissions) if (pending) pending->discard=true;
