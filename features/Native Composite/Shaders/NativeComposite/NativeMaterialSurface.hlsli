@@ -18,7 +18,11 @@
 #define NATIVE_SPECIALIZED_INIT
 #define NATIVE_SPECIALIZED_LOCAL
 #endif
-struct Sample { float4 color; float4 normal; float4 f0; float4 emission; };
+// Local evaluation metadata only; the published material is still 32 bytes.
+static const uint ProceduralIceEvaluated=1u, ProceduralIceDetailed=2u,
+    ProceduralIceIncompatible=4u, ProceduralSnowMaskMissing=8u, ProceduralSnowEvaluated=16u;
+struct Sample { float4 color; float4 normal; float4 f0; float4 emission;
+    uint proceduralFlags; float snowCoverage; };
 float3 SrgbToLinear(float3 v)
 {
     v = max(v,0);
@@ -201,7 +205,10 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 (1u<<19u)|(1u<<20u)|(1u<<21u)|(1u<<23u)|(1u<<30u)|(1u<<31u);
             if(secondary || !raw.valid || !raw.covered || raw.auxiliaryKind!=0u ||
                projectionRow!=0xffffffffu || (raw.pixelDescriptor&excluded)!=0u ||
-               (raw.vertexDescriptor&6u)!=0u || (technique!=0u && technique!=11u)) return result;
+               (raw.vertexDescriptor&6u)!=0u || (technique!=0u && technique!=11u)) {
+                result.proceduralFlags=ProceduralIceIncompatible;
+                return result;
+            }
             n=raw.normal;
             color=raw.color.rgb;
             if(stationary) footprint=NativeProceduralFootprint(rayOffsetX,rayOffsetY);
@@ -231,6 +238,8 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         result.normal=float4(normalize(local),ice.roughness);
         result.f0=float4(NativeSnowF0.xxx,0.0);
         result.emission=float4(0,0,0,1);
+        result.proceduralFlags=ProceduralIceEvaluated |
+            ((stationary && footprint>0.0)?ProceduralIceDetailed:0u);
         rawUsed=triData.rasterLocal;
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
         NativeSpecializedKnownMissing(specialized,NativeSpecializedKnownBits);
@@ -720,6 +729,8 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 result.normal=float4(normalize(localIce),ice.roughness);
                 result.f0=float4(NativeSnowF0.xxx,0.0);
                 result.emission=float4(0,0,0,1);
+                result.proceduralFlags|=ProceduralIceEvaluated;
+                // Only certified stationary early-route detail is counted.
                 proceduralIce=true;
             }
         }
@@ -727,6 +738,11 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     // The ABI publishes one set of base parameters. This is explicitly
     // an approximation for fractional area coverage, exact at endpoints.
     float snowCoverage=proceduralSnow && projectionApplied ? snow.coverage : 0.0;
+    if(proceduralSnow && projectionApplied) {
+        result.proceduralFlags|=ProceduralSnowEvaluated;
+        result.snowCoverage=snowCoverage;
+        if(snowCoverage>=1.0) result.proceduralFlags&=~(ProceduralIceEvaluated|ProceduralIceDetailed);
+    }
     if(snowCoverage>0.0) {
         float3 snowBase=snow.diffuseReflectance;
         if((binding.flags&1u)!=0u) snowBase*=SrgbToLinear(color);

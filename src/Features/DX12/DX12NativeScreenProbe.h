@@ -27,7 +27,10 @@ namespace DX12Native
 		static constexpr uint32_t kDiagnosticCounterStart = kCoverageCounterCount + NativePBR::SpecializedMaterial::CounterWords;
 		static constexpr uint32_t kDiagnosticCounterCount = 9;
 		static_assert(kDiagnosticCounterStart == 29); // D02 shader counter offset, after unchanged specialized counters
-		static constexpr uint32_t kCounterCount = kDiagnosticCounterStart + kDiagnosticCounterCount;
+		static constexpr uint32_t kProceduralCounterStart = kDiagnosticCounterStart + kDiagnosticCounterCount;
+		static constexpr uint32_t kProceduralCounterCount = 6;
+		static_assert(kProceduralCounterStart == 38);
+		static constexpr uint32_t kCounterCount = kProceduralCounterStart + kProceduralCounterCount;
 		static constexpr uint64_t kSpecializedCounterOffset = kCoverageCounterCount * sizeof(uint32_t);
 		static constexpr uint64_t kCounterBytes = kCounterCount * sizeof(uint32_t);
 		static constexpr uint64_t kTimestampOffset=(kCounterBytes+7u)&~7ull;
@@ -297,6 +300,7 @@ namespace DX12Native
 			bool specializedTileMode=false;
 			std::array<uint32_t,15> specializedPropertyOverflow{};
 			std::array<uint32_t,kDiagnosticCounterCount> rasterRejections{};
+			std::array<uint32_t,kProceduralCounterCount> proceduralReceivers{};
 			double gpuMilliseconds=-1.0;
 			uint32_t reusedAllocations=0, submittedFrames=0;
 		};
@@ -466,6 +470,7 @@ namespace DX12Native
 					result.specializedRequested=result.specializedAllocated+result.specializedOverflow;
 					for(size_t n=0;n<result.specializedPropertyOverflow.size();++n) result.specializedPropertyOverflow[n]=counts[14+n];
 				for(size_t n=0;n<result.rasterRejections.size();++n) result.rasterRejections[n]=counts[kDiagnosticCounterStart+n];
+					for(size_t n=0;n<result.proceduralReceivers.size();++n) result.proceduralReceivers[n]=counts[kProceduralCounterStart+n];
 					const D3D12_RANGE noWrite{};
 					pending->readback->Unmap(0,&noWrite);
 					result.gpuMilliseconds=pending->timing.Read(pending->readback.get(),kTimestampOffset);

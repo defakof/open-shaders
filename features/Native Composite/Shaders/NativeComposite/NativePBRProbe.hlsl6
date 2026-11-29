@@ -81,7 +81,7 @@ uint2 PackHalf4(float4 value)
     uint4 bits=f32tof16(clamp(value,-65504.0,65504.0));
     return uint2(bits.x | (bits.y<<16),bits.z | (bits.w<<16));
 }
-groupshared uint GroupCounts[21]; // first 12 coverage counters, then nine D02 visibility outcomes
+groupshared uint GroupCounts[27]; // 12 coverage, nine D02 outcomes, six procedural counters
 
 // Non-opaque instances are marked in the TLAS; do not commit a candidate
 // without a resident alpha texture and an authoritative comparison function.
@@ -347,12 +347,17 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         blended.normal+=surface.normal*weight;
         blended.f0+=surface.f0*weight;
         blended.emission+=surface.emission*weight;
+        blended.proceduralFlags|=surface.proceduralFlags&(ProceduralIceEvaluated|ProceduralIceDetailed);
         used+=weight;
     }
     if (used<=1e-6 || dot(blended.normal.xyz,blended.normal.xyz)<=1e-8) return result;
     blended.color.rgb/=used;
     blended.normal=float4(normalize(blended.normal.xyz),clamp(blended.normal.w/used,0.045,1.0));
     blended.f0/=used; blended.emission/=used;
+    if (terrainSnowReady) {
+        blended.proceduralFlags|=ProceduralSnowEvaluated;
+        blended.snowCoverage=saturate(proceduralWeight/used);
+    }
     if (terrainRow!=0xffffffffu) {
         const float4 snow=asfloat(ProjectionRecords.Load(int3(6,terrainRow,0)));
         if ((raw.pixelDescriptor&(1u<<21u))!=0u && all(isfinite(snow)) &&
@@ -945,8 +950,24 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     result=EvaluateMaterialTriangle(binding,material,tri,mapped.x,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
         identity,identity,ParallaxEnabled!=0u,false,ParallaxShadowEnabled!=0u,MaterialMipBias,
         projectionRow,worldPosition,noise,raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+    // Missing required coverage input is diagnostic evidence, not an ownership gate.
+    bool ordinarySnow=raw.auxiliaryKind==2u &&
+        ((raw.pixelDescriptor>>24u)&63u)==0u &&
+        (raw.pixelDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
+        (raw.pixelDescriptor&(1u<<1u))==0u;
+    if(ordinarySnow) {
+        bool maskMissing=projectionRow==0xffffffffu;
+        if(!maskMissing) {
+            uint4 meta=ProjectionRecords.Load(int3(0,projectionRow,0));
+            uint4 roles=ProjectionRecords.Load(int3(7,projectionRow,0));
+            maskMissing=meta.z!=projectionRow || roles.w>=NativeProjectionTextureCapacity;
+        }
+        if(maskMissing) result.proceduralFlags|=ProceduralSnowMaskMissing;
+    }
     if (!rawUsed || result.color.a==SurfaceInvalidReceiver) {
+        uint proceduralFailure=result.proceduralFlags&(ProceduralIceIncompatible|ProceduralSnowMaskMissing);
         result=(Sample)0; result.color.a=SurfaceEvaluationFailed;
+        result.proceduralFlags=proceduralFailure;
         coat=(NativeCoatSample)0; shadow=(NativeParallaxShadowSample)0; return result;
     }
     if (HasEvaluatedNativeBase(result.color.a)) {
@@ -1219,7 +1240,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
 void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     if (CollectStats != 0u) {
-        if (lane < 21) GroupCounts[lane]=0;
+        if (lane < 27) GroupCounts[lane]=0;
         GroupMemoryBarrierWithGroupSync();
     }
     const bool inBounds=all(id.xy<GridSize);
@@ -1271,6 +1292,16 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
             if (rayIssued) InterlockedAdd(GroupCounts[9],1u);
             if (!rayIssued && rawUsed && HasEvaluatedNativeBase(result.color.a)) InterlockedAdd(GroupCounts[10],1u);
             if (unresolvedUntraced) InterlockedAdd(GroupCounts[11],1u);
+            if (HasEvaluatedNativeBase(result.color.a)) {
+                if((result.proceduralFlags&ProceduralIceEvaluated)!=0u) InterlockedAdd(GroupCounts[21],1u);
+                if((result.proceduralFlags&ProceduralIceDetailed)!=0u) InterlockedAdd(GroupCounts[22],1u);
+                if((result.proceduralFlags&ProceduralSnowEvaluated)!=0u) {
+                    if(result.snowCoverage>=1.0) InterlockedAdd(GroupCounts[24],1u);
+                    else if(result.snowCoverage>0.0) InterlockedAdd(GroupCounts[23],1u);
+                }
+            }
+            if((result.proceduralFlags&ProceduralSnowMaskMissing)!=0u) InterlockedAdd(GroupCounts[25],1u);
+            if((result.proceduralFlags&ProceduralIceIncompatible)!=0u) InterlockedAdd(GroupCounts[26],1u);
         }
     }
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
@@ -1306,7 +1337,7 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
 #endif
     if (CollectStats != 0u) {
         GroupMemoryBarrierWithGroupSync();
-        if (lane < 21) {
+        if (lane < 27) {
             uint ignored;
             // Keep specialized counter words 12..28 unchanged.
             const uint word=lane<12u ? lane : 29u+lane-12u;
