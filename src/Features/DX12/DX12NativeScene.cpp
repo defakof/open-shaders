@@ -1412,10 +1412,13 @@ const RE::TESObjectREFR* DX12NativeScene::ObserveDrawOwner(RE::BSGeometry& geome
 	return observation.owner;
 }
 
-std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::TryReuseOrdinaryRasterMaterial(RE::BSGeometry& geometry)
+std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::TryReuseOrdinaryRasterMaterial(RE::BSGeometry& geometry,
+	DrawOwnerObservation& ownerObservation, bool staticOwnerCovered, OrdinaryDrawWitness& witness)
 {
-	// Existing prepared static caster evidence selects the optimization, but
-	// cannot certify a material revision. Never use it as material authority.
+	CS_DRAW_ZONE("DX12::Acquisition::OrdinaryCandidate");
+	// The material cache and live value checks are independent of ray
+	// correspondence. Existing static caster evidence can only avoid an
+	// owner lookup; it is not a material revision or prerequisite.
 	auto& draws = fullNativeRasterDraws;
 	++draws.ordinaryCacheCandidates;
 	if (rasterMaterialCache.empty() ||
@@ -1445,30 +1448,45 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::TryReuseOrd
 	auto* set = material->textureSet.get();
 	const auto* expected = REL::Relocation<const RE::NiRTTI*>{ RE::BSTextureSet::Ni_RTTI }.get();
 	if (!set || !expected || !set->GetRTTI() || !set->GetRTTI()->IsKindOf(expected)) return {};
+	if (!staticOwnerCovered) {
+		// Keep the transitional route restricted to static placements, even
+		// before acceleration or character-caster preparation is available.
+		const auto* owner = ObserveDrawOwner(geometry, ownerObservation);
+		const auto* object = owner && ownerObservation.read ? owner->data.objectReference : nullptr;
+		if (!object || object->formType != RE::FormType::Static || owner->IsDynamicForm() || owner->IsActor() || geometry.GetControllers()) return {};
+	}
 
 	CS_DRAW_ZONE("DX12::Acquisition::OrdinaryLiveWitness");
 	++draws.ordinaryLiveWitnesses;
-	const auto textures = NativePBR::CaptureTextureSetSnapshot(set);
-	if (!textures || textures->oversized || textures != entry.textures) return {};
-	const auto catalog = textures->editorId.empty() ? nullptr : NativePBR::MaterialCatalog::Shared().GetSnapshot();
-	if (catalog != entry.ordinaryCatalog) return {};
-	DX12Native::Acquisition::OrdinaryMaterialWitness live;
+	++draws.textureSnapshotReads;
+	witness.textures = NativePBR::CaptureTextureSetSnapshot(set);
+	auto& live = witness.material.emplace();
 	live.observedShaderFlags = flags;
+	++draws.authoredFlagReads;
 	live.authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
+	++draws.nifParameterReads;
 	NativePBR::ReadNifParameters(*property, live.nifThinSurface, live.nifFuzz);
 	live.alpha = material->materialAlpha;
 	live.clampMode = material->textureClampMode;
+	++draws.materialUvReads;
 	live.uvTransform = { material->texCoordOffset[0].x, material->texCoordOffset[0].y,
 		material->texCoordScale[0].x, material->texCoordScale[0].y };
 	live.colorOffset = runtime.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) ? 0u : UINT32_MAX;
-	if (!DX12Native::Acquisition::CanReuseOrdinaryMaterial(entry.scalars, live,
-		entry.textures, textures, entry.ordinaryCatalog, catalog)) return {};
+	const auto& textures = witness.textures;
+	const auto catalog = textures && !textures->editorId.empty() ? NativePBR::MaterialCatalog::Shared().GetSnapshot() : nullptr;
+	if (!textures || textures->oversized || !DX12Native::Acquisition::CanReuseOrdinaryMaterial(entry.scalars, live,
+		entry.textures, textures, entry.ordinaryCatalog, catalog)) {
+		++draws.ordinaryRejectedWitnesses;
+		return {};
+	}
 	++draws.ordinaryCacheHits;
+	if (!staticOwnerCovered) ++draws.ordinaryIndependentHits;
 	++draws.materialSnapshotHits;
 	return entry.snapshot;
 }
 
-std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRasterMaterial(RE::BSGeometry& geometry, DrawOwnerObservation& ownerObservation)
+std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRasterMaterial(RE::BSGeometry& geometry, DrawOwnerObservation& ownerObservation,
+	const OrdinaryDrawWitness& witness)
 {
 	CS_DRAW_ZONE("DX12::RasterInputs::MaterialSnapshot");
 	++fullNativeRasterDraws.expensiveMaterialObservations;
@@ -1480,7 +1498,8 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> classificationCatalog;
 	bool ordinaryLighting = false;
 	const auto getOwner = [&]() { return ObserveDrawOwner(geometry, ownerObservation); };
-	if (base && NativePBR::HasGrassMaterialSource(*base)) {
+	if (base && !witness.material && NativePBR::HasGrassMaterialSource(*base)) {
+		++fullNativeRasterDraws.grassSourceReads;
 		const auto source=NativePBR::ReadGrassMaterialSource(*base);
 		if (source && base->material && base->material->GetType()==RE::BSShaderMaterial::Type::kLighting) {
 			const auto* material=static_cast<const RE::BSLightingShaderMaterialBase*>(base->material);
@@ -1490,6 +1509,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 			scalars.observedShaderFlags=static_cast<uint64_t>(base->flags.underlying());
 			scalars.nifThinSurface=source->thin; scalars.nifFuzz=source->fuzz;
 			scalars.alpha=material->materialAlpha; scalars.clampMode=material->textureClampMode;
+			++fullNativeRasterDraws.materialUvReads;
 			scalars.uvTransform={material->texCoordOffset[0].x,material->texCoordOffset[0].y,material->texCoordScale[0].x,material->texCoordScale[0].y};
 			scalars.textureSetEditorId=source->textures.editorId;
 			scalars.texturePaths=source->textures.paths;
@@ -1498,9 +1518,19 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		}
 	} else if (base && base->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
 		const auto* property = static_cast<const RE::BSLightingShaderProperty*>(base);
-		scalars.authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
-		scalars.observedShaderFlags = static_cast<uint64_t>(property->flags.underlying());
-		NativePBR::ReadNifParameters(*property, scalars.nifThinSurface, scalars.nifFuzz);
+		if (witness.material) {
+			// Same original draw, no intervening engine invocation. The
+			// rejected candidate already acquired all these owned values.
+			++fullNativeRasterDraws.ordinaryWitnessReuses;
+			DX12Native::Acquisition::ApplyOrdinaryMaterialWitness(scalars, *witness.material);
+			textures = witness.textures;
+		} else {
+			++fullNativeRasterDraws.authoredFlagReads;
+			scalars.authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
+			scalars.observedShaderFlags = static_cast<uint64_t>(property->flags.underlying());
+			++fullNativeRasterDraws.nifParameterReads;
+			NativePBR::ReadNifParameters(*property, scalars.nifThinSurface, scalars.nifFuzz);
+		}
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		if (property->flags.any(Flag::kProjectedUV) && property->flags.any(Flag::kVertexLighting)) {
 			const auto* reference = getOwner();
@@ -1517,8 +1547,10 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		if (property->material && property->material->GetType() == RE::BSShaderMaterial::Type::kLighting) {
 			const auto* material = static_cast<const RE::BSLightingShaderMaterialBase*>(property->material);
 			materialIdentity = reinterpret_cast<uintptr_t>(material);
-			scalars.alpha = material->materialAlpha;
-			scalars.clampMode = material->textureClampMode;
+			if (!witness.material) {
+				scalars.alpha = material->materialAlpha;
+				scalars.clampMode = material->textureClampMode;
+			}
 			// The original deferred draw still owns depth, coverage and opacity.
 			// Restrict retirement to ordinary or legacy multilayer opaque shapes.
 			const auto feature = material->GetFeature();
@@ -1529,8 +1561,11 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 				geometry.AsTriShape() && !geometry.AsDynamicTriShape() &&
 				(feature == RE::BSShaderMaterial::Feature::kDefault ||
 				 feature == RE::BSShaderMaterial::Feature::kMultilayerParallax);
-			scalars.uvTransform = { material->texCoordOffset[0].x, material->texCoordOffset[0].y,
-				material->texCoordScale[0].x, material->texCoordScale[0].y };
+			if (!witness.material) {
+				++fullNativeRasterDraws.materialUvReads;
+				scalars.uvTransform = { material->texCoordOffset[0].x, material->texCoordOffset[0].y,
+					material->texCoordScale[0].x, material->texCoordScale[0].y };
+			}
 			// The vanilla landscape material has a base diffuse/normal pair
 			// followed by five additional pairs. The per-pixel weights are
 			// already published in ABI v6; acquire their real texture names.
@@ -1583,10 +1618,14 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 					}
 				}
 			}
-			auto* set = material->textureSet.get();
-			const auto* expected = REL::Relocation<const RE::NiRTTI*>{ RE::BSTextureSet::Ni_RTTI }.get();
-			if (set && expected && set->GetRTTI() && set->GetRTTI()->IsKindOf(expected))
-				textures = NativePBR::CaptureTextureSetSnapshot(set);
+			if (!witness.material) {
+				auto* set = material->textureSet.get();
+				const auto* expected = REL::Relocation<const RE::NiRTTI*>{ RE::BSTextureSet::Ni_RTTI }.get();
+				if (set && expected && set->GetRTTI() && set->GetRTTI()->IsKindOf(expected)) {
+					++fullNativeRasterDraws.textureSnapshotReads;
+					textures = NativePBR::CaptureTextureSetSnapshot(set);
+				}
+			}
 		}
 	} else if (base && base->material && base->material->GetType() == RE::BSShaderMaterial::Type::kEffect) {
 		const auto* effect = static_cast<const RE::BSEffectShaderMaterial*>(base->material);
@@ -1601,6 +1640,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		source.texturePaths = { path(effect->sourceTexture.get(), effect->sourceTexturePath.c_str()),
 			path(effect->greyscaleTexture.get(), effect->greyscaleTexturePath.c_str()) };
 		source.baseColor = { effect->baseColor.red, effect->baseColor.green, effect->baseColor.blue, effect->baseColor.alpha };
+		++fullNativeRasterDraws.materialUvReads;
 		source.uvTransform = { effect->texCoordOffset[0].x, effect->texCoordOffset[0].y,
 			effect->texCoordScale[0].x, effect->texCoordScale[0].y };
 		source.falloff = { effect->falloffStartAngle, effect->falloffStopAngle,
@@ -1609,7 +1649,8 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		source.softFalloffDepth = effect->softFalloffDepth;
 		source.clampMode = static_cast<int32_t>(effect->effectClampMode.get());
 	}
-	scalars.colorOffset = runtime.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) ? 0u : UINT32_MAX;
+	if (!witness.material)
+		scalars.colorOffset = runtime.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) ? 0u : UINT32_MAX;
 	const bool discovery = collectMaterialDiscovery.load(std::memory_order_relaxed) &&
 		globals::state && globals::state->IsDeveloperMode();
 	const bool intrinsicOpaque=scalars.rasterOpaqueIceCandidate;
@@ -1787,10 +1828,12 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 		// A shared property pointer does not prove identical material inputs:
 		// vertex color participation, placement overrides and live material
 		// revisions can differ. Intern the immutable observed source instead.
-		auto source = coveredStatic ? TryReuseOrdinaryRasterMaterial(geometry) : nullptr;
+		OrdinaryDrawWitness witness;
+		auto source = TryReuseOrdinaryRasterMaterial(geometry, ownerObservation, coveredStatic, witness);
 		if (!source) {
-			if (coveredStatic) ++draws.ordinaryCacheMisses;
-			source = ObserveRasterMaterial(geometry, ownerObservation);
+			++draws.ordinaryCacheMisses;
+			CS_DRAW_ZONE("DX12::Acquisition::OrdinaryCandidateMiss");
+			source = ObserveRasterMaterial(geometry, ownerObservation, witness);
 		}
 		if (source) {
 			const auto [entry, inserted] = draws.materialOrdinals.try_emplace(source.get(), uint32_t(draws.materialSources.size()+1));
@@ -2962,6 +3005,11 @@ json DX12NativeScene::GetStatus() const
 			{ "iceClassificationPreparedHits", draws.iceClassificationHits }, { "iceClassificationMisses", draws.iceClassificationMisses },
 			{ "ordinaryCacheCandidates", draws.ordinaryCacheCandidates }, { "ordinaryCacheHits", draws.ordinaryCacheHits },
 			{ "ordinaryCacheMisses", draws.ordinaryCacheMisses }, { "ordinaryLiveWitnesses", draws.ordinaryLiveWitnesses },
+			{ "ordinaryIndependentHits", draws.ordinaryIndependentHits }, { "ordinaryRejectedWitnesses", draws.ordinaryRejectedWitnesses },
+			{ "ordinaryWitnessReuses", draws.ordinaryWitnessReuses },
+			{ "authoredFlagReads", draws.authoredFlagReads }, { "nifParameterReads", draws.nifParameterReads },
+			{ "textureSnapshotReads", draws.textureSnapshotReads }, { "materialUvReads", draws.materialUvReads },
+			{ "grassSourceReads", draws.grassSourceReads },
 			{ "staticOwnerBypasses", draws.staticOwnerBypasses },
 			{ "integerIdentity", true }, { "rasterDrawRecords", draws.drawRecords.size() },
 			{ "rawInputPublished", bool(rawInputCapture.GetForFrame(draws.stamp.frame)) },

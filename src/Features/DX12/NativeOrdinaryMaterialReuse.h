@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <memory>
 
 namespace DX12Native::Acquisition
 {
@@ -30,6 +31,31 @@ namespace DX12Native::Acquisition
 			cached.alpha == live.alpha && cached.clampMode == live.clampMode &&
 			cached.uvTransform == live.uvTransform && cached.colorOffset == live.colorOffset;
 	}
+
+	// Copy the exact already observed values into the ordinary slow path.
+	// This deliberately excludes classification, placement and visibility.
+	template<class Source>
+	void ApplyOrdinaryMaterialWitness(Source& source, const OrdinaryMaterialWitness& live)
+	{
+		source.observedShaderFlags = live.observedShaderFlags;
+		source.authoredShaderFlags = live.authoredShaderFlags;
+		source.nifThinSurface = live.nifThinSurface;
+		source.nifFuzz = live.nifFuzz;
+		source.alpha = live.alpha;
+		source.clampMode = live.clampMode;
+		source.uvTransform = live.uvTransform;
+		source.colorOffset = live.colorOffset;
+	}
+
+	// Stack-only, one original draw callback. A rejected candidate can pass
+	// these already acquired values to the slow route; never retain this
+	// object in the persistent cache or across an engine callback.
+	template<class Texture>
+	struct OrdinaryDrawWitness
+	{
+		std::optional<OrdinaryMaterialWitness> material;
+		std::shared_ptr<const Texture> textures;
+	};
 
 	// The caller holds immutable texture/catalog publications. A failed
 	// witness always uses the existing live observation route.

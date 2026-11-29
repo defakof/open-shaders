@@ -3,6 +3,7 @@
 #include "../OverlayFeature.h"
 #include "DX12NativeAcceleration.h"
 #include "DX12NativeAcquisition.h"
+#include "NativeOrdinaryMaterialReuse.h"
 #include "DX12NativeLightWorker.h"
 #include "DX12NativeRasterCapture.h"
 #include "DX12NativeWorldFrame.h"
@@ -225,6 +226,8 @@ private:
 		uint32_t originalDrawCalls = 0, expensiveMaterialObservations = 0, ownerQueries = 0, ownerReuses = 0;
 		uint32_t iceClassificationHits = 0, iceClassificationMisses = 0;
 		uint32_t ordinaryCacheCandidates = 0, ordinaryCacheHits = 0, ordinaryCacheMisses = 0, ordinaryLiveWitnesses = 0;
+		uint32_t ordinaryIndependentHits = 0, ordinaryRejectedWitnesses = 0, ordinaryWitnessReuses = 0;
+		uint32_t authoredFlagReads = 0, nifParameterReads = 0, textureSnapshotReads = 0, materialUvReads = 0, grassSourceReads = 0;
 		uint32_t staticOwnerBypasses = 0;
 		uint32_t activeGeometry = 0, activeMaterial = 0, nextRasterDraw = 0;
 		uint32_t activeSceneInstance = 0, activePrimitiveCount = 0;
@@ -299,8 +302,11 @@ private:
 	// Stack-only witness, never a cross-frame identity or async input.
 	struct DrawOwnerObservation { bool queried = false, read = false; const RE::TESObjectREFR* owner = nullptr; };
 	const RE::TESObjectREFR* ObserveDrawOwner(RE::BSGeometry& geometry, DrawOwnerObservation& observation);
-	std::shared_ptr<const DX12::PreparedMaterialSource> TryReuseOrdinaryRasterMaterial(RE::BSGeometry& geometry);
-	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry, DrawOwnerObservation& owner);
+	using OrdinaryDrawWitness = DX12Native::Acquisition::OrdinaryDrawWitness<NativePBR::TextureSetSnapshot>;
+	std::shared_ptr<const DX12::PreparedMaterialSource> TryReuseOrdinaryRasterMaterial(RE::BSGeometry& geometry,
+		DrawOwnerObservation& owner, bool staticOwnerCovered, OrdinaryDrawWitness& witness);
+	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry,
+		DrawOwnerObservation& owner, const OrdinaryDrawWitness& witness);
 	NativePBR::RawInputCapture rawInputCapture;
 	std::unique_ptr<DX12Native::DirectLightingTrace> fullNativeDirect;
 	void DispatchFullNativeIndirect();

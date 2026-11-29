@@ -891,3 +891,37 @@ TEST_CASE("Ordinary raster cache requires live value and immutable source eviden
 	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, std::make_shared<const int>(1), catalog, catalog));
 	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, std::make_shared<const int>(2)));
 }
+
+TEST_CASE("Rejected ordinary draw transfers acquired witness to observation without rereading", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	OrdinaryMaterialWitness cached;
+	cached.authoredShaderFlags = 9;
+	cached.observedShaderFlags = 7;
+	cached.clampMode = 1;
+	const auto textures = std::make_shared<const int>(1);
+	const auto catalog = std::make_shared<const int>(2);
+	uint32_t metadataAcquisitions = 0, rejected = 0, fullObservations = 0;
+	for (uint32_t frame = 0; frame < 600; ++frame) {
+		OrdinaryDrawWitness<int> draw;
+		++metadataAcquisitions; // models the actual required live witness
+		draw.material = cached;
+		draw.textures = textures;
+		if (frame == 300) {
+			draw.material->nifFuzz = std::array<float, 2>{1, 2};
+			draw.material->uvTransform = {0, 0, 2, 1};
+			draw.textures = std::make_shared<const int>(3);
+		}
+		if (!CanReuseOrdinaryMaterial(cached, *draw.material, textures, draw.textures, catalog, catalog)) {
+			++rejected;
+			++fullObservations;
+			OrdinaryMaterialWitness observed;
+			ApplyOrdinaryMaterialWitness(observed, *draw.material);
+			CHECK(MatchesOrdinaryMaterial(observed, *draw.material));
+			CHECK(draw.textures != textures);
+		}
+	}
+	CHECK(metadataAcquisitions == 600); // no false zero-acquisition claim
+	CHECK(rejected == 1);
+	CHECK(fullObservations == 1);
+}

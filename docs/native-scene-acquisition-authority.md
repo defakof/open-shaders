@@ -177,3 +177,40 @@ full observation count. Worker B must provide authoritative lifetime/revision
 evidence before replacing this witness with a cheap revision check; Worker C
 must provide completion/residency/capacity events. Do not use geometry revision
 as a substitute, or install a parallel identity or task dispatcher.
+
+## Convergence checkpoint after 55bf0ce
+
+The branch still had no Worker B/C convergence commits at inspection.
+No new coordinator, persistent cache, identity, source revision, or scheduler
+was introduced. Ordinary static material reuse now runs independently of the
+character-caster branch and acceleration correspondence. If static caster
+evidence is already available it only avoids a live owner lookup; otherwise
+the original draw must establish a static, non-actor, non-dynamic owner
+using the existing stack-only owner observation. Without that evidence the
+existing observation route remains authoritative. This is intentionally not
+a claim of lifetime-safe static source identity: the exact live material and
+texture witness remains mandatory.
+
+A rejected candidate passes its already captured metadata and immutable
+texture snapshot directly to ObserveRasterMaterial in the same original
+draw callback. No witness persists across a draw boundary. The original
+classification, placement and visibility checks still run. Early rejections
+before witness capture use the normal observation. Instrumentation now counts
+authored flag calls, NIF parameter calls, texture snapshot calls (each non-null
+call includes eight live path reads, and some misses do additional signature
+reads), UV reads, grass source reads, independent cache hits and rejected
+witness transfers. OrdinaryCandidate, OrdinaryLiveWitness and
+OrdinaryCandidateMiss Tracy zones distinguish lookup and miss costs.
+The 600-frame fixture models the shared value transfer helper, not a real
+engine draw, scheduler integration or elimination of steady-state acquisition.
+
+Remaining contracts: Worker B must supply source-owned lifetime tokens
+with destruction/reuse invalidation, independent authored material and TXST
+content revisions, current scope/session validation and revision-bound prepared
+material lookup/publication independent of acceleration. Worker C must
+expose bounded admission/backpressure events, completion and residency
+events and permission delivery independent of saturated preparation queues.
+NativeScreenProbe still uses its existing finished-job check and frame-based
+texture retry cadence. Do not wire tickets to opaque pointers or geometry
+revisions, or claim targeted natural observation has been integrated without
+these source contracts. The coordinator remains unchanged.
