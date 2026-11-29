@@ -2798,7 +2798,7 @@ json DX12NativeScene::GetStatus() const
 			{ "armed", acquired.armed }, { "disarmed", acquired.disarmed },
 			{ "drawAuthorizations", acquired.drawAuthorizations }, { "drawDenied", acquired.drawDenied },
 			{ "outstandingDraws", acquired.outstandingDraws }, { "defaultGameplayDrawBudget", 0u },
-			{ "pendingEvents", acquired.pendingEvents }, { "activeRequests", acquired.activeRequests },
+			{ "pendingEvents", acquired.pendingEvents }, { "activeRequests", acquired.activeRequests }, { "retainedResults", acquired.retainedResults },
 			{ "maxPendingAgeMs", acquired.maxPendingAgeMs }, { "retired", acquired.retired },
 			{ "stalePublications", acquired.stalePublications }, { "coordinatorExecutedDraws", 0u }, { "defaultLoadingDrawBudget", 0u },
 			{ "contendedLocks", acquired.contendedLocks }, { "lockWaitNs", acquired.lockWaitNs }, { "abandonedDraws", acquired.abandonedDraws } };

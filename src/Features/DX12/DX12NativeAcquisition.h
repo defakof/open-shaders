@@ -72,7 +72,7 @@ namespace DX12Native::Acquisition
 		uint64_t admitted = 0, deduplicated = 0, suppressed = 0, capacityRejected = 0;
 		uint64_t permissions = 0, failures = 0, armed = 0, disarmed = 0;
 		uint64_t drawAuthorizations = 0, drawDenied = 0, retries = 0;
-		size_t entries = 0, outstandingDraws = 0, pendingEvents = 0, activeRequests = 0;
+		size_t entries = 0, outstandingDraws = 0, pendingEvents = 0, activeRequests = 0, retainedResults = 0;
 		uint64_t retired = 0, stalePublications = 0, maxPendingAgeMs = 0;
 		uint64_t contendedLocks = 0, lockWaitNs = 0, abandonedDraws = 0;
 	};
@@ -107,6 +107,7 @@ namespace DX12Native::Acquisition
 	{
 	public:
 		static constexpr size_t kCapacity = 8192;
+		static constexpr size_t kRetainedCapacity = 8192;
 		static constexpr uint32_t kRetries = 2;
 		explicit Coordinator(bool requireScope = false) : scopeRequired(requireScope) {}
 
@@ -116,6 +117,26 @@ namespace DX12Native::Acquisition
 			if (!request.key.scope || !request.key.identity || !request.key.revision || !request.consumers ||
 				(scopeRequired && request.key.scope != activeScope))
 				return {};
+			if (auto cached = retained.find(request.key); cached != retained.end()) {
+				auto& e = cached->second;
+				const auto added = request.requirements & ~e.requirements;
+				if (!added) {
+					const auto newConsumers = request.consumers & ~e.consumers;
+					e.consumers |= request.consumers;
+					if (newConsumers) Emit(cached->first, e);
+					++counters.deduplicated; ++counters.suppressed;
+					return View(cached->first, e, false);
+				}
+				// New properties reopen the existing subscription, not the already
+				// resolved property subset. Backpressure preserves the cached result.
+				if (entries.size() + notifications.size() >= kCapacity) {
+					++counters.capacityRejected;
+					Status denied;
+					denied.admissionGeneration = AdmissionGeneration();
+					return denied;
+				}
+				entries.insert(retained.extract(cached));
+			}
 			if (auto it = entries.find(request.key); it != entries.end()) {
 				auto& e = it->second;
 				const auto newConsumers = request.consumers & ~e.consumers;
@@ -159,7 +180,7 @@ namespace DX12Native::Acquisition
 		Status Read(const Ticket& ticket) const
 		{
 			auto lock = AcquireLock();
-			const auto* e = Find(ticket);
+			const auto* e = FindResult(ticket);
 			return e ? View(ticket.key, *e, false) : Status{ticket, State::Invalidated};
 		}
 
@@ -195,8 +216,9 @@ namespace DX12Native::Acquisition
 			}
 			return result;
 		}
-		// Only the source owner can retire after durable positive/negative cache
-		// installation and notification delivery. Cancellation needs no cache.
+		// Move resolved results out of the temporary attempt table. Retained
+		// positive/negative results stay revision-bound and cannot be evicted
+		// merely to admit new work. Cancellation needs no retained result.
 		bool Retire(const Ticket& ticket, bool durableResult)
 		{
 			auto lock = AcquireLock();
@@ -204,8 +226,14 @@ namespace DX12Native::Acquisition
 			if (!e || (!Terminal(e->state) && !(e->state == State::Updated && e->requirements && !(e->requirements & ~(e->acquired | e->unsupported)))) ||
 				e->drawOutstanding || notifications.contains(e->subscription) ||
 				(e->state != State::Cancelled && !durableResult)) return false;
-			auto data = std::move(e->data);
-			entries.erase(ticket.key);
+			std::shared_ptr<const void> data;
+			if (e->state == State::Cancelled) {
+				data = std::move(e->data);
+				entries.erase(ticket.key);
+			} else {
+				if (retained.size() >= kRetainedCapacity) return false;
+				retained.insert(entries.extract(ticket.key));
+			}
 			++counters.retired;
 			admissionGeneration.fetch_add(1, std::memory_order_release);
 			lock.unlock();
@@ -227,7 +255,7 @@ namespace DX12Native::Acquisition
 		{
 			auto lock = AcquireLock();
 			auto* e = Find(ticket);
-			if (!e || e->state != State::Preparing || e->drawOutstanding || route < e->route) return false;
+			if (!e || e->state != State::Preparing || e->drawOutstanding || route <= e->route) return false;
 			if (route != Route::NaturalDraw && route != Route::AdditionalDraw) return false;
 			if (e->exhausted < static_cast<uint8_t>(route)) return false;
 			e->route = route;
@@ -299,7 +327,7 @@ namespace DX12Native::Acquisition
 		Publication ReadPublication(const Ticket& ticket) const
 		{
 			auto lock = AcquireLock();
-			const auto* e = Find(ticket);
+			const auto* e = FindResult(ticket);
 			if (!e || e->state == State::Cancelled || e->state == State::Invalidated) return {};
 			return {View(ticket.key, *e, false), e->data};
 		}
@@ -338,21 +366,23 @@ namespace DX12Native::Acquisition
 			return View(ticket.key, *e, true);
 		}
 
-		// Invalidation is explicit and source-owned. Remove only this key;
-		// old tickets are rejected even if the same key is subsequently admitted.
+		// Attempt-specific invalidation is available for the executor.
+		// Revision owners instead invalidate the exact dependency key, so
+		// retry ticket replacement cannot hide a stale source publication.
 		bool Invalidate(const Ticket& ticket)
 		{
 			auto lock = AcquireLock();
-			auto* e = Find(ticket);
+			const auto* e = FindResult(ticket);
 			if (!e) return false;
-			Disarm(ticket.key, *e);
-			ReleaseDraw(*e);
-			e->state = State::Invalidated;
-			++e->permission; ++counters.permissions;
-			Emit(ticket.key, *e);
-			auto data = std::move(e->data);
-			entries.erase(ticket.key);
-			admissionGeneration.fetch_add(1, std::memory_order_release);
+			auto displaced = InvalidateLocked(ticket.key);
+			lock.unlock();
+			return true;
+		}
+		bool InvalidateSource(const Key& key)
+		{
+			auto lock = AcquireLock();
+			if (!entries.contains(key) && !retained.contains(key)) return false;
+			auto displaced = InvalidateLocked(key);
 			lock.unlock();
 			return true;
 		}
@@ -458,8 +488,14 @@ namespace DX12Native::Acquisition
 				++e.permission; ++counters.permissions;
 				Emit(key, e);
 			}
-			decltype(entries) displaced;
+			for (auto& [key, e] : retained) {
+				e.state = State::Invalidated;
+				++e.permission; ++counters.permissions;
+				Emit(key, e);
+			}
+			decltype(entries) displaced, displacedRetained;
 			displaced.swap(entries);
+			displacedRetained.swap(retained);
 			admissionGeneration.fetch_add(1, std::memory_order_release);
 			drawPolicy = {};
 			activeScope = scope;
@@ -474,6 +510,7 @@ namespace DX12Native::Acquisition
 			auto lock = AcquireLock();
 			auto result = counters;
 			result.entries = entries.size();
+			result.retainedResults = retained.size();
 			result.outstandingDraws = outstandingDraws;
 			result.pendingEvents = notifications.size();
 			result.contendedLocks = contendedLocks.load(std::memory_order_relaxed);
@@ -481,7 +518,7 @@ namespace DX12Native::Acquisition
 			const auto now = Clock::now();
 			// Explicit diagnostics only; no frame-boundary scheduling scan.
 			for (const auto& [key, e] : entries) {
-				if (Terminal(e.state) || e.state == State::Updated) continue;
+				if (Terminal(e.state) || (e.state == State::Updated && !(e.requirements & ~(e.acquired | e.unsupported)))) continue;
 				++result.activeRequests;
 				result.maxPendingAgeMs = std::max(result.maxPendingAgeMs, uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - e.started).count()));
 			}
@@ -514,6 +551,28 @@ namespace DX12Native::Acquisition
 		{
 			auto it = entries.find(ticket.key);
 			return it != entries.end() && ticket.serial && it->second.serial == ticket.serial ? &it->second : nullptr;
+		}
+		const Entry* FindResult(const Ticket& ticket) const
+		{
+			if (const auto* e = Find(ticket)) return e;
+			const auto it = retained.find(ticket.key);
+			return it != retained.end() && ticket.serial && it->second.serial == ticket.serial ? &it->second : nullptr;
+		}
+		std::shared_ptr<const void> InvalidateLocked(const Key& key)
+		{
+			auto active = entries.find(key);
+			auto cached = retained.find(key);
+			auto& e = active != entries.end() ? active->second : cached->second;
+			Disarm(key, e);
+			ReleaseDraw(e);
+			e.state = State::Invalidated;
+			++e.permission; ++counters.permissions;
+			Emit(key, e);
+			auto data = std::move(e.data);
+			if (active != entries.end()) entries.erase(active);
+			else retained.erase(cached);
+			admissionGeneration.fetch_add(1, std::memory_order_release);
+			return data;
 		}
 		Status View(const Key& key, const Entry& e, bool admitted) const
 		{
@@ -552,7 +611,7 @@ namespace DX12Native::Acquisition
 		const bool scopeRequired;
 		uint64_t activeScope = 0;
 		mutable std::mutex mutex;
-		std::unordered_map<Key, Entry, KeyHash> entries;
+		std::unordered_map<Key, Entry, KeyHash> entries, retained;
 		std::unordered_map<uint64_t, Event> notifications;
 		std::array<std::atomic<uint32_t>, kArmedBuckets> armedIndex{};
 		std::atomic<uint64_t> eventGeneration{1}, admissionGeneration{1};

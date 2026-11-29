@@ -126,3 +126,15 @@ immutable catalog snapshot. This does not prove freshness of mutable engine
 properties, and does not bypass the rest of ObserveRasterMaterial. Cache limit:
 1024 exact IDs; a miss at capacity performs the existing pure lookup without
 retaining a new entry. This is distinct from the 8192-entry coordinator limit.
+
+Retirement follow-up: resolved entries now move into a distinct bounded
+revision-keyed retained-result store (8192 entries), including unsupported
+property masks. Repeated equivalent submissions return the retained result
+without a new attempt. A newly requested property reopens the same
+subscription while preserving previously classified properties. Retained
+results are not automatically evicted under capacity pressure. The source
+owner must invalidate the exact dependency key on a revision change;
+InvalidateSource is independent of attempt serial replacement. Scope reset
+invalidates and notifies both temporary and retained subscriptions. A
+natural-draw claim cannot rearm the same route within the same attempt.
+No producer or runtime scheduler has yet been migrated to these APIs.

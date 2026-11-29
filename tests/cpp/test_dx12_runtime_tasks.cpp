@@ -682,7 +682,12 @@ TEST_CASE("Acquisition publication checks expanded requirements and scope atomic
 	CHECK(events.front().status.acquired == 3);
 	CHECK_FALSE(coordinator.Retire(retry.ticket, false));
 	CHECK(coordinator.Retire(retry.ticket, true));
+	CHECK(coordinator.ReadPublication(retry.ticket).data);
+	CHECK_FALSE(coordinator.Submit(request).admitted);
+	REQUIRE(coordinator.InvalidateSource(request.key));
 	CHECK_FALSE(coordinator.ReadPublication(retry.ticket).data);
+	CHECK(coordinator.Drain(1, 4).size() == 1);
+	CHECK(coordinator.Drain(2, 4).size() == 1);
 	const auto again = coordinator.Submit(request);
 	REQUIRE(coordinator.Begin(again.ticket));
 	coordinator.Reset();
@@ -733,6 +738,7 @@ TEST_CASE("Natural acquisition is single-claim across concurrent observers", "[d
 	}
 	CHECK(claims.load() == 1);
 	CHECK_FALSE(coordinator.ClaimNaturalDraw(request.key));
+	CHECK_FALSE(coordinator.Await(first.ticket, Route::NaturalDraw));
 	CHECK(coordinator.GetCounters().disarmed == 1);
 }
 
@@ -815,4 +821,37 @@ TEST_CASE("Mixed supported and unsupported properties are not certified ready", 
 	CHECK(mixed.Pending() == 0);
 	CHECK(coordinator.Drain(1, 4).size() == 1);
 	CHECK(coordinator.Retire(first.ticket, true));
+}
+
+TEST_CASE("Retired negative acquisition remains suppressed until source invalidation", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 0, 1};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	CHECK(coordinator.Publish(first.ticket, 0, 1, {}).state == State::Unsupported);
+	CHECK(coordinator.Drain(1, 4).size() == 1);
+	REQUIRE(coordinator.Retire(first.ticket, true));
+	CHECK(coordinator.GetCounters().entries == 0);
+	CHECK(coordinator.GetCounters().retainedResults == 1);
+	for (uint32_t frame = 0; frame < 600; ++frame) {
+		const auto result = coordinator.Submit(request);
+		CHECK_FALSE(result.admitted);
+		CHECK(result.unsupported == 1);
+	}
+	request.requirements = 3;
+	const auto expanded = coordinator.Submit(request);
+	REQUIRE(expanded.admitted);
+	CHECK(expanded.subscription == first.subscription);
+	CHECK(expanded.unsupported == 1);
+	CHECK(expanded.Pending() == 2);
+	REQUIRE(coordinator.Begin(expanded.ticket));
+	REQUIRE(coordinator.InvalidateSource(request.key));
+	CHECK_FALSE(coordinator.Publish(expanded.ticket, 2, 1, std::make_shared<const int>(1)).ticket);
+	const auto events = coordinator.Drain(1, 4);
+	REQUIRE(events.size() == 1);
+	CHECK(events.front().status.state == State::Invalidated);
+	++request.key.revision;
+	CHECK(coordinator.Submit(request).admitted);
 }
