@@ -10,6 +10,7 @@
 #include "RE/T/TESFile.h"
 #include "RE/N/NiIntegersExtraData.h"
 #include "RE/N/NiFloatsExtraData.h"
+#include "RE/N/NiPointer.h"
 #include "Utils/StringUtils.h"
 
 #include <algorithm>
@@ -135,6 +136,9 @@ namespace NativePBR
 		};
 		struct TextureSource
 		{
+			// Retain the actual ref-counted conversion object, not its address.
+			RE::NiPointer<RE::BSShaderTextureSet> owner;
+			uint64_t identity = 0, revision = 0;
 			std::string signature, editorId;
 			uint32_t formID = 0, localFormID = 0;
 			std::string plugin;
@@ -142,19 +146,29 @@ namespace NativePBR
 		};
 		std::mutex textureMutex;
 		std::unordered_map<const RE::BSTextureSet*, TextureSource> textureSources;
+		uint64_t nextTextureIdentity = 0; // Protected by textureMutex, never reset.
 
-		std::string TextureSignature(RE::BSTextureSet* textures)
+		std::string TextureSignature(const std::array<std::string_view, 8>& paths)
 		{
 			std::string key;
-			for (uint32_t i = 0; i < 8; ++i) {
-				const char* path = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(i));
-				auto name = Util::ToLowerAscii(path ? path : "");
-				if (name.size() > 260)
+			for (const auto path : paths) {
+				if (path.size() > 260)
 					return {};
+				auto name = Util::ToLowerAscii(std::string(path));
 				std::ranges::replace(name, '/', '\\');
 				key += std::to_string(name.size()) + ":" + name;
 			}
 			return key;
+		}
+
+		std::string TextureSignature(RE::BSTextureSet* textures)
+		{
+			std::array<std::string_view, 8> paths{};
+			for (uint32_t i = 0; i < paths.size(); ++i) {
+				const auto* path = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(i));
+				if (path) paths[i] = path;
+			}
+			return TextureSignature(paths);
 		}
 
 		template <size_t N>
@@ -304,21 +318,34 @@ namespace NativePBR
 		auto signature = TextureSignature(converted);
 		if (signature.empty())
 			return;
+		// Release evicted references outside the mutex; destruction can enter engine code.
+		decltype(textureSources) retired;
 		std::scoped_lock lock(textureMutex);
-		bool changed = false;
-		if (textureSources.size() >= kMaxTextureSources && !textureSources.contains(converted)) {
-			textureSources.clear();
-			changed = true;
+		if (textureSources.size() >= kMaxTextureSources && !textureSources.contains(converted))
+			retired.swap(textureSources);
+		auto [it, inserted] = textureSources.try_emplace(converted);
+		auto& entry = it->second;
+		if (inserted) {
+			entry.owner = RE::NiPointer<RE::BSShaderTextureSet>{converted};
+			entry.identity = ++nextTextureIdentity;
 		}
-		auto& entry = textureSources[converted];
-		if (entry.signature != signature) {
-			entry = { std::move(signature), editorId, formID, localFormID, plugin, false };
+		bool changed = false;
+		if (inserted || entry.signature != signature) {
+			entry.signature = std::move(signature);
+			entry.editorId = editorId;
+			entry.formID = formID;
+			entry.localFormID = localFormID;
+			entry.plugin = plugin;
+			entry.ambiguous = false;
 			changed = true;
 		} else if ((entry.editorId != editorId || entry.formID != formID || entry.localFormID != localFormID || entry.plugin != plugin) && !entry.ambiguous) {
 			entry.ambiguous = true;
 			changed = true;
 		}
-		if (changed) textureMetadataRevision.fetch_add(1, std::memory_order_release);
+		if (changed) {
+			++entry.revision;
+			textureMetadataRevision.fetch_add(1, std::memory_order_release);
+		}
 	}
 
 	std::string ResolveTextureSet(RE::BSTextureSet* textures)
@@ -374,10 +401,13 @@ namespace NativePBR
 			result->localFormID = record->GetLocalFormID();
 			if (const auto* file = record->GetFile(0)) result->plugin = file->GetFilename();
 		} else {
-			const auto signature = TextureSignature(textures);
+			// Reuse the eight paths already observed, including on cache misses.
+			const auto signature = TextureSignature(paths);
 			std::scoped_lock lock(textureMutex);
 			const auto it = textureSources.find(textures);
 			if (!signature.empty() && it != textureSources.end() && !it->second.ambiguous && it->second.signature == signature) {
+				result->provenanceIdentity = it->second.identity;
+				result->provenanceRevision = it->second.revision;
 				result->editorId = it->second.editorId;
 				result->formID = it->second.formID;
 				result->localFormID = it->second.localFormID;

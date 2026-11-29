@@ -214,3 +214,24 @@ NativeScreenProbe still uses its existing finished-job check and frame-based
 texture retry cadence. Do not wire tickets to opaque pointers or geometry
 revisions, or claim targeted natural observation has been integrated without
 these source contracts. The coordinator remains unchanged.
+
+## Worker B — converted TXST provenance checkpoint
+
+The existing conversion provenance owner retains a bounded ref-counted
+BSShaderTextureSet reference per entry. An address cannot be recycled while
+its provenance owns the object. Monotonic conversion identities and per-entry
+provenance revisions are published in TextureSetSnapshot only for exact,
+unambiguous converted TXST evidence. Direct forms and unresolved provenance
+remain zero-stamped. The global metadata epoch still guards cache reuse;
+these stamps do not certify mutable texture paths, content, or material state.
+The existing 32768-entry capacity behavior remains, with retired owners
+released outside the mutex. Retention extends converted texture-set lifetime
+until eviction; memory and engine shutdown behavior require runtime validation.
+No geometry or material object is pinned by this change.
+
+CaptureTextureSetSnapshot derives conversion signatures from the eight paths
+already observed instead of repeating eight engine path reads on misses.
+Conservative live validation remains. No ordinary material witness is removed
+and no acquisition ticket is certified by this stamp. Geometry/placement
+lifecycle, authoritative material mutation coverage, source invalidation,
+Worker C event integration and production 600-frame validation remain open.

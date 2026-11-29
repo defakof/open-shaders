@@ -27,6 +27,9 @@ namespace NativePBR
 		std::string plugin;
 		uint64_t metadataRevision = 0;
 		bool oversized = false;
+		// Verified converted TXST provenance only; zero denotes unavailable.
+		// Does not certify live paths, texture content or material properties.
+		uint64_t provenanceIdentity = 0, provenanceRevision = 0;
 	};
 	std::shared_ptr<const TextureSetSnapshot> CaptureTextureSetSnapshot(RE::BSTextureSet* textures);
 	struct GrassMaterialSource
