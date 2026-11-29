@@ -69,3 +69,15 @@ foreach(_material IN ITEMS Snow Ice)
     add_custom_target(native_${_material}_material_validation DEPENDS "${_out}")
     add_dependencies(native_shader_validation native_${_material}_material_validation)
 endforeach()
+
+set(_snow_brdf_test "${NATIVE_SHADER_SOURCE_ROOT}/tests/shaders/NativeSnowBRDFValidation.hlsl")
+set(_snow_brdf_out "${CMAKE_CURRENT_BINARY_DIR}/NativeSnowBRDFValidation.dxil")
+add_custom_command(
+    OUTPUT "${_snow_brdf_out}"
+    COMMAND "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3 -WX -Ges -Gis
+        -I "${_specialized_include}" -Fo "${_snow_brdf_out}" "${_snow_brdf_test}"
+    DEPENDS "${_snow_brdf_test}" "${_specialized_include}/NativeSnowBRDF.hlsli"
+    VERBATIM
+)
+add_custom_target(native_snow_brdf_shader_validation DEPENDS "${_snow_brdf_out}")
+add_dependencies(native_shader_validation native_snow_brdf_shader_validation)

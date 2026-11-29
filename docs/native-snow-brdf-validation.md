@@ -1,0 +1,12 @@
+# Standalone snow rough diffuse and dielectric BRDF candidate
+
+NativeSnowBRDF.hlsli is shared scalar C++/HLSL code, not used by the production renderer yet. IOR 1.31, Schlick Fresnel, height-correlated Smith GGX. A bounded phenomenological rough-grain angular redistribution modulates Lambert diffuse using centered cosine g(mu)=1-1.5mu and tangent correlation. Both terms integrate to zero with cosine-weighted hemispherical measure before entry/exit Fresnel attenuation; reciprocity follows from symmetry. This approximates rough-grain redistribution, not fitted or measured granular transport. No added emission, rim term, ambient energy or rays. Diffuse applies both entry and exit dielectric transmission factors. Constant-environment diffuse integral is analytic (20/21 and 5/168 coefficients); nonconstant environments need a compatible directional approximation or convolution. Specular uses the standard GGX environment response when integrated, subject to complementary energy verification. Do not call the constant-environment integral a complete arbitrary-environment IBL model.
+
+CPU test executed in GCC C++20 with -O2 -Wall -Wextra -Werror against the shared header; 7 roughnesses .045 to 1, 9 view cosines .001 to 1, 65536 deterministic Hammersley direction samples each, 4,128,768 total. Diffuse cosine quadrature, specular visible-normal importance sampling with correlated Smith ratio (avoids instability reconstructing extremely narrow half vectors), tested reflectances .88 and 1. Results: max combined directional reflected energy 0.986434784 at reflectance 1, roughness .045, view cosine .03; reciprocity discrepancy 0 at test precision; maximum analytic diffuse integral error 8.06463163e-08. Finite/nonnegative test passed. This is finite numerical validation, not a proof over every continuous parameter or an actual GPU result.
+
+Reproduce:
+```sh
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -I "features/Native Composite/Shaders/NativeComposite" tests/native-snow-brdf/validate.cpp -o snow-brdf-validation
+./snow-brdf-validation
+```
+Repository CMake registers native_snow_brdf_validation and compile-only NativeSnowBRDFValidation DXIL. GPU fixture must be dispatched and failure word checked on DX12. No production lighting integration until explicit tiled discriminator approval. Integration sites: NativeDirectBRDFv2::AccumulateSpecializedBRDF and NativeIndirectBRDF::EvaluateLobes, caller selects snow only by approved publication. At fractional coverage evaluate separately then mix radiance, not BRDF parameters.

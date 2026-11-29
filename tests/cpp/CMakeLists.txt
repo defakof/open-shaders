@@ -267,3 +267,10 @@ set_tests_properties(
 )
 
 message(STATUS "C++ unit tests configured successfully")
+
+# Device-independent numerical validation of the exact shared snow BRDF math.
+add_executable(native_snow_brdf_validation ../native-snow-brdf/validate.cpp)
+target_include_directories(native_snow_brdf_validation PRIVATE
+    "${CMAKE_SOURCE_DIR}/features/Native Composite/Shaders/NativeComposite")
+target_compile_features(native_snow_brdf_validation PRIVATE cxx_std_20)
+add_test(NAME native_snow_brdf_validation COMMAND native_snow_brdf_validation)
