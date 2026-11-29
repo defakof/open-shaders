@@ -34,7 +34,8 @@ namespace DX12Native
 		static constexpr uint64_t kSpecializedCounterOffset = kCoverageCounterCount * sizeof(uint32_t);
 		static constexpr uint64_t kCounterBytes = kCounterCount * sizeof(uint32_t);
 		static constexpr uint64_t kTimestampOffset=(kCounterBytes+7u)&~7ull;
-		static constexpr uint32_t kSampleStride = MaterialFrameContract::kMaterialStride; // 16 IEEE binary16 values, same component ordering as Eval::Sample.
+		static constexpr uint32_t kSampleStride = MaterialFrameContract::kMaterialStride; // four packed float4 values
+		static_assert(kSampleStride == NativePBR::kPackedScreenSampleStride);
 		struct Camera
 		{
 			Matrix projectionInverse, viewInverse;
@@ -77,6 +78,7 @@ namespace DX12Native
 			uint32_t frame = 0, width = 0, height = 0, scope = 0;
 			uint64_t geometryRevision = 0;
 			bool fullResolution = false, collectStats = false, specializedTileMode = false;
+			uint32_t sampleQuality = 0;
 			bool discard = false;
 		};
 		std::array<std::shared_ptr<Submission>, 3> submissions;
@@ -297,7 +299,8 @@ namespace DX12Native
 			uint32_t primaryRayQueries=0, rasterDerivedPixels=0, unresolvedUntracedPixels=0;
 			uint64_t outputBytes=0, specializedAllocationBytes=0, retainedOutputBytes=0;
 			uint32_t specializedRequested=0, specializedAllocated=0, specializedOverflow=0;
-			bool specializedTileMode=false;
+			bool specializedTileMode=false, fullResolution=false;
+			uint32_t sampleQuality=0;
 			std::array<uint32_t,15> specializedPropertyOverflow{};
 			std::array<uint32_t,kDiagnosticCounterCount> rasterRejections{};
 			std::array<uint32_t,kProceduralCounterCount> proceduralReceivers{};
@@ -455,6 +458,8 @@ namespace DX12Native
 				result.outputBytes=pending->output->bytes;
 				result.specializedAllocationBytes=pending->output->specializedAllocationBytes;
 				result.specializedTileMode=pending->specializedTileMode;
+				result.fullResolution=pending->fullResolution;
+				result.sampleQuality=pending->sampleQuality;
 				for(const auto& entry:outputPool) if(entry) result.retainedOutputBytes+=entry->allocationBytes;
 				result.reusedAllocations=reusedAllocations; result.submittedFrames=submittedFrames;
 				const D3D12_RANGE read{0,SIZE_T(kCounterBytes)};
@@ -781,7 +786,7 @@ namespace DX12Native
 					transformScene = slot->scene;
 				}
 				slot->transforms = transformTable;
-				slot->frame=frame; slot->width=gridWidth; slot->height=gridHeight; slot->fullResolution=fullResolution; slot->collectStats=collectStats; slot->fence=fence; slot->root=root; slot->pipeline=pipeline;
+				slot->frame=frame; slot->width=gridWidth; slot->height=gridHeight; slot->fullResolution=fullResolution; slot->sampleQuality=SanitizeRTQuality(quality); slot->collectStats=collectStats; slot->fence=fence; slot->root=root; slot->pipeline=pipeline;
 				slot->output=reusableOutput;
 				slot->counters=Eval::Buffer(device,kCounterBytes,D3D12_HEAP_TYPE_DEFAULT,
 					D3D12_RESOURCE_STATE_COPY_DEST,

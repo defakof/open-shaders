@@ -96,7 +96,7 @@ namespace DX12Native
 		NativePBR::MaterialData material;
 		material.nativeIceProfile = iceProfile;
 		material.nativeOpaqueIceReplacement = earlyIce;
-		material.nativeStationaryIceCoordinates = earlyIce && source.stationaryIceCoordinates;
+		material.nativeStationaryIceCoordinates = iceProfile>=2u && source.stationaryIceCoordinates;
 		material.nativeSecondaryIceReplacement = earlyIce && !rasterLocal;
 		material.materialAlpha = source.alpha;
 		material.clampMode = uint32_t(source.clampMode);

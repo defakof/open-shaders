@@ -706,14 +706,15 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     bool proceduralIce=false;
     if (NATIVE_PROCEDURAL_ICE!=0 && iceProfile>=NativeIceClear && iceProfile<=NativeIceFractured &&
         (projectionRow==0xffffffffu || snow.coverage>0.0 || (projectionApplied && projectionWeight==0.0))) {
-        float3 icePosition=worldPosition;
+        bool stableIce=(material.controls.y&(1u<<28u))!=0u;
+        float3 icePosition=stableIce?worldPosition:0.0.xxx;
         float3 iceNormal=normalize(mul(n,worldToObject));
         float footprint=0.0;
-        if(triData.rasterLocal) {
+        if(stableIce && triData.rasterLocal) {
             footprint=NativeProceduralFootprint(rayOffsetX,rayOffsetY);
             // No object-local position for posed raster receivers.
             if((raw.vertexDescriptor&2u)!=0u) footprint=0.0;
-        } else if(triData.hasPositions) {
+        } else if(stableIce && triData.hasPositions) {
             float3 e1=triData.positions[1]-triData.positions[0];
             float3 e2=triData.positions[2]-triData.positions[0];
             float2 bx,by; float3 dx,dy;

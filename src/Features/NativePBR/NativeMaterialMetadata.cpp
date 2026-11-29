@@ -136,7 +136,7 @@ namespace NativePBR
 		struct TextureSource
 		{
 			std::string signature, editorId;
-			uint32_t formID = 0;
+			uint32_t formID = 0, localFormID = 0;
 			std::string plugin;
 			bool ambiguous = false;
 		};
@@ -300,6 +300,7 @@ namespace NativePBR
 		const auto* file = record->GetFile(0);
 		const std::string plugin = file ? std::string(file->GetFilename()) : std::string{};
 		const uint32_t formID = record->GetFormID();
+		const uint32_t localFormID = record->GetLocalFormID();
 		auto signature = TextureSignature(converted);
 		if (signature.empty())
 			return;
@@ -311,9 +312,9 @@ namespace NativePBR
 		}
 		auto& entry = textureSources[converted];
 		if (entry.signature != signature) {
-			entry = { std::move(signature), editorId, formID, plugin, false };
+			entry = { std::move(signature), editorId, formID, localFormID, plugin, false };
 			changed = true;
-		} else if ((entry.editorId != editorId || entry.formID != formID || entry.plugin != plugin) && !entry.ambiguous) {
+		} else if ((entry.editorId != editorId || entry.formID != formID || entry.localFormID != localFormID || entry.plugin != plugin) && !entry.ambiguous) {
 			entry.ambiguous = true;
 			changed = true;
 		}
@@ -370,6 +371,7 @@ namespace NativePBR
 			const char* id = record->GetFormEditorID();
 			if (id && std::string_view(id).size() <= 256) result->editorId = id;
 			result->formID = record->GetFormID();
+			result->localFormID = record->GetLocalFormID();
 			if (const auto* file = record->GetFile(0)) result->plugin = file->GetFilename();
 		} else {
 			const auto signature = TextureSignature(textures);
@@ -378,6 +380,7 @@ namespace NativePBR
 			if (!signature.empty() && it != textureSources.end() && !it->second.ambiguous && it->second.signature == signature) {
 				result->editorId = it->second.editorId;
 				result->formID = it->second.formID;
+				result->localFormID = it->second.localFormID;
 				result->plugin = it->second.plugin;
 			}
 		}

@@ -671,3 +671,12 @@ TEST_CASE("Ice coordinate and secondary evidence is independent from texture rol
 	material.nativeSecondaryIceReplacement=false;
 	REQUIRE((CompileRecipe({1u,3u,material}).issues&InvalidSnapshot)==0u);
 }
+
+TEST_CASE("Representative FP32 publication is distinct from packed screen material", "[dx12][materials]")
+{
+	using namespace NativePBR;
+	REQUIRE(sizeof(RepresentativeMaterialSample)==kRepresentativeSampleStride);
+	REQUIRE(kRepresentativeSampleStride==64u);
+	REQUIRE(kPackedScreenSampleStride==32u);
+	REQUIRE(kPackedScreenSampleStride==kMaterialStride);
+}

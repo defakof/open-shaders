@@ -644,6 +644,8 @@ namespace DX12Native
 						NativePBR::MaterialData material;
 						material.nativeIceProfile = catalog && !source.rasterLandscapeEditorIds[layer].empty() ?
 							catalog->FindIceProfile(source.rasterLandscapeEditorIds[layer]) : 0u;
+						// Terrain coordinates are the fixed world landscape, not a mover.
+						material.nativeStationaryIceCoordinates=material.nativeIceProfile>=2u;
 						material.legacyMaterial = true;
 						material.clampMode = uint32_t(source.clampMode);
 						material.uvOffsetScale[0] = material.uvOffsetScale[1] = source.uvTransform;

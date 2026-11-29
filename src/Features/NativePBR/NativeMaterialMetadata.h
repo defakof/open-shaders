@@ -23,7 +23,7 @@ namespace NativePBR
 	{
 		std::array<std::string, 8> paths;
 		std::string editorId;
-		uint32_t formID = 0;
+		uint32_t formID = 0, localFormID = 0;
 		std::string plugin;
 		uint64_t metadataRevision = 0;
 		bool oversized = false;

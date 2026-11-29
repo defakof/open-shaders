@@ -253,16 +253,20 @@ namespace DX12
 			// Only attached, stationary static placements qualify for early
 			// secondary retirement; detached/demand models retain old policy.
 			const auto catalog=NativePBR::MaterialCatalog::Shared().GetSnapshot();
-			if (catalog && catalog->RetiresOpaqueIceAppearance(source->textureSetEditorId)) {
+			if (catalog && catalog->FindIceProfile(source->textureSetEditorId)>=2u) {
 				bool read=false;
 				const auto* owner=Util::FindSceneOwner(&geometry,false,&read);
 				const auto* base=owner && read ? owner->data.objectReference : nullptr;
 				const auto feature=material->GetFeature();
-				source->secondaryOpaqueIceCandidate=base && base->formType==RE::FormType::Static &&
-					!owner->IsDynamicForm() && !owner->IsActor() && !runtime.alphaProperty &&
-					!runtime.skinInstance && !geometry.AsDynamicTriShape() && geometry.GetControllers()==nullptr &&
+				bool uncontrolled=true;
+				RE::NiAVObject* node=&geometry;
+				for(uint32_t depth=0;node && depth<32u;++depth,node=node->parent)
+					if(node->GetControllers()!=nullptr) { uncontrolled=false; break; }
+				source->stationaryIceCoordinates=uncontrolled && node==nullptr && base && base->formType==RE::FormType::Static &&
+					!owner->IsDynamicForm() && !owner->IsActor() && !runtime.skinInstance && !geometry.AsDynamicTriShape();
+				source->secondaryOpaqueIceCandidate=source->stationaryIceCoordinates &&
+					catalog->RetiresOpaqueIceAppearance(source->textureSetEditorId) && !runtime.alphaProperty &&
 					(feature==RE::BSShaderMaterial::Feature::kDefault || feature==RE::BSShaderMaterial::Feature::kMultilayerParallax);
-				source->stationaryIceCoordinates=source->secondaryOpaqueIceCandidate;
 			}
 			NativePBR::ReadNifParameters(*property, source->nifThinSurface, source->nifFuzz);
 			source->vertexStride = extracted.stride;

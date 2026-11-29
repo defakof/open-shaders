@@ -324,9 +324,9 @@ namespace NativePBR
 		else if (!material.nativeOpaqueIceReplacement && (!material.texturePathsComplete || material.texturePaths[0].empty() ||
 				 material.texturePaths[1].empty() || ((!material.legacyMaterial || material.legacyComplexMask) && material.texturePaths[2].empty())))
 			result.issues |= MissingRequiredTextures;
-		if ((material.nativeSecondaryIceReplacement || material.nativeStationaryIceCoordinates) && !material.nativeOpaqueIceReplacement)
+		if (material.nativeStationaryIceCoordinates && (material.nativeIceProfile<2u || material.nativeIceProfile>5u))
 			result.issues |= InvalidSnapshot;
-		if (material.nativeSecondaryIceReplacement && !material.nativeStationaryIceCoordinates)
+		if (material.nativeSecondaryIceReplacement && (!material.nativeOpaqueIceReplacement || !material.nativeStationaryIceCoordinates))
 			result.issues |= InvalidSnapshot;
 		if (material.nativeOpaqueIceReplacement && (material.nativeIceProfile < 2u || material.nativeIceProfile > 5u ||
 			!material.legacyMaterial || material.materialAlpha != 1.0f || material.kind != MaterialKind::Mesh))

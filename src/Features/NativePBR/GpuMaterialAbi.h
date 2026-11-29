@@ -1,4 +1,5 @@
 #pragma once
+#include "NativeMaterialSampleAbi.h"
 
 #include "NativePBRCompiler.h"
 

@@ -78,12 +78,14 @@ namespace DX12
 		bool rasterPbrGrass=false;
 		// Render-thread geometry/material witness. Never set for scene-only recipes.
 		bool rasterOpaqueIceCandidate = false;
+		bool discoveryIntrinsicOpaqueGeometry = false;
+		bool discoveryCollected = false, discoveryStationaryPlacement = false;
 		// Stationary placement evidence is independent of TLAS correspondence.
 		bool stationaryIceCoordinates = false;
 		// Independently captured by accepted scene geometry, never by the raster witness.
 		bool secondaryOpaqueIceCandidate = false;
 		// Discovery-only provenance. Empty fields mean not acquired.
-		uint32_t discoveryTxstFormID = 0, discoveryBaseFormID = 0;
+		uint32_t discoveryTxstFormID = 0, discoveryTxstLocalFormID = 0, discoveryBaseFormID = 0;
 		uint64_t discoveryMetadataRevision = 0;
 		std::string discoveryTxstPlugin, discoveryMeshPath, discoveryShapeName;
 		uint32_t discoveryGeometryClass = 0; // unknown/static/moving/posed

@@ -11,7 +11,10 @@
 #define NATIVE_MATERIAL_PROJECTION
 #include "NativeMaterialSurface.hlsli"
 #undef NATIVE_MATERIAL_PROJECTION
-RWStructuredBuffer<Sample> Output : register(u0);
+// The representative probe is an external FP32 publication. Never
+// expose local Sample fields through this structured UAV.
+struct RepresentativeMaterialSample { float4 color; float4 normal; float4 f0; float4 emission; };
+RWStructuredBuffer<RepresentativeMaterialSample> Output : register(u0);
 cbuffer Constants : register(b0) { uint InstanceCount; };
 
 [numthreads(64,1,1)]
@@ -23,7 +26,13 @@ void main(uint3 id : SV_DispatchThreadID)
     const float3x3 identity=float3x3(1,0,0,0,1,0,0,0,1);
     NativeParallaxShadowSample shadow;
     bool rawUsed;
-    Output[id.x] = EvaluateMaterial(InstanceCount,id.x, 0u, float3(1.0/3.0,1.0/3.0,1.0/3.0), float3(0,0,-1), float3(0,0,0), float3(0,0,0), 1.0, 0.0, identity, identity, false, false, false, 0.0, 0xffffffffu, 0.0, 0.0, (RawRasterSurface)0, rawUsed, coat, shadow NATIVE_SPECIALIZED_ARG);
+    Sample evaluated = EvaluateMaterial(InstanceCount,id.x, 0u, float3(1.0/3.0,1.0/3.0,1.0/3.0), float3(0,0,-1), float3(0,0,0), float3(0,0,0), 1.0, 0.0, identity, identity, false, false, false, 0.0, 0xffffffffu, 0.0, 0.0, (RawRasterSurface)0, rawUsed, coat, shadow NATIVE_SPECIALIZED_ARG);
+    RepresentativeMaterialSample published;
+    published.color=evaluated.color;
+    published.normal=evaluated.normal;
+    published.f0=evaluated.f0;
+    published.emission=evaluated.emission;
+    Output[id.x]=published;
 }
 
 Texture2D<float> ProbeDepth : register(t515);
@@ -1090,7 +1099,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                         uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
                         uint controls=RasterMaterialRecords[binding.materialIndex].controls.y;
                         needsMaterialFootprint=profile>=NativeIceClear && profile<=NativeIceFractured &&
-                            ((controls&(1u<<27u))==0u || (controls&(1u<<28u))!=0u);
+                            (controls&(1u<<28u))!=0u;
                     }
                 }
             }

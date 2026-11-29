@@ -247,13 +247,14 @@ private:
 	struct DiscoverySeen {
 		std::weak_ptr<const DX12::PreparedMaterialSource> source;
 		uint32_t pixel = 0, vertex = 0;
+		bool opaqueDraw = false;
 	};
 	std::array<DiscoverySeen,4096> materialDiscoverySeen{};
 	std::mutex materialDiscoveryMutex;
 	std::map<std::string,json> materialDiscoveryRows;
 	uint32_t materialDiscoveryOverflow = 0;
 	std::string materialDiscoveryExportStatus;
-	void ObserveMaterialDiscovery(const std::shared_ptr<const DX12::PreparedMaterialSource>& source, uint32_t pixel, uint32_t vertex);
+	void ObserveMaterialDiscovery(const std::shared_ptr<const DX12::PreparedMaterialSource>& source, uint32_t pixel, uint32_t vertex, bool opaqueDraw);
 	void DrawMaterialDiscovery();
 	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry);
 	NativePBR::RawInputCapture rawInputCapture;
