@@ -55,6 +55,12 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace
+{
+	// Session-only diagnostic switch. Never persisted or enabled outside developer mode.
+	std::atomic_bool diagnosticRasterBypass{false};
+}
+
 void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
@@ -100,6 +106,12 @@ void DX12NativeScene::DrawDevSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.UsesExclusiveMaterials()) {
 		DrawLightConsolidationSettings();
+		bool bypass = diagnosticRasterBypass.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("D01: bypass raster winner certification (unsafe diagnostic)", &bypass)) {
+			diagnosticRasterBypass.store(bypass, std::memory_order_relaxed);
+			logger::warn("[D01] Raster certification bypass requested: {}", bypass);
+		}
+		ImGui::TextUnformatted("Temporary A/B test; uncertified pixels may be incorrect. Restart resets it.");
 		return;
 	}
 	if (!control.IsShadowOffloadMode() && !control.IsFullRTMode())
@@ -758,7 +770,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	// depth belong to the same frame. The early hook only establishes readiness.
 	if (!opaqueReady) return;
 	const auto world = GetWorldFrame(frame, globals::state->frameCount);
-	if (!world) return;
+	if (!world) { if (frame % 120u == 0u) logger::warn("[D01] frame={} NativePBR rejected: missing current world camera pluginFrame={}", frame, globals::state->frameCount); return; }
 	const float2 viewport{ float(world->width), float(world->height) };
 	if (!std::isfinite(viewport.x) || !std::isfinite(viewport.y) || viewport.x < 1.0f || viewport.y < 1.0f)
 		return;
@@ -772,6 +784,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame));
 	}
 	const auto material = globals::features::nativePBR.Get(frame);
+	if (frame % 120u == 0u) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
 	if (!material)
 		return;
 	if (fullNativeDirect && fullNativeDirect->Get(frame))
@@ -779,8 +792,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	const auto lightGrid = grid && !grid->requested.empty() && grid->requested.front().scope == material->scope &&
 		grid->geometryRevision == material->geometryRevision ? grid : nullptr;
 	const auto lights = globals::features::nativeLLF.CollectDirectInputs(lightGrid, material->scope, material->geometryRevision, frame, opaqueReady);
-	if (!lights)
-		return;
+	if (!lights) { if (frame % 120u == 0u) logger::warn("[D01] frame={} direct lighting rejected: no light inputs", frame); return; }
 	if (!fullNativeDirect)
 		fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
 	// Direct illumination is independent of secondary geometry; visibility evidence
@@ -833,6 +845,8 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 	// must not overwrite the legacy environment contributions.
 	globals::features::upscaling.nativeComposite.ReconstructFullNative(*backend, material, GetFullNativeDirect(frame), GetFullNativeIndirect(frame),
 		globals::state->frameCount, world->resetHistory || globals::state->ShouldResetHistory());
+	if (frame % 120u == 0u) logger::info("[D01] frame={} direct={} indirect={} reconstructed={} finalColor={}", frame,
+		bool(GetFullNativeDirect(frame)), bool(GetFullNativeIndirect(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeFinalColor(frame)));
 }
 
 void DX12NativeScene::CaptureFullNativeEnvironment(ID3D11ShaderResourceView* sceneColor, uint32_t frame)
@@ -1800,7 +1814,12 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	const bool localInvalidator = writer && draws.identityTargetsBound && draws.replacement;
 	const bool coherent = localInvalidator && draws.targetsBound && draws.depthTest;
 	if (localInvalidator) ++draws.knownWriters;
-	else InvalidateNativeInputVisibility();
+	else {
+		if (!draws.unknownWriters && draws.stamp.frame % 120u == 0u)
+			logger::warn("[D01] frame={} first unknown draw shader={} descriptor={:#x} writer={} identityTargets={} allTargets={} replacement={} depthTest={} indexed={} count={}",
+				draws.stamp.frame, state->currentShader ? uint32_t(state->currentShader->shaderType.get()) : UINT32_MAX, descriptor, writer, draws.identityTargetsBound, draws.targetsBound, draws.replacement, draws.depthTest, indexed, count);
+		InvalidateNativeInputVisibility();
+	}
 	// A recognized blended or unsupported writer still emits the zero
 	// identity in the original raster operation, invalidating only its pixels.
 	const bool strip=nativeInputTopology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -1937,7 +1956,14 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		// slot reuses each unchanged immutable source without copying strings.
 		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, draws.materialSources, draws.drawSourceViews, draws.draws,
 			world ? world->width : 0u, world ? world->height : 0u,
-			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr);
+			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr,
+			globals::state && globals::state->IsDeveloperMode() && diagnosticRasterBypass.load(std::memory_order_relaxed));
+		if (draws.stamp.frame % 120u == 0u) {
+			const auto raw = rawInputCapture.GetForFrame(draws.stamp.frame);
+			logger::info("[D01] frame={} raster scope={} extent={}x{} draws={} rows={} known={} unknown={} published={} certified={} bypass={} failure={}",
+				draws.stamp.frame, draws.stamp.scope, world ? world->width : 0u, world ? world->height : 0u, draws.draws, draws.drawRecords.size(), draws.knownWriters, draws.unknownWriters,
+				bool(raw), raw && raw->evidence->winnerCertified, raw && raw->diagnosticBypass, rawInputCapture.Failure());
+		}
 	}
 	// Primary projector rows are keyed by the original draw ordinal. A
 	// secondary instance lookup is published only for unambiguous matches.

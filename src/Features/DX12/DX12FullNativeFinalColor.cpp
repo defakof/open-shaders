@@ -196,6 +196,7 @@ namespace DX12Native
 			DX::ThrowIfFailed(owner.commandQueue->Signal(producer.fence12.get(), ready));
 			slot->readyValue = ready;
 			current = slot;
+			if (slot->frame % 120u == 0u) logger::info("[D01] frame={} final color submitted fence={}", slot->frame, ready);
 			failureLogged = false;
 		} catch (...) {
 			if (selected && *selected && !submitted)

@@ -154,6 +154,8 @@ namespace DX12Native
 				std::memcmp(&a.CameraPosAdjust, &b.CameraPosAdjust, sizeof(a.CameraPosAdjust)) == 0;
 		};
 		if (!history || !history->material || !history->readyFence || history->quality != quality || !stamp.CanReuse(history->historyIdentity) ||
+			(material->rawRasterEvidence && material->rawRasterEvidence->diagnosticBypass) ||
+			(history && history->material && history->material->rawRasterEvidence && history->material->rawRasterEvidence->diagnosticBypass) ||
 			!ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) ||
 			!history->material->IsCoherent(history->frame, history->width, history->height) ||
 			history->material->scene != material->scene ||
@@ -309,7 +311,7 @@ namespace DX12Native
 				slot->direct ? slot->direct->rowPitch : 0u, slot->indirect ? slot->indirect->rowPitch : 0u, available,
 				previous ? previous->material->rowPitch : 0u, previous ? 1u : 0u,
 				slot->material->rayIdentityRowPitch, previous ? previous->material->rayIdentityRowPitch : 0u, evidence ? evidence->ConsumerDrawCount({slot->frame,slot->material->scope,slot->material->scene ? slot->material->scene->geometryRevision : 0u,slot->material->scene ? slot->material->materialRevision : 0u}) : 0u,
-				slot->rasterWinnerCertified ? 1u : 0u, slot->completeLightingCoverage ? 1u : 0u,
+				(evidence && evidence->AllowsRasterEvaluation()) ? 1u : 0u, slot->completeLightingCoverage ? 1u : 0u,
 				slot->direct ? DirectLightingFrame::available : 0u, slot->indirect ? slot->indirect->available : 0u, quality, slot->frame,
 				motion ? 1u : 0u, std::bit_cast<uint32_t>(jitterDelta.x), std::bit_cast<uint32_t>(jitterDelta.y),
 				previous && stamp.CanReuseIndirect(previous->historyIdentity) ? 1u : 0u,
@@ -375,6 +377,7 @@ namespace DX12Native
 			nextValue = value;
 			slot->readyValue = value;
 			current = slot;
+			if (slot->frame % 120u == 0u) logger::info("[D01] frame={} reconstruction submitted fence={} contributions={} certified={}", slot->frame, value, available, slot->rasterWinnerCertified);
 			failureLogged = false;
 		} catch (const std::exception& error) {
 			if (selected && *selected && !submitted)

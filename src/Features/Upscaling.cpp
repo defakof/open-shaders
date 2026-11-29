@@ -3933,6 +3933,13 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 				upscaling.dx12SwapChain.commandQueue.get(), scene, globals::state->frameCount,
 				static_cast<uint32_t>(renderSize.x), static_cast<uint32_t>(renderSize.y),
 				transfer, shadow, !runtimeFSRReads);
+		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+			const auto engineFrame = globals::game::graphicsState->GetFrameCount();
+			if (engineFrame % 120u == 0u) {
+				const auto opaque = upscaling.nativeComposite.GetFullNativeFinalColor(engineFrame);
+				logger::info("[D01] frame={} pluginFrame={} late color captured={} opaque published={} opaque application submitted={}", engineFrame, globals::state->frameCount, bool(upscaling.nativeCompositeFrame), bool(opaque), opaque && opaque->applied);
+			}
+		}
 	}
 
 	if (globals::features::dx12Control.UsesExclusiveMaterials())

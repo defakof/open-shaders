@@ -33,8 +33,8 @@ namespace NativePBR
 	uint32_t RawInputFrame::ConsumerDrawCount(RasterIdentityStamp requested) const
 	{
 		return RasterDrawCountForConsumer(uint32_t(drawRecords.size()),
-			evidence && evidence->winnerCertified && stamp.scope && MatchesRasterPublication(stamp,requested),
-			MatchesRayGeneration(requested));
+			AllowsRasterEvaluation() && stamp.scope && MatchesRasterPublication(stamp,requested),
+			evidence && evidence->winnerCertified && MatchesRayGeneration(requested));
 	}
 
 	RawInputCapture::~RawInputCapture()
@@ -142,17 +142,19 @@ namespace NativePBR
 
 	void RawInputCapture::Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 		const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
-		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown)
+		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass)
 	{
 		published.reset();
+		failure.clear();
 		if (!mask || !draws || drawRecords.empty() || sourceViews.size() != drawRecords.size() || drawRecords.size() > UINT32_MAX / sizeof(RasterDrawRecord) ||
-			!renderWidth || !renderHeight || !backend.d3d11Context) return;
+			!renderWidth || !renderHeight || !backend.d3d11Context) { failure = "Raw input missing mask, draws, source rows, extent or context"; return; }
+		if (!stamp.scope) { failure = "Raw input missing raster scope"; return; }
 		try {
 			D3D11_TEXTURE2D_DESC expected{};
 			mask->GetDesc(&expected);
 			if (renderWidth > expected.Width || renderHeight > expected.Height) { failure = "Native render extent exceeds MRT"; return; }
 			for (auto* source : sources) {
-				if (!source) return;
+				if (!source) { failure = "Native pass MRT missing"; return; }
 				D3D11_TEXTURE2D_DESC desc{};
 				source->GetDesc(&desc);
 				if (desc.Format != kFormat || desc.Width != expected.Width || desc.Height != expected.Height ||
@@ -161,7 +163,8 @@ namespace NativePBR
 					return;
 				}
 			}
-			if (!Prepare(backend, stamp, renderWidth, renderHeight)) return;
+			if (!Prepare(backend, stamp, renderWidth, renderHeight)) { if (failure.empty()) failure = "Raw input slot preparation rejected"; return; }
+			active->diagnosticBypass = diagnosticBypass && !allWritersKnown;
 			active->draws = draws;
 			active->drawRecords.assign(drawRecords.begin(), drawRecords.end());
 			active->materialSources.resize(materials.size());
@@ -191,6 +194,7 @@ namespace NativePBR
 			if (Seal()) {
 				active->evidence = evidenceCapture.Capture(owner, mask, stamp, renderWidth, renderHeight, allWritersKnown);
 				if (active->Matches(stamp, active->width, active->height)) published = active;
+				else failure = "Raw input coherence or participation evidence rejected";
 			}
 			active.reset();
 		} catch (...) {

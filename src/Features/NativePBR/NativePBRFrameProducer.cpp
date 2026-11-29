@@ -21,8 +21,10 @@ void NativePBR::FrameProducer::Poll(uint32_t frame)
 void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::shared_ptr<const DX12Native::RasterFrame> raster,
 	std::shared_ptr<const DX12Native::TopLevel> scene, uint32_t frame, uint32_t width, uint32_t height, bool opaqueReady, uint32_t quality, std::shared_ptr<const RawInputFrame> rawInputs)
 {
-	if (!rawInputs || !rawInputs->Matches({frame, rawInputs->stamp.scope, 0, 0}, width, height))
+	if (!rawInputs || !rawInputs->Matches({frame, rawInputs->stamp.scope, 0, 0}, width, height)) {
+		if (opaqueReady && frame % 120u == 0u) logger::warn("[D01] frame={} NativePBR rejected: missing or mismatched raw inputs, extent={}x{}", frame, width, height);
 		return;
+	}
 	if (!probe)
 		probe = std::make_unique<DX12Native::NativeScreenProbe>();
 	if (!opaqueReady)
