@@ -1701,15 +1701,15 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 				found=proceduralPlacementWitnesses.try_emplace(key,ProceduralPlacementWitness{owner->GetFormID(),materialIdentity,transform,false}).first;
 			if(found==proceduralPlacementWitnesses.end()) stationary=false;
 			else {
-				auto& witness=found->second;
-				if(witness.reference!=owner->GetFormID() || witness.material!=materialIdentity)
-					witness={owner->GetFormID(),materialIdentity,transform,false};
+				auto& placementWitness=found->second;
+				if(placementWitness.reference!=owner->GetFormID() || placementWitness.material!=materialIdentity)
+					placementWitness={owner->GetFormID(),materialIdentity,transform,false};
 				for(uint32_t i=0;i<12u;++i) {
 					const float tolerance=(i%4u)==3u?0.01f:1e-5f;
-					if(!std::isfinite(transform[i]) || !std::isfinite(witness.transform[i]) ||
-						std::abs(transform[i]-witness.transform[i])>tolerance) witness.moved=true;
+					if(!std::isfinite(transform[i]) || !std::isfinite(placementWitness.transform[i]) ||
+						std::abs(transform[i]-placementWitness.transform[i])>tolerance) placementWitness.moved=true;
 				}
-				stationary=!witness.moved;
+				stationary=!placementWitness.moved;
 			}
 		}
 		scalars.stationaryIceCoordinates = classifiedIce && stationary;
