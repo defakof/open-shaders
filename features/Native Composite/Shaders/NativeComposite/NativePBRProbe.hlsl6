@@ -776,13 +776,13 @@ void ReplaceNativeRasterBase(inout Sample surface,float3 base)
 }
 void ApplyCharacterRasterMaterial(RawRasterSurface raw,float3 viewRay,inout Sample surface)
 {
-    uint technique=(raw.pixelDescriptor>>24u)&63u;
+    uint materialTechnique=(raw.pixelDescriptor>>24u)&63u;
     uint4 metadata,textures;
     bool rowReady=ReadTypedLightingRow(raw,metadata,textures);
     float bias=exp2(clamp(MaterialMipBias,-8.0,8.0));
     // FaceGen mixes its original detail and tint maps in Skyrim's gamma domain.
     // Transfer decoding retains the original typed-view sample values.
-    if (technique==4u) {
+    if (materialTechnique==4u) {
         if (rowReady && textures.y<NativeProjectionTextureCapacity && textures.z<NativeProjectionTextureCapacity) {
             float3 tint=NativeProjectionGrad(textures.y,(metadata.w>>2u)&3u,raw.uv,raw.dx*bias,raw.dy*bias).rgb;
             float3 detail=NativeProjectionGrad(textures.z,(metadata.w>>4u)&3u,raw.uv,raw.dx*bias,raw.dy*bias).rgb;
@@ -793,11 +793,11 @@ void ApplyCharacterRasterMaterial(RawRasterSurface raw,float3 viewRay,inout Samp
         }
         surface.color.a=SurfaceFeatureLimited;
     }
-    if (raw.auxiliaryKind==12u && (technique==5u || technique==6u)) {
+    if (raw.auxiliaryKind==12u && (materialTechnique==5u || materialTechnique==6u)) {
         float2 rg=RawHalf2(raw.auxiliary.x), ba=RawHalf2(raw.auxiliary.y);
         float3 tint=float3(rg,ba.x);
         if (all(isfinite(tint))) {
-            if (technique==5u) {
+            if (materialTechnique==5u) {
                 float3 base=pow(max(surface.color.rgb,0.0),1.0/1.6);
                 tint=2.0*tint*base;
                 float3 mixed=float3(1.01171875,0.99609375,1.01171875)*(base*base+tint-tint*base);
@@ -818,7 +818,7 @@ void ApplyCharacterRasterMaterial(RawRasterSurface raw,float3 viewRay,inout Samp
         }
         surface.color.a=SurfaceFeatureLimited;
     }
-    if (raw.auxiliaryKind==13u && technique==6u) {
+    if (raw.auxiliaryKind==13u && materialTechnique==6u) {
         float2 rg=RawHalf2(raw.auxiliary.x),bs=RawHalf2(raw.auxiliary.y);
         float2 colorGloss=RawHalf2(raw.auxiliary.z),modeTransmission=RawHalf2(raw.auxiliary.w);
         if (all(isfinite(float4(rg,bs))) && all(isfinite(float4(colorGloss,modeTransmission)))) {
