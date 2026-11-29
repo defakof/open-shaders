@@ -113,11 +113,14 @@ void DX12NativeScene::DrawDevSettings()
 		gate("D02: ignore RT0 write mask", RT0Mask);
 		ImGui::TextUnformatted("D11a: diagnostic reconstruction history suspended (D14)");
 		const auto mask=requested.load(std::memory_order_relaxed);
-		int view=(mask & TemporalView) ? 2 : (mask & ValidityView) ? 1 : 0;
-		const char* views[]{"Normal rendering", "Native pixel validity", "Temporal material validity changes"};
-		if (ImGui::Combo("D13: native visibility view", &view, views, 3)) {
-			requested.store((mask & ~ViewMask) | (view==1 ? uint32_t(ValidityView) : view==2 ? uint32_t(TemporalView) : 0u), std::memory_order_relaxed);
+		constexpr uint32_t viewBits[]{0u,ValidityView,TemporalView,BaseColorView,NormalView,RoughnessView,AOView,DirectDiffuseView,IndirectDiffuseView};
+		int view=0;
+		for (int i=1;i<9;++i) if (mask & viewBits[i]) { view=i; break; }
+		const char* views[]{"Normal rendering", "Native pixel validity", "Temporal material validity changes", "Native base color", "Native world normal", "Native roughness", "Native ambient occlusion", "Native direct diffuse (reconstructed)", "Native indirect diffuse (reconstructed)"};
+		if (ImGui::Combo("D14: native diagnostic view", &view, views, 9)) {
+			requested.store((mask & ~ViewMask) | viewBits[view], std::memory_order_relaxed);
 		}
+		if (view>=3) ImGui::TextUnformatted("Magenta: missing or invalid input. Valid zero is black.");
 		gate("D13: trace frame/material failures", TraceVisibility);
 		if (view==1) {
 			ImGui::TextUnformatted("Green: evaluated; cyan: missing direct/indirect; yellow: missing textures");
