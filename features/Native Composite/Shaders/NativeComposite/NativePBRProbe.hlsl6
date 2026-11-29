@@ -221,7 +221,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     uint heightIndex[8], heightMode[8];
     float heightMip[8], heightScale[8];
     float weightedScale=0.0;
-    [unroll] for (uint k=0u;k<8u;++k) {
+    [loop] for (uint k=0u;k<8u;++k) {
         heightIndex[k]=0xffffffffu; heightMode[k]=0u; heightMip[k]=0.0; heightScale[k]=0.0;
         if (weights[k]<=1e-6) continue;
         uint bi=k<4u ? row0[k] : row1[k-4u];
@@ -272,7 +272,9 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     const float3x3 identity=float3x3(1,0,0,0,1,0,0,0,1);
     Sample blended=(Sample)0;
     float used=0.0, snowAlpha=0.0;
-    [unroll] for (uint layer=0u; layer<8u; ++layer) {
+    // Keep the full material evaluator in a bounded loop instead of cloning
+    // eight conditional structured-buffer loads into DXIL handle PHIs.
+    [loop] for (uint layer=0u; layer<8u; ++layer) {
         float weight=weights[layer]/total;
         // Do not drop small authored or borrowed terrain weights.
         if (weight<=1e-6) continue;
