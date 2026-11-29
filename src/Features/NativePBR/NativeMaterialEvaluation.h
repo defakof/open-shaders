@@ -270,7 +270,7 @@ namespace DX12Native
 
 		static std::shared_ptr<NativeMaterialEvaluation> PrepareForBindings(ID3D12Device* device,
 			const PreparedMaterialFrame& prepared, std::span<const BindingSource> sources, const TextureCache& previous,
-			std::vector<Upload>& uploads, const NativeMaterialEvaluation* seed = nullptr, bool allowEmptyRecipes = false)
+			std::vector<Upload>& uploads, const NativeMaterialEvaluation* seed = nullptr, bool allowEmptyRecipes = false, bool rasterLocal = false)
 		{
 			if ((!allowEmptyRecipes && prepared.recipes.empty()) || prepared.bindings.empty() ||
 				prepared.bindings.size() != sources.size() || prepared.bindings.size() > 65535u * 64u) return {};
@@ -511,7 +511,10 @@ namespace DX12Native
 				// Native displacement is evaluated before shading. Admit only resident tangent-space height fields.
 				const bool layeredHeight = (capability.activeFlags & interlayer) &&
 					recipe.parameters.kind == NativePBR::MaterialKind::Mesh && recipe.parameters.displacementScale > 0.0f;
-				if (!projectedUv && NativePBR::SupportsOpaqueParallax(recipe) && residentMap(NativePBR::TextureRole::Displacement))
+				// Original raster projection and displacement can coexist. Keep the
+				// secondary route conservative until its projection parity is verified.
+				const bool displacementAllowed = !projectedUv || rasterLocal;
+				if (displacementAllowed && NativePBR::SupportsOpaqueParallax(recipe) && residentMap(NativePBR::TextureRole::Displacement))
 					binding.flags |= MaterialFrameContract::kParallaxReadyBinding;
 				// Fuzz may coexist with thin or non-thin subsurface scattering.
 				// Foliage can evaluate diagnostic radiance, but retains the feature limitation until live deformation is available.
@@ -556,7 +559,7 @@ namespace DX12Native
 					(!authoredMap(NativePBR::TextureRole::Features0) || residentMap(NativePBR::TextureRole::Features0)) &&
 					(!authoredMap(NativePBR::TextureRole::Features1) || residentMap(NativePBR::TextureRole::Features1)) &&
 					(!(capability.activeFlags & uint32_t(PBRFlags::CoatNormal)) || residentMap(NativePBR::TextureRole::Features1));
-				if (coatReady && (!(capability.activeFlags & interlayer) || (!projectedUv && layeredHeight && residentMap(NativePBR::TextureRole::Displacement)))) {
+				if (coatReady && (!(capability.activeFlags & interlayer) || (displacementAllowed && layeredHeight && residentMap(NativePBR::TextureRole::Displacement)))) {
 					binding.flags |= MaterialFrameContract::kCoatReadyBinding;
 					if (layeredHeight) binding.flags |= MaterialFrameContract::kParallaxReadyBinding;
 					// Projection and displacement still retain their own independent limitations.
@@ -566,7 +569,7 @@ namespace DX12Native
 					binding.flags |= MaterialFrameContract::kSecondaryProjectionBinding;
 				if ((binding.flags & MaterialFrameContract::kParallaxReadyBinding) && !(flags & (uint64_t(1) << 12))) {
 					capability.issues &= ~NativePBR::ScreenDisplacement;
-					binding.flags |= MaterialFrameContract::kSecondaryParallaxBinding;
+					if (!projectedUv) binding.flags |= MaterialFrameContract::kSecondaryParallaxBinding;
 				}
 				result->surfaceCapabilities.Observe(recipe, capability, authoredProjectedUv);
 				if (capability.issues) {
@@ -690,7 +693,7 @@ namespace DX12Native
 				prepared.bindings[i] = NativePBR::PackGpuDrawBinding(identity, revision, UINT32_MAX, 0);
 				prepared.recipes.push_back(std::move(*recipe));
 			}
-			auto result = PrepareForBindings(device, prepared, sources, previous, uploads, seed, true);
+			auto result = PrepareForBindings(device, prepared, sources, previous, uploads, seed, true, true);
 			if (result) {
 				result->rasterSourceCount = uint32_t(materials.size());
 				result->rasterLandscapeRows = Table(device, landscapeRows);
