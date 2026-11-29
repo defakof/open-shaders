@@ -1,5 +1,6 @@
 #include "Features/DX12/DX12ControlMode.h"
 #include "Features/DX12/DX12NativeAcquisition.h"
+#include "Features/DX12/NativeOrdinaryMaterialReuse.h"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/NativeLightPublication.h"
@@ -854,4 +855,39 @@ TEST_CASE("Retired negative acquisition remains suppressed until source invalida
 	CHECK(events.front().status.state == State::Invalidated);
 	++request.key.revision;
 	CHECK(coordinator.Submit(request).admitted);
+}
+
+TEST_CASE("Ordinary raster cache requires live value and immutable source evidence", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	OrdinaryMaterialWitness cached;
+	cached.observedShaderFlags = 7;
+	cached.authoredShaderFlags = 9;
+	cached.nifThinSurface = std::array<float, 4>{1, 2, 3, 4};
+	cached.clampMode = 1;
+	cached.uvTransform = {0, 0, 1, 1};
+	auto live = cached;
+	const auto textures = std::make_shared<const int>(1);
+	const auto catalog = std::make_shared<const int>(2);
+	uint32_t liveChecks = 0, fullObservations = 0;
+	for (uint32_t frame = 0; frame < 600; ++frame) {
+		++liveChecks;
+		if (!CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, catalog)) ++fullObservations;
+	}
+	CHECK(liveChecks == 600);
+	CHECK(fullObservations == 0);
+	live.authoredShaderFlags = 10;
+	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, catalog));
+	live = cached;
+	live.nifThinSurface.reset();
+	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, catalog));
+	live = cached;
+	live.uvTransform[2] = 2;
+	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, catalog));
+	live = cached;
+	live.colorOffset = 0;
+	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, catalog));
+	live = cached;
+	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, std::make_shared<const int>(1), catalog, catalog));
+	CHECK_FALSE(CanReuseOrdinaryMaterial(cached, live, textures, textures, catalog, std::make_shared<const int>(2)));
 }

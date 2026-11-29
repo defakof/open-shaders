@@ -224,6 +224,7 @@ private:
 		uint32_t materialSnapshotHits = 0, materialSnapshotMisses = 0;
 		uint32_t originalDrawCalls = 0, expensiveMaterialObservations = 0, ownerQueries = 0, ownerReuses = 0;
 		uint32_t iceClassificationHits = 0, iceClassificationMisses = 0;
+		uint32_t ordinaryCacheCandidates = 0, ordinaryCacheHits = 0, ordinaryCacheMisses = 0, ordinaryLiveWitnesses = 0;
 		uint32_t staticOwnerBypasses = 0;
 		uint32_t activeGeometry = 0, activeMaterial = 0, nextRasterDraw = 0;
 		uint32_t activeSceneInstance = 0, activePrimitiveCount = 0;
@@ -265,6 +266,8 @@ private:
 		DX12::PreparedMaterialSource scalars;
 		std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
 		std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
+		std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> ordinaryCatalog;
+		bool ordinaryEligible = false;
 	};
 	std::vector<RasterMaterialCacheEntry> rasterMaterialCache;
 	// Pure catalog classification only; no cached engine identity or mutable fields.
@@ -296,6 +299,7 @@ private:
 	// Stack-only witness, never a cross-frame identity or async input.
 	struct DrawOwnerObservation { bool queried = false, read = false; const RE::TESObjectREFR* owner = nullptr; };
 	const RE::TESObjectREFR* ObserveDrawOwner(RE::BSGeometry& geometry, DrawOwnerObservation& observation);
+	std::shared_ptr<const DX12::PreparedMaterialSource> TryReuseOrdinaryRasterMaterial(RE::BSGeometry& geometry);
 	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry, DrawOwnerObservation& owner);
 	NativePBR::RawInputCapture rawInputCapture;
 	std::unique_ptr<DX12Native::DirectLightingTrace> fullNativeDirect;

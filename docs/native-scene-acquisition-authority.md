@@ -138,3 +138,42 @@ InvalidateSource is independent of attempt serial replacement. Scope reset
 invalidates and notifies both temporary and retained subscriptions. A
 natural-draw claim cannot rearm the same route within the same attempt.
 No producer or runtime scheduler has yet been migrated to these APIs.
+
+## Production integration checkpoint (ordinary static Lighting)
+
+At starting HEAD 6cf3188, no newer Worker B/C acquisition interface was
+present. Existing ScenePrepWorker captures PreparedMaterialSource for
+attached geometry, then publishes Shape::identity and Grid::geometryRevision;
+those certify the immutable scene snapshot, not current authored raster
+material mutations. Existing NativeScreenProbe::QueueRasterPreparation uses
+RuntimeTaskGate::TrySubmit(Material), consumes immutable raw-input snapshots,
+and matches resident rows by snapshot identity or exact value equality.
+It still checks finished jobs and texture retry cadence from Dispatch.
+No authoritative property-specific source revision, source lifecycle
+validation or scheduler completion-event subscription is available.
+
+The existing renderer now performs an early ordinary-material cache lookup
+in ObserveFullNativeRasterDraw, before ObserveRasterMaterial, for exact
+prepared static caster candidates. TryReuseOrdinaryRasterMaterial uses the
+existing material cache and returns its immutable snapshot only when the
+live witness matches: ordinary default Lighting, no alpha/skin/dynamic/
+projected/grass/discovery, opaque alpha, exact authored and observed flags,
+NIF parameters, clamp, UV transform, vertex color participation, retained
+texture-set snapshot and immutable catalog identity. The slow route records
+eligibility only after verifying non-ice classification. Pointer values
+are candidate selectors, never sufficient evidence of material equality.
+On mismatch the original observation runs; live checks can be duplicated
+on a failed fast-path attempt. No specialized material or raster ABI changed.
+The same immutable raster source continues into NativePBR's existing bounded
+material preparation route. No extra acquisition draw or new scheduler exists.
+
+This reduces full observation and snapshot reconstruction on cache hits,
+but still performs required live authored/NIF and TXST validation every
+eligible draw: the missing mutation contract prohibits skipping them.
+The 600-frame fixture tests the production value predicate, not engine
+execution, scheduling or the full ticket lifecycle. Counters distinguish
+ordinary cache candidates/hits/misses and live witness executions from the
+full observation count. Worker B must provide authoritative lifetime/revision
+evidence before replacing this witness with a cheap revision check; Worker C
+must provide completion/residency/capacity events. Do not use geometry revision
+as a substitute, or install a parallel identity or task dispatcher.
