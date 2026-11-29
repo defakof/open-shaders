@@ -363,7 +363,9 @@ void main(uint3 id : SV_DispatchThreadID)
         indirectTransmission = AccumulateStationary(indirectTransmission, it ? ContributionTransmission : 0u, oldOffset + 40u, itLow, itHigh);
         }
     }
-    if (NativeTemporalEnabled(QualityMode) && !NativeSinglePreviousFrame(QualityMode)) {
+    // Final color consumes these six current output signals even without temporal history.
+    // Raw publishes current-frame values; Quality preserves its unblended predecessor input.
+    if (!NativeSinglePreviousFrame(QualityMode)) {
     HistorySignals.Store2(historyOffset, PackOpaqueRadiance(directDiffuse, dd ? ContributionDirectDiffuse : 0u));
     HistorySignals.Store2(historyOffset + 8u, PackOpaqueRadiance(directSpecular, ds ? ContributionDirectSpecular : 0u));
     HistorySignals.Store2(historyOffset + 16u, PackOpaqueRadiance(directTransmission, dt ? ContributionTransmission : 0u));
