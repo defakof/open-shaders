@@ -1,4 +1,5 @@
 #include "Features/DX12/DX12ControlMode.h"
+#include "Features/DX12/DX12NativeAcquisition.h"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Features/DX12/DX12FenceRetirementPolicy.h"
 #include "Features/DX12/NativeLightPublication.h"
@@ -561,4 +562,73 @@ TEST_CASE("Actor capture cadence and asynchronous pose age are independent", "[d
     CHECK_FALSE(ActorRequestCompatible(1, 2, 1, 1));
     CHECK_FALSE(ActorRequestCompatible(1, 2, 2, 2));
     CHECK(ActorPoseAgeAllowed(0, UINT32_MAX, 1));
+}
+
+TEST_CASE("Native acquisition deduplicates pending dependencies and bounds retries", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 2, 0};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(first.admitted);
+	REQUIRE(coordinator.Begin(first.ticket));
+	REQUIRE(coordinator.Await(first.ticket, Route::NaturalDraw));
+	request.consumers = 2;
+	for (uint32_t frame = 0; frame < 600; ++frame) {
+		const auto duplicate = coordinator.Submit(request);
+		CHECK_FALSE(duplicate.admitted);
+		CHECK(duplicate.ticket.serial == first.ticket.serial);
+		CHECK(duplicate.permission == 0);
+	}
+	CHECK(coordinator.GetCounters().armed == 1);
+	CHECK(coordinator.GetCounters().admitted == 1);
+	REQUIRE(coordinator.ClaimNaturalDraw(first.ticket));
+	CHECK_FALSE(coordinator.ClaimNaturalDraw(first.ticket));
+	const auto partial = coordinator.Complete(first.ticket, State::Updated);
+	CHECK(partial.permission == 1);
+	CHECK_FALSE(coordinator.Submit(request).admitted);
+	const auto retry = coordinator.Retry(first.ticket);
+	REQUIRE(retry.admitted);
+	CHECK_FALSE(coordinator.Begin(first.ticket));
+	REQUIRE(coordinator.Begin(retry.ticket));
+	REQUIRE(coordinator.Complete(retry.ticket, State::Unsupported).ticket);
+	const auto last = coordinator.Retry(retry.ticket);
+	REQUIRE(last.admitted);
+	REQUIRE(coordinator.Begin(last.ticket));
+	REQUIRE(coordinator.Complete(last.ticket, State::Unsupported).ticket);
+	CHECK_FALSE(coordinator.Retry(last.ticket).admitted);
+	CHECK(coordinator.GetCounters().retries == 2);
+	coordinator.Reset();
+	CHECK(coordinator.Read(last.ticket).state == State::Invalidated);
+	CHECK(coordinator.Submit(request).ticket.serial != last.ticket.serial);
+}
+
+TEST_CASE("Native acquisition draw authorization is independent and disabled by default", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 0, 0};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	REQUIRE(coordinator.Await(first.ticket, Route::AdditionalDraw));
+	CHECK_FALSE(coordinator.ClaimAdditionalDraw(first.ticket, 1, false));
+	CHECK_FALSE(coordinator.ClaimAdditionalDraw(first.ticket, 1, true));
+	REQUIRE(coordinator.ConfigureDrawPolicy({1, 1, 2, 1, false, true}));
+	CHECK_FALSE(coordinator.ClaimAdditionalDraw(first.ticket, 1, false));
+	REQUIRE(coordinator.ClaimAdditionalDraw(first.ticket, 1, true));
+	request.key.property = 5;
+	const auto second = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(second.ticket));
+	REQUIRE(coordinator.Await(second.ticket, Route::AdditionalDraw));
+	CHECK_FALSE(coordinator.ClaimAdditionalDraw(second.ticket, 2, true));
+	REQUIRE(coordinator.FinishAdditionalDraw(first.ticket));
+	CHECK_FALSE(coordinator.ClaimAdditionalDraw(second.ticket, 1, true));
+	REQUIRE(coordinator.ClaimAdditionalDraw(second.ticket, 2, true));
+	REQUIRE(coordinator.FinishAdditionalDraw(second.ticket));
+	request.key.property = 6;
+	const auto third = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(third.ticket));
+	REQUIRE(coordinator.Await(third.ticket, Route::AdditionalDraw));
+	CHECK_FALSE(coordinator.ClaimAdditionalDraw(third.ticket, 3, true));
+	CHECK(coordinator.GetCounters().drawAuthorizations == 2);
 }

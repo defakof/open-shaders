@@ -1236,6 +1236,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 		draws.stamp.scope = location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
 	if (terrainSnapshotScope!=draws.stamp.scope) {
 		proceduralPlacementWitnesses.clear();
+		acquisition.Reset();
 		terrainSnapshotScope=draws.stamp.scope;
 		terrainSnapshotStart=0;
 	}
@@ -1407,6 +1408,18 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	DX12::PreparedMaterialSource scalars;
 	uintptr_t materialIdentity = 0;
 	std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
+	// The same original draw may need ownership for both the projected material
+	// override and procedural placement. Acquire once, including negative results.
+	bool ownerQueried = false, ancestryRead = false;
+	const RE::TESObjectREFR* sceneOwner = nullptr;
+	const auto getOwner = [&]() {
+		if (!ownerQueried) {
+			CS_DRAW_ZONE("DX12::Acquisition::MaterialOwner");
+			sceneOwner = Util::FindSceneOwner(&geometry, false, &ancestryRead);
+			ownerQueried = true;
+		}
+		return sceneOwner;
+	};
 	if (base && NativePBR::HasGrassMaterialSource(*base)) {
 		const auto source=NativePBR::ReadGrassMaterialSource(*base);
 		if (source && base->material && base->material->GetType()==RE::BSShaderMaterial::Type::kLighting) {
@@ -1430,8 +1443,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		NativePBR::ReadNifParameters(*property, scalars.nifThinSurface, scalars.nifFuzz);
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		if (property->flags.any(Flag::kProjectedUV) && property->flags.any(Flag::kVertexLighting)) {
-			bool ancestryRead=false;
-			const auto* reference=Util::FindSceneOwner(&geometry,false,&ancestryRead);
+			const auto* reference = getOwner();
 			if (ancestryRead && reference && reference->data.objectReference &&
 				reference->data.objectReference->formType==RE::FormType::Static) {
 				const auto* stat=static_cast<const RE::TESObjectSTAT*>(reference->data.objectReference);
@@ -1551,8 +1563,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	scalars.discoveryIntrinsicOpaqueGeometry=discovery && intrinsicOpaque;
 	const bool projected=(scalars.observedShaderFlags & static_cast<uint64_t>(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV))!=0u;
 	if (classifiedIce || projected || discovery) {
-		bool ancestryRead = false;
-		const auto* owner = Util::FindSceneOwner(&geometry,false,&ancestryRead);
+		const auto* owner = getOwner();
 		const auto* ownerBase = owner && ancestryRead ? owner->data.objectReference : nullptr;
 		// Static base placement, not membership in a TLAS, establishes the
 		// stationary coordinate route. Controlled/dynamic/posed shapes are
@@ -2638,6 +2649,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 {
 	if (!loadingResetPending.exchange(false, std::memory_order_acq_rel))
 		return;
+	acquisition.Reset();
 	frameNativeModeID.store(UINT32_MAX, std::memory_order_release);
 	frameNativeMode.store(DX12::SCMNativeMode::Disabled, std::memory_order_release);
 	if (nativeSessionStarted) {
@@ -2671,6 +2683,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::OnRuntimeDisabled()
 {
+	acquisition.Reset();
 	rawInputCapture.Reset();
 	projectedConstantPool = {};
 	projectedConstantDevice = nullptr;
@@ -2762,6 +2775,14 @@ json DX12NativeScene::GetStatus() const
 		{ "frameNativeMode", magic_enum::enum_name(GetFrameNativeMode()) },
 		{ "perLightVisibility", false } };
 	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+		const auto acquired = acquisition.GetCounters();
+		status["nativeAcquisition"] = { { "entries", acquired.entries }, { "admitted", acquired.admitted },
+			{ "deduplicated", acquired.deduplicated }, { "suppressed", acquired.suppressed },
+			{ "capacityRejected", acquired.capacityRejected }, { "retryPermissions", acquired.permissions },
+			{ "boundedRetries", acquired.retries }, { "failures", acquired.failures },
+			{ "armed", acquired.armed }, { "disarmed", acquired.disarmed },
+			{ "drawAuthorizations", acquired.drawAuthorizations }, { "drawDenied", acquired.drawDenied },
+			{ "outstandingDraws", acquired.outstandingDraws }, { "defaultGameplayDrawBudget", 0u } };
 		const auto world = worldFrame.load(std::memory_order_acquire);
 		status["worldCamera"] = { { "engineFrame", world ? world->engineFrame : 0u },
 			{ "pluginFrame", world ? world->pluginFrame : 0u }, { "identity", world ? world->cameraIdentity : 0u },

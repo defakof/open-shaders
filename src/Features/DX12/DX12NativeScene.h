@@ -2,6 +2,7 @@
 
 #include "../OverlayFeature.h"
 #include "DX12NativeAcceleration.h"
+#include "DX12NativeAcquisition.h"
 #include "DX12NativeLightWorker.h"
 #include "DX12NativeRasterCapture.h"
 #include "DX12NativeWorldFrame.h"
@@ -36,6 +37,16 @@ struct DX12NativeScene final : OverlayFeature
 	bool IsInFeatureList() const override { return false; }
 	bool SupportsVR() override { return false; }
 
+	// Consumers receive tickets only. NativeScene retains scheduling and draw authority.
+	DX12Native::Acquisition::Status RequestAcquisition(const DX12Native::Acquisition::Request& request)
+	{
+		if (!AllowsNativeSceneWork()) return {};
+		return acquisition.Submit(request);
+	}
+	DX12Native::Acquisition::Status ReadAcquisition(const DX12Native::Acquisition::Ticket& ticket) const
+	{
+		return acquisition.Read(ticket);
+	}
 	void DrawSettings() override;
 	void DrawDevSettings();
 	void DrawLightConsolidationSettings();
@@ -133,6 +144,7 @@ private:
 	bool nativeSessionStarted = false;  // Render/main-thread lifecycle.
 	std::atomic<bool> loadingResetPending{ false };
 	void ApplyPendingLoadingReset();
+	DX12Native::Acquisition::Coordinator acquisition;
 	std::optional<GraphicsBackend> backend;
 	DX12Native::RasterCapture raster;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
