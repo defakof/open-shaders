@@ -53,6 +53,9 @@ namespace DX12Native
 		// CPU admission mirror, immutable with the uploaded draw-binding table.
 		std::vector<uint8_t> exactBaseCandidates;
 		std::vector<uint32_t> rasterMaterialIndices;
+		// CPU-only mirrors of actual recipe/binding publication; no GPU ABI change.
+		std::vector<uint32_t> bindingResidentRoles;
+		std::vector<uint8_t> bindingNeedsTextureRetry;
 		NativePBR::ScreenSurfaceTally surfaceCapabilities;
 		uint32_t specializedRequested = 0, specializedResident = 0, sharedTextureReferences = 0;
 		uint32_t specializedBlockedByBase = 0;
@@ -558,9 +561,20 @@ namespace DX12Native
 			}
 			result->exactBaseCandidates.resize(bindingTable.size());
 			result->rasterMaterialIndices.resize(bindingTable.size(), UINT32_MAX);
+			result->bindingResidentRoles.resize(bindingTable.size(),0u);
+			result->bindingNeedsTextureRetry.resize(bindingTable.size(),0u);
 			for (size_t i = 0; i < bindingTable.size(); ++i) {
 				const auto& binding = bindingTable[i];
 				result->rasterMaterialIndices[i] = binding.materialIndex;
+				if (binding.materialIndex<recordTable.size()) {
+					const auto& recipe=prepared.recipes[binding.materialIndex];
+					const uint32_t roles=recordTable[binding.materialIndex].controls[0];
+					const uint32_t requested=NativePBR::GpuBaseRequestedTextureRoles(recipe) | NativePBR::GpuIndependentSpecializedTextureRoles(recipe);
+					result->bindingResidentRoles[i]=roles;
+					result->bindingNeedsTextureRetry[i]=(roles&requested)!=requested;
+				} else if (binding.flags & MaterialFrameContract::kMissingBaseTexturesBinding) {
+					result->bindingNeedsTextureRetry[i]=1u;
+				}
 				result->exactBaseCandidates[i] = binding.materialIndex != UINT32_MAX &&
 					!(binding.flags & (MaterialFrameContract::kBaseOnlyBinding | MaterialFrameContract::kMissingBaseTexturesBinding));
 			}
