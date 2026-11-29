@@ -941,6 +941,7 @@ void ApplyCharacterRasterMaterial(RawRasterSurface raw,float3 viewRay,inout Samp
 // Direct evaluation of certified raster interpolants, independent of TLAS mapping.
 Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, float distance,
     float3 worldPosition, float3 worldDx, float3 worldDy, float noise,
+    bool warpValid, float3 warpPositionX, float3 warpPositionY, float3 warpNormalX, float3 warpNormalY,
     out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
@@ -978,11 +979,16 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     tri.hasTangents=true;
     tri.normals[0]=raw.normal; tri.tangents[0]=raw.tangent; tri.bitangents[0]=raw.bitangent;
     tri.colors[0]=raw.color; tri.uv[0]=raw.uv;
+    // Local derivative witnesses only: never claim raster geometry is a scene triangle.
+    if (warpValid) {
+        tri.positions[1]=warpPositionX; tri.positions[2]=warpPositionY;
+        tri.normals[1]=warpNormalX; tri.normals[2]=warpNormalY;
+    }
     const float3x3 identity=float3x3(1,0,0,0,1,0,0,0,1);
     // Hair's vertex Y is the tint interpolation, not a generic RGB multiplier.
     if ((raw.auxiliaryKind==12u || raw.auxiliaryKind==13u) && ((raw.pixelDescriptor>>24u)&63u)==6u) binding.flags&=~1u;
     result=EvaluateMaterialTriangle(binding,material,tri,mapped.x,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
-        identity,identity,ParallaxEnabled!=0u,false,ParallaxShadowEnabled!=0u,MaterialMipBias,
+        identity,identity,ParallaxEnabled!=0u,warpValid,ParallaxShadowEnabled!=0u,MaterialMipBias,
         projectionRow,worldPosition,noise,raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
     if (!rawUsed || result.color.a==SurfaceInvalidReceiver) {
         uint proceduralFailure=result.proceduralFlags&(ProceduralIceIncompatible|ProceduralSnowMaskMissing);
@@ -1043,6 +1049,34 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     return result;
 }
 
+// Reconstruct the adjacent visible point from the same original primitive.
+// No TLAS lookup; reject disocclusions, other instances and primitive boundaries.
+bool ProbeWarpNeighbor(uint2 pixel, int2 axis, RawRasterSurface centerSurface, float3 centerWorld,
+    out float3 positionDelta, out float3 neighborNormal)
+{
+    positionDelta=0.0;
+    neighborNormal=centerSurface.normal;
+    [unroll] for (int direction=1; direction>=-1; direction-=2) {
+        int2 q=int2(pixel)+axis*direction;
+        if (any(q<0) || any(q>=int2(ViewSize))) continue;
+        float depth=ProbeDepth.Load(int3(q,0));
+        if (!isfinite(depth) || depth<=0.0 || depth>=1.0) continue;
+        uint2 ignored;
+        RawRasterSurface neighbor=ReadRawVisibility(uint2(q),depth,HasRawInput,ignored);
+        if (!neighbor.valid || any(neighbor.drawIdentity!=centerSurface.drawIdentity) ||
+            neighbor.front!=centerSurface.front) continue;
+        float2 clip=2.0*(float2(q)+0.5)/float2(ViewSize)-1.0;
+        clip.y=-clip.y;
+        float3 delta=ProbeRayOffset(clip,depth,centerWorld);
+        if (!all(isfinite(delta)) || dot(delta,delta)<=1e-12) continue;
+        positionDelta=delta*float(direction);
+        // Backward differences are converted to the forward derivative convention.
+        neighborNormal=centerSurface.normal+(neighbor.normal-centerSurface.normal)*float(direction);
+        return all(isfinite(neighborNormal)) && dot(neighborNormal,neighborNormal)>1e-8;
+    }
+    return false;
+}
+
 Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow, out bool rayIssued, out bool unresolvedUntraced, out uint rasterRejection NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
@@ -1082,6 +1116,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
         bool needsMaterialFootprint=visible.auxiliaryKind==2u;
+        bool needsWarp=false;
         if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u) &&
            visible.materialOrdinal!=0u && visible.materialOrdinal<=RasterSourceCount) {
             uint prepared=RasterMaterialLookup.Load((visible.materialOrdinal-1u)*4u);
@@ -1104,18 +1139,21 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                             }
                         }
                     }
-                } else if(NATIVE_PROCEDURAL_ICE!=0 && prepared<RasterBindingCount) {
+                } else if(prepared<RasterBindingCount) {
                     Binding binding=RasterMaterialBindings[prepared];
                     if(binding.materialIndex<RasterRecordCount) {
                         uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
                         uint controls=RasterMaterialRecords[binding.materialIndex].controls.y;
-                        needsMaterialFootprint=profile>=NativeIceClear && profile<=NativeIceFractured &&
+                        needsMaterialFootprint=NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured &&
                             (controls&(1u<<28u))!=0u;
+                        needsWarp=ParallaxEnabled!=0u && ParallaxWarpFixEnabled!=0u &&
+                            (binding.flags&SurfaceParallaxReadyBinding)!=0u && (binding.flags&512u)==0u &&
+                            RasterMaterialRecords[binding.materialIndex].textures[2].x<NativeTextureIndexLimit;
                     }
                 }
             }
         }
-        if (needsMaterialFootprint) {
+        if (needsMaterialFootprint || needsWarp) {
             float2 step=2.0/float2(GridSize);
             float3 center=w.xyz/w.w;
             dx=ProbeRayOffset(clip+float2(step.x,0),z,center);
@@ -1126,8 +1164,16 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
             dx=abs(ax)>1e-6 ? dx-nx*(dot(visible.normal,dx)/ax) : 0.0;
             dy=abs(ay)>1e-6 ? dy-ny*(dot(visible.normal,dy)/ay) : 0.0;
         }
+        float3 warpPositionX=0.0,warpPositionY=0.0,warpNormalX=visible.normal,warpNormalY=visible.normal;
+        bool warpValid=false;
+        if (needsWarp && all(GridSize==ViewSize)) {
+            bool x=ProbeWarpNeighbor(pixel,int2(1,0),visible,w.xyz/w.w,warpPositionX,warpNormalX);
+            bool y=ProbeWarpNeighbor(pixel,int2(0,1),visible,w.xyz/w.w,warpPositionY,warpNormalY);
+            warpValid=x && y && dot(cross(warpPositionX,warpPositionY),cross(warpPositionX,warpPositionY))>1e-12;
+        }
         result=EvaluateRasterLocal(visible,rasterMapped,delta,distance,origin+delta,dx,dy,
-            Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+            Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),
+            warpValid,warpPositionX,warpPositionY,warpNormalX,warpNormalY,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
         // Diagnose projection prerequisites even if upstream base material
         // preparation failed. Keep record, class, mask and evaluation distinct.
         uint lightingTechnique=(visible.pixelDescriptor>>24u)&63u;
