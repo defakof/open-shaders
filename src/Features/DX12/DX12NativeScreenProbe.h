@@ -108,7 +108,8 @@ namespace DX12Native
 		std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> rasterCatalog;
 		std::vector<Source> rasterSources;
 		uint64_t nextRasterRevision = 0;
-		uint32_t rasterCacheScope = 0, lastRasterFailure = UINT32_MAX;
+		uint32_t rasterCacheScope = 0, lastRasterFailure = UINT32_MAX, lastRasterAttempt = UINT32_MAX;
+		static constexpr uint32_t kTextureRetryFrames = 30u;
 		static constexpr size_t kMaxRasterPreparationSources = 32768;
 		static constexpr uint64_t kMaxRasterSnapshotBytes = 32ull * VideoMemoryBudget::kMiB;
 
@@ -217,6 +218,7 @@ namespace DX12Native
 				retained->finished.store(true,std::memory_order_release);
 			})) return;
 			rasterJob=std::move(job);
+			lastRasterAttempt=frame;
 		}
 
 		void Initialize(const GraphicsBackend& backend)
@@ -413,7 +415,7 @@ namespace DX12Native
 			transformScene.reset(); transformTable = nullptr; transformCount = 0;
 			rasterJob.reset(); rasterCache.reset(); rasterCatalog.reset(); rasterSources.clear();
 			unavailableRaster.reset(); unavailableSeed.reset();
-			rasterCacheScope=0; lastRasterFailure=UINT32_MAX;
+			rasterCacheScope=0; lastRasterFailure=UINT32_MAX; lastRasterAttempt=UINT32_MAX;
 			reusedAllocations=0; submittedFrames=0;
 			specializedSaturationSamples=0; specializedTileMode=false; specializedWidth=0; specializedHeight=0;
 			for (auto& pending : submissions) if (pending) pending->discard=true;
@@ -558,10 +560,28 @@ namespace DX12Native
 						// visible source would lose its prepared row.
 						const auto before=MapRasterSources(sources,rasterSources);
 						const auto after=MapRasterSources(sources,preparedJob->sources);
-						uint32_t lost=0;
-						for (size_t n=0; n<before.size(); ++n)
+						uint32_t lost=0, lostBindings=0, lostRoleBindings=0;
+						const auto& oldEval=*rasterCache;
+						const auto& newEval=*preparedJob->result;
+						for (size_t n=0; n<before.size(); ++n) {
 							lost += before[n]!=UINT32_MAX && after[n]==UINT32_MAX;
-						if (lost) {
+							if (before[n]>=oldEval.rasterMaterialIndices.size() || after[n]>=newEval.rasterMaterialIndices.size()) continue;
+							const bool oldReady=oldEval.rasterMaterialIndices[before[n]]!=UINT32_MAX;
+							const bool newReady=newEval.rasterMaterialIndices[after[n]]!=UINT32_MAX;
+							lostBindings+=oldReady && !newReady;
+							if (before[n]<oldEval.bindingResidentRoles.size() && after[n]<newEval.bindingResidentRoles.size())
+								lostRoleBindings+=(oldEval.bindingResidentRoles[before[n]] & ~newEval.bindingResidentRoles[after[n]])!=0u;
+						}
+						// Retain the old generation on capacity-only regressions.
+						// Asset/format/read failures are not proof that the old revision is current.
+						const bool capacityOnly=!newEval.failureReasons.empty() &&
+							std::ranges::all_of(newEval.failureReasons,[](const auto& item) {
+								return item.first=="descriptor capacity" || item.first=="DXGI upload budget" || item.first=="source budget";
+							});
+						if (trace && (lostBindings || lostRoleBindings))
+							logger::info("[D14] frame={} candidate={} lostBindings={} lostRoleBindings={} capacityOnly={}",frame,
+								preparedJob->revision,lostBindings,lostRoleBindings,capacityOnly);
+						if (lost || (capacityOnly && (lostBindings || lostRoleBindings))) {
 							if (trace) logger::info("[D14] frame={} rejected material generation={} retained={} lostVisibleRows={} age={}",frame,
 								preparedJob->revision,rasterCache->revision,lost,frame-preparedJob->queuedFrame);
 							preparedJob.reset();
@@ -576,7 +596,12 @@ namespace DX12Native
 						selectedRaster=rasterCache;
 						rasterRemap=MapRasterSources(sources,rasterSources);
 					}
-					if (!selectedRaster || !CompatibleTextureNamespace(selectedRaster.get(),desiredSeed.get()) ||
+					const bool retryIncomplete=selectedRaster && !preparedJob &&
+						(lastRasterAttempt==UINT32_MAX || frame-lastRasterAttempt>=kTextureRetryFrames) &&
+						std::ranges::any_of(rasterRemap,[&](uint32_t row) {
+							return row<selectedRaster->bindingNeedsTextureRetry.size() && selectedRaster->bindingNeedsTextureRetry[row]!=0u;
+						});
+					if (!selectedRaster || !CompatibleTextureNamespace(selectedRaster.get(),desiredSeed.get()) || retryIncomplete ||
 						[&] {
 								for (size_t i=0; i<sources.size(); ++i)
 									if (sources[i] && rasterRemap[i]==UINT32_MAX) return true;
@@ -584,6 +609,12 @@ namespace DX12Native
 							}())
 						QueueRasterPreparation(backend,taskGate,scope,frame,sources,desiredSeed,catalog);
 					if (trace) {
+						if (selectedRaster && selectedRaster->failedTextures) {
+							for (const auto& [reason,count]:selectedRaster->failureReasons)
+								logger::info("[D14] frame={} materialRevision={} textureFailure={} count={}",frame,selectedRaster->revision,reason,count);
+							if (!selectedRaster->failedExamples.empty())
+								logger::info("[D14] frame={} failedTexture={} reason={}",frame,selectedRaster->failedExamples.front().first,selectedRaster->failedExamples.front().second);
+						}
 						const auto missing=selectedRaster ? uint32_t(std::count(rasterRemap.begin(),rasterRemap.end(),UINT32_MAX)) : uint32_t(sources.size());
 						uint32_t lost=0;
 						if (preparedJob && rasterCache && rasterCacheScope==scope && rasterCatalog==catalog) {
