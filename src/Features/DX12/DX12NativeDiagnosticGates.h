@@ -13,7 +13,7 @@ namespace DX12Native::DiagnosticGates
 		TemporalView = 1u << 17,
 		TraceVisibility = 1u << 18
 	};
-	inline constexpr uint32_t DefaultMask = Winner | RT0Mask | DiagnosticHistory;
+	inline constexpr uint32_t DefaultMask = Winner | RT0Mask;
 	inline constexpr uint32_t ViewMask = ValidityView | TemporalView;
 	inline constexpr uint32_t TraceMask = ViewMask | TraceVisibility;
 	inline std::atomic<uint32_t> requested{DefaultMask};
@@ -23,7 +23,7 @@ namespace DX12Native::DiagnosticGates
 		if (!developer) return 0u;
 		const auto current = latched.load(std::memory_order_acquire);
 		if (uint32_t(current >> 32) == frame && current != UINT64_MAX) return uint32_t(current);
-		const auto mask = requested.load(std::memory_order_relaxed);
+		const auto mask = requested.load(std::memory_order_relaxed) & ~uint32_t(DiagnosticHistory);
 		latched.store((uint64_t(frame) << 32) | mask, std::memory_order_release);
 		return mask;
 	}
