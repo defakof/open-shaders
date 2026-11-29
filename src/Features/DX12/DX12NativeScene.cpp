@@ -2073,6 +2073,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		using Type = RE::BSShader::Type;
 		std::map<std::array<uintptr_t,8>,size_t> materialRows;
 		const auto drawCount=std::min(draws.drawRecords.size(),draws.drawSourceViews.size());
+		uint32_t projectedRequested=0;
 		const size_t start=drawCount ? (uint64_t(nativeMaterialTransferSequence)*kMaxProjectedDraws)%drawCount : 0u;
 		for (size_t offset=0; offset<drawCount; ++offset) {
 			const size_t i=(start+offset)%drawCount;
@@ -2091,7 +2092,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 				const auto technique=Cache::GetLightingTechnique(record.pixelDescriptor);
 				// Keep actual gloss, FaceGen and fur texture semantics separate.
 				// Projectors already own a distinct draw row; combinations stay limited.
-				if (record.pixelDescriptor&uint32_t(Flags::ProjectedUV)) continue;
+				if (record.pixelDescriptor&uint32_t(Flags::ProjectedUV)) { ++projectedRequested; continue; }
 				const bool fur=(record.pixelDescriptor&uint32_t(Flags::FurShells))!=0u;
 				const bool face=technique==Techniques::Facegen;
 				const bool gloss=(record.vertexDescriptor&uint32_t(Flags::ModelSpaceNormals)) &&
@@ -2199,6 +2200,11 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			cursor=(lane+1u)%MaterialFrameContract::kTransferClassCount;
 		}
 		const bool published=!admitted.empty() && globals::features::nativePBR.PublishProjection(*backend,draws.stamp,admitted);
+		if (draws.diagnosticGates & DX12Native::DiagnosticGates::TraceMask)
+			logger::info("[D14] frame={} projectedRequested={} projectedCaptured={} projectedConstantFailures={} projectedCandidates={} projectedAdmitted={} terrainCandidates={} terrainCaptured={} terrainPageStart={} terrainRows={} terrainAdmitted={} transferRows={} published={}",
+				draws.stamp.frame,projectedRequested,draws.constantSnapshots,draws.constantSnapshotFailures,classes[0].size(),
+				classes[0].size()-remaining[0],draws.terrainCandidates,draws.terrainConstantSnapshots,terrainSnapshotStart,
+				classes[6].size(),classes[6].size()-remaining[6],admitted.size(),published);
 		if (published) ++nativeMaterialTransferSequence;
 		// A page with no capturable rows must not permanently stall the cursor.
 		if (published || !draws.terrainConstantSnapshots)
