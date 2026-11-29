@@ -730,8 +730,11 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         NativeIceSurface ice;
         if(NativeEvaluateIceSurface(iceProfile,icePosition,iceNormal,footprint,ice)) {
             float3 localIce=mul(ice.normal,objectToWorld);
-            if(all(isfinite(localIce)) && dot(localIce,localIce)>1e-8) {
-                result.color.rgb=ice.diffuseReflectance;
+            // Preserve the same authored vertex tint as the texture-retired opaque route.
+            // Texture residency policy must not change the procedural optical response.
+            float3 iceTint=(binding.flags&1u)!=0u?SrgbToLinear(color):1.0.xxx;
+            if(all(isfinite(iceTint)) && all(isfinite(localIce)) && dot(localIce,localIce)>1e-8) {
+                result.color.rgb=ice.diffuseReflectance*iceTint;
                 result.normal=float4(normalize(localIce),ice.roughness);
                 result.f0=float4(NativeSnowF0.xxx,0.0);
                 result.emission=float4(0,0,0,1);
