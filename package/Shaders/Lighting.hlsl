@@ -1154,7 +1154,10 @@ float GetSnowParameterY(float texProjTmp, float alpha)
 #		include "SnowDeformation/PackedSnow.hlsli"
 #	endif
 
-#	if defined(EMAT)
+#	if defined(NATIVE_PBR_INPUT) && defined(DEFERRED) && defined(ENVMAP) && !defined(PARALLAX) && !defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(SPARKLE) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
+#		define NATIVE_CM_COVERAGE
+#	endif
+#	if defined(EMAT) || defined(NATIVE_CM_COVERAGE)
 #		include "ExtendedMaterials/ExtendedMaterials.hlsli"
 #	endif
 
@@ -1320,7 +1323,7 @@ bool UseSkylightingShadowVisibility()
 // Explicit PARALLAX and TruePBR displacement instead retain original-UV
 // alpha in the baseline. This helper performs only the legacy cutout UV
 // calculation, never material radiance or shading.
-#		if defined(DO_ALPHA_TEST) && defined(EMAT_ENVMAP) && !defined(PARALLAX) && !defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(SPARKLE) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
+#		if defined(DO_ALPHA_TEST) && defined(NATIVE_CM_COVERAGE)
 float2 NativeComplexCoverageUV(PS_INPUT input, uint eyeIndex, bool frontFace)
 {
 	float2 uv=input.TexCoord0.xy;
@@ -1398,7 +1401,7 @@ PS_OUTPUT main(PS_INPUT input, uint primitive : SV_PrimitiveID, bool frontFace :
 #			endif
 #			if defined(DO_ALPHA_TEST)
 	float2 alphaUV=uv;
-#				if defined(EMAT_ENVMAP) && !defined(PARALLAX) && !defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(SPARKLE) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
+#				if defined(NATIVE_CM_COVERAGE)
 	alphaUV=NativeComplexCoverageUV(input,eyeIndex,frontFace);
 #				endif
 #				if defined(SPARKLE) && defined(PROJECTED_UV) && !defined(EYE)

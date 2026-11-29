@@ -4,6 +4,7 @@
 #include "Features/NativeCubemaps/NativeCubemaps.h"
 #include "Features/NativeIBL/NativeIBL.h"
 #include "Features/NativePBR/NativePBRFrameProducer.h"
+#include "Features/ExtendedMaterials.h"
 #include "DX12Resources.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
 #include "TruePBR.h"
@@ -60,7 +61,7 @@ DX12::CounterpartKind DX12Control::ClassifyCounterpart(const Feature* feature)
 	using Kind = DX12::CounterpartKind;
 	if (IsNativeCounterpart(feature))
 		return Kind::NativeProducer;
-	if (feature == &globals::features::truePBR)
+	if (feature == &globals::features::truePBR || feature == &globals::features::extendedMaterials)
 		return Kind::LegacyMaterial;
 	if (feature == &globals::features::lightLimitFix || feature == &globals::features::dynamicCubemaps ||
 		feature == &globals::features::ibl || feature == &globals::features::screenSpaceGI ||
@@ -98,7 +99,7 @@ json DX12Control::GetDiagnostics()
 		if (feature->loaded && UsesExclusiveMaterials()) entry["producer"] = feature->GetDiagnostics();
 		roles[feature->GetShortName()] = std::move(entry);
 	}
-	for (Feature* feature : std::array<Feature*, 7>{ &globals::features::lightLimitFix,
+	for (Feature* feature : std::array<Feature*, 8>{ &globals::features::extendedMaterials, &globals::features::lightLimitFix,
 		&globals::features::dynamicCubemaps, &globals::features::ibl, &globals::features::truePBR,
 		&globals::features::screenSpaceGI, &globals::features::screenSpaceShadows, &globals::features::subsurfaceScattering })
 		roles[feature->GetShortName()] = { { "role", name(GetExecutionRole(feature)) }, { "loaded", feature->loaded } };
@@ -191,6 +192,7 @@ void DX12Control::DrawSimpleSettings(bool developerMode)
 	ImGui::SeparatorText(T("menu.dx12.tab.native_scene", "Native Scene"));
 	globals::features::dx12NativeScene.DrawSettings();
 	if (UsesExclusiveMaterials()) {
+		globals::features::nativePBR.DrawExtendedMaterialSettings();
 		if (ImGui::Checkbox(T("menu.dx12.native_reflections", "Native ray-traced reflections"), &settings.NativeScreenSpaceReflections))
 			nativeSSR.store(settings.NativeScreenSpaceReflections, std::memory_order_relaxed);
 		if (ImGui::SliderFloat(T("menu.dx12.water_reflection_radius", "Water reflection emitter radius"), &settings.NativeWaterReflectionRadius, 0.0f, 1.0f, "%.3f"))
@@ -228,6 +230,7 @@ void DX12Control::DrawSettings()
 
 void DX12Control::MigrateLegacySettings(json& root) const
 {
+	NativePBR::FrameProducer::MigrateExtendedMaterialSettings(root);
 	// Copy the old preference only when no independent native preference exists.
 	// Do not rewrite or remove the baseline feature's settings.
 	const auto legacy = root.find("Dynamic Cubemaps");
@@ -243,6 +246,7 @@ void DX12Control::MigrateLegacySettings(json& root) const
 
 void DX12Control::LoadSettings(json& input)
 {
+	globals::features::nativePBR.LoadExtendedMaterialSettings(input.value("NativeExtendedMaterials", json::object()));
 	const Settings defaults{};
 	settings.Enabled = input.value("Enabled", defaults.Enabled);
 	settings.NativeScreenSpaceReflections = input.value("NativeScreenSpaceReflections", defaults.NativeScreenSpaceReflections);
@@ -269,11 +273,13 @@ void DX12Control::SaveSettings(json& output)
 	output = { { "Enabled", settings.Enabled }, { "Mode", static_cast<int>(saved) },
 		{ "NativeScreenSpaceReflections", settings.NativeScreenSpaceReflections },
 		{ "NativeWaterReflectionRadius", settings.NativeWaterReflectionRadius },
-		{ "NativeCubemapCaptureInterval", settings.NativeCubemapCaptureInterval } };
+		{ "NativeCubemapCaptureInterval", settings.NativeCubemapCaptureInterval },
+		{ "NativeExtendedMaterials", globals::features::nativePBR.SaveExtendedMaterialSettings() } };
 }
 
 void DX12Control::RestoreDefaultSettings()
 {
+	globals::features::nativePBR.LoadExtendedMaterialSettings(json::object());
 	settings = {};
 	captureInterval.store(uint32_t(settings.NativeCubemapCaptureInterval), std::memory_order_relaxed);
 	waterReflectionRadius.store(settings.NativeWaterReflectionRadius, std::memory_order_relaxed);

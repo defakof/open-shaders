@@ -1,6 +1,9 @@
 #include "FeatureBuffer.h"
 
 #include <array>
+#include <bit>
+#include "Features/DX12/DX12Control.h"
+#include "Features/NativePBR/NativePBRFrameProducer.h"
 
 #include "Features/Bloom.h"
 #include "Features/CSUtility.h"
@@ -60,7 +63,8 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 	const auto& bloomSettings = globals::features::csUtility.settings.bloomEnhancement;
 	return _GetFeatureBufferData(
 		globals::features::grassLighting.settings,
-		globals::features::extendedMaterials.settings,
+		globals::features::dx12Control.UsesExclusiveMaterials() ? globals::features::nativePBR.GetExtendedMaterialSettings() :
+			std::bit_cast<NativePBR::ExtendedMaterialSettings>(globals::features::extendedMaterials.settings),
 		globals::features::dynamicCubemaps.settings,
 		globals::features::terrainShadows.GetCommonBufferData(),
 		globals::features::lightLimitFix.GetCommonBufferData(),

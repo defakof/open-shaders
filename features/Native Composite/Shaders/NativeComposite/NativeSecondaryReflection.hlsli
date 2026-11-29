@@ -189,7 +189,7 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     float noise=NativeEmitterRandom(NativeEmitterHash(pixel.x^NativeEmitterHash(pixel.y)^frame),0x68bc21ebu);
     Sample s=EvaluateMaterial(instanceCount,instance,primitive,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
-        (materialControls&1u)!=0u && (binding.flags&SurfaceParallaxReadyBinding)!=0u,false,(materialControls&2u)!=0u,lod,projectionRow,world,noise,(RawRasterSurface)0,rawUsed,coat,height);
+        materialControls>>2u,(materialControls&(1u<<7u))!=0u,(materialControls&2u)!=0u,lod,projectionRow,world,noise,(RawRasterSurface)0,rawUsed,coat,height);
     return ShadeNativeSecondarySurface(s,coat,height,worldToObject,front,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }
@@ -270,7 +270,7 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
     Sample s=EvaluateMaterialTriangle(binding,material,triData,0u,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),
         mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
-        (materialControls&1u)!=0u&&(binding.flags&SurfaceParallaxReadyBinding)!=0u,false,
+        materialControls>>2u,(materialControls&(1u<<7u))!=0u,
         (materialControls&2u)!=0u,lod,0xffffffffu,world,noise,(RawRasterSurface)0,rawUsed,coat,height);
     return ShadeNativeSecondarySurface(s,coat,height,worldToObject,front,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);

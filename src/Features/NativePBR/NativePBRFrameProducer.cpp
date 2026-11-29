@@ -1,6 +1,6 @@
 #include "NativePBRFrameProducer.h"
 
-#include "Features/ExtendedMaterials.h"
+#include "Utils/UI.h"
 #include "Globals.h"
 #include "ShaderCache.h"
 #include "State.h"
@@ -10,6 +10,70 @@
 namespace
 {
 	constexpr uint32_t kDeveloperCoverageInterval = 120;
+}
+
+void NativePBR::FrameProducer::MigrateExtendedMaterialSettings(json& root)
+{
+	const auto legacy = root.find("Extended Materials");
+	if (legacy == root.end() || !legacy->is_object()) return;
+	const auto saved = *legacy;
+	if (!root.contains("DX12")) root["DX12"] = json::object();
+	auto& dx12 = root["DX12"];
+	if (!dx12.is_object() || dx12.contains("NativeExtendedMaterials")) return;
+	dx12["NativeExtendedMaterials"] = saved;
+}
+
+void NativePBR::FrameProducer::LoadExtendedMaterialSettings(const json& input)
+{
+	ExtendedMaterialSettings s{};
+	if (input.is_object()) {
+		auto flag = [&](const char* key, uint32_t fallback) -> uint32_t {
+			const auto it = input.find(key);
+			if (it == input.end()) return fallback;
+			if (it->is_boolean()) return it->get<bool>() ? 1u : 0u;
+			if (it->is_number_integer()) return *it != 0 ? 1u : 0u;
+			return fallback;
+		};
+		s.complex = flag("EnableComplexMaterial", s.complex);
+		s.parallax = flag("EnableParallax", s.parallax);
+		s.terrain = flag("EnableTerrain", s.terrain);
+		s.blending = flag("EnableHeightBlending", s.blending);
+		s.shadows = flag("EnableShadows", s.shadows);
+		s.warp = flag("EnableParallaxWarpingFix", s.warp);
+	}
+	extendedMaterialMask.store(s.Mask(), std::memory_order_release);
+}
+
+json NativePBR::FrameProducer::SaveExtendedMaterialSettings() const
+{
+	const auto s = GetExtendedMaterialSettings();
+	return { { "EnableComplexMaterial", s.complex }, { "EnableParallax", s.parallax },
+		{ "EnableTerrain", s.terrain }, { "EnableHeightBlending", s.blending },
+		{ "EnableShadows", s.shadows }, { "EnableParallaxWarpingFix", s.warp } };
+}
+
+void NativePBR::FrameProducer::DataLoaded()
+{
+	if (GetExtendedMaterialSettings().terrain && globals::game::iniSettingCollection) {
+		if (auto* setting = globals::game::iniSettingCollection->GetSetting("bLandSpecular:Landscape"); setting)
+			setting->data.b = true;
+	}
+}
+
+void NativePBR::FrameProducer::DrawExtendedMaterialSettings()
+{
+	auto s = GetExtendedMaterialSettings();
+	ImGui::PushID("NativeExtendedMaterials");
+	ImGui::SeparatorText(T("feature.extended_materials.name", "Extended Materials"));
+	Util::CheckboxFlag(T("feature.extended_materials.enable_complex_material", "Enable Complex Material"), s.complex);
+	Util::CheckboxFlag(T("feature.extended_materials.enable_parallax", "Enable Parallax"), s.parallax);
+	const bool terrainChanged = Util::CheckboxFlag(T("feature.extended_materials.enable_legacy_terrain", "Enable Legacy Terrain"), s.terrain);
+	Util::CheckboxFlag(T("feature.extended_materials.enable_height_blending", "Enable Terrain Height Blending"), s.blending);
+	Util::CheckboxFlag(T("feature.extended_materials.enable_parallax_warping_fix", "Enable Parallax Warping Fix"), s.warp);
+	Util::CheckboxFlag(T("feature.extended_materials.enable_shadows", "Enable Soft Shadows"), s.shadows);
+	extendedMaterialMask.store(s.Mask(), std::memory_order_release);
+	if (terrainChanged && s.terrain) DataLoaded();
+	ImGui::PopID();
 }
 
 void NativePBR::FrameProducer::Poll(uint32_t frame)
@@ -31,12 +95,10 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 		return;
 	const auto stamp = rawInputs->stamp;
 	auto projected = projection ? projection->GetSubmitted(stamp) : nullptr;
-	const auto& extended = globals::features::extendedMaterials;
+	const auto extended = GetExtendedMaterialSettings();
 	const bool collectCoverage = globals::state && globals::state->IsDeveloperMode() && frame % kDeveloperCoverageInterval == 0;
 	probe->Dispatch(backend, std::move(raster), std::move(scene), frame, width, height, true, true, collectCoverage,
-		extended.loaded && extended.settings.EnableParallax != 0,
-		extended.loaded && extended.settings.EnableParallaxWarpingFix != 0,
-		extended.loaded && extended.settings.EnableShadows != 0,
+		extended.Mask(), extended.warp != 0, extended.shadows != 0,
 		globals::state->GetMaterialMipBias(Util::GetTemporal()), std::move(projected), std::move(rawInputs), quality,
 		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition));
 }

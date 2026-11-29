@@ -26,7 +26,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const float3x3 identity=float3x3(1,0,0,0,1,0,0,0,1);
     NativeParallaxShadowSample shadow;
     bool rawUsed;
-    Sample evaluated = EvaluateMaterial(InstanceCount,id.x, 0u, float3(1.0/3.0,1.0/3.0,1.0/3.0), float3(0,0,-1), float3(0,0,0), float3(0,0,0), 1.0, 0.0, identity, identity, false, false, false, 0.0, 0xffffffffu, 0.0, 0.0, (RawRasterSurface)0, rawUsed, coat, shadow NATIVE_SPECIALIZED_ARG);
+    Sample evaluated = EvaluateMaterial(InstanceCount,id.x, 0u, float3(1.0/3.0,1.0/3.0,1.0/3.0), float3(0,0,-1), float3(0,0,0), float3(0,0,0), 1.0, 0.0, identity, identity, 2u, false, false, 0.0, 0xffffffffu, 0.0, 0.0, (RawRasterSurface)0, rawUsed, coat, shadow NATIVE_SPECIALIZED_ARG);
     RepresentativeMaterialSample published;
     published.color=evaluated.color;
     published.normal=evaluated.normal;
@@ -51,7 +51,7 @@ cbuffer ProbeCamera : register(b1)
     uint2 ViewSize;
     uint2 GridSize;
     uint CollectStats;
-    uint ParallaxEnabled;
+    uint MaterialPolicy;
     uint ParallaxWarpFixEnabled;
     uint ParallaxShadowEnabled;
     float MaterialMipBias;
@@ -262,7 +262,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         Binding binding=RasterMaterialBindings[bi];
         if (binding.materialIndex>=RasterRecordCount) { if(snowLayer) continue; result.color.a=SurfaceMissingTextures; return result; }
         MaterialRecord material=RasterMaterialRecords[binding.materialIndex];
-        if (ParallaxEnabled!=0u && material.textures[2].x<NativeTextureIndexLimit &&
+        if ((MaterialPolicy&1u)!=0u && material.textures[2].x<NativeTextureIndexLimit &&
             isfinite(material.base.z) && material.base.z>0.0) {
             heightIndex[k]=material.textures[2].x; heightMode[k]=material.properties.z;
             float shadowMip;
@@ -346,7 +346,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         NativeSpecializedEvaluation layerSpecialized;
 #endif
         Sample surface=EvaluateMaterialTriangle(binding,material,tri,0u,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
-            identity,identity,false,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
+            identity,identity,MaterialPolicy&2u,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
             ,layerSpecialized
 #endif
@@ -997,7 +997,7 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     // Hair's vertex Y is the tint interpolation, not a generic RGB multiplier.
     if ((raw.auxiliaryKind==12u || raw.auxiliaryKind==13u) && ((raw.pixelDescriptor>>24u)&63u)==6u) binding.flags&=~1u;
     result=EvaluateMaterialTriangle(binding,material,tri,mapped.x,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
-        identity,identity,ParallaxEnabled!=0u,warpValid,ParallaxShadowEnabled!=0u,MaterialMipBias,
+        identity,identity,MaterialPolicy,warpValid,ParallaxShadowEnabled!=0u,MaterialMipBias,
         projectionRow,worldPosition,noise,raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
     if (!rawUsed || result.color.a==SurfaceInvalidReceiver) {
         uint proceduralFailure=result.proceduralFlags&(ProceduralIceIncompatible|ProceduralSnowMaskMissing);
@@ -1155,7 +1155,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                         uint controls=RasterMaterialRecords[binding.materialIndex].controls.y;
                         needsMaterialFootprint=needsMaterialFootprint || (NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured &&
                             (controls&(1u<<28u))!=0u);
-                        needsWarp=ParallaxEnabled!=0u && ParallaxWarpFixEnabled!=0u &&
+                        needsWarp=(MaterialPolicy&3u)!=0u && ParallaxWarpFixEnabled!=0u &&
                             (binding.flags&SurfaceParallaxReadyBinding)!=0u && (binding.flags&512u)==0u &&
                             RasterMaterialRecords[binding.materialIndex].textures[2].x<NativeTextureIndexLimit;
                     }
@@ -1286,7 +1286,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     uint projectionRow=0xffffffffu;
     [branch] if (ProjectionRowCount>0u) projectionRow=ProjectionLookup.Load(instance*4u);
     if (projectionRow>=ProjectionRowCount) projectionRow=0xffffffffu;
-    if ((ParallaxEnabled!=0u && (binding.flags & SurfaceParallaxReadyBinding)!=0u) || projectionRow!=0xffffffffu) {
+    if (((MaterialPolicy&3u)!=0u && (binding.flags & SurfaceParallaxReadyBinding)!=0u) || projectionRow!=0xffffffffu) {
         float2 clipStep=2.0/float2(GridSize);
         float3 centerWorld=w.xyz/w.w;
         rayOffsetX=mul(worldToObject,ProbeRayOffset(clip+float2(clipStep.x,0.0),z,centerWorld));
@@ -1294,7 +1294,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     }
     result=EvaluateMaterial(InstanceCount,instance,primitive,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,delta),rayOffsetX,rayOffsetY,hitDistance/distance,hitDistance,
-        worldToObject,objectToWorld,ParallaxEnabled!=0u,ParallaxWarpFixEnabled!=0u,ParallaxShadowEnabled!=0u,MaterialMipBias,projectionRow,origin+ray.Direction*hitDistance,Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        worldToObject,objectToWorld,MaterialPolicy,ParallaxWarpFixEnabled!=0u,ParallaxShadowEnabled!=0u,MaterialMipBias,projectionRow,origin+ray.Direction*hitDistance,Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
     if (!traced && !rawUsed) {
         unresolvedUntraced=true;
         result=(Sample)0; result.color.a=SurfaceMissingGeometry;

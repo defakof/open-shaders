@@ -399,7 +399,7 @@ namespace DX12Native
                 slot->ssrDirect ? slot->ssrDirect->lightCount : 0u,
                 slot->ssrDirect && slot->ssrDirect->foliageScattering ? 1u : 0u,
                 slot->skySH ? 1u : 0u,
-                uint32_t(slot->material->parallaxEnabled) | (uint32_t(slot->material->parallaxShadows)<<1u),
+                (slot->material->materialPolicy<<2u) | (uint32_t(slot->material->parallaxShadows)<<1u),
                 projection?projection->rowCount:0u, actor?actor->vertices:0u, actor?actor->triangles:0u, actor?actor->parts:0u, characterView.moverCount, slot->material->materialLobeRowPitch };
             void* mapped = nullptr; const D3D12_RANGE noRead{};
             Eval::Check(slot->constants->Map(0, &noRead, &mapped));

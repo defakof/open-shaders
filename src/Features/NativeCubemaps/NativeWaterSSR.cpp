@@ -308,7 +308,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             emitterRadius,uint32_t(bool(previous)),{},previous?previous->viewProjection:Matrix{},previous?previous->positionAdjust:float4{},
             direct->directional.direction,direct->directional.radiance,
             direct->lightCount,uint32_t(direct->foliageScattering),
-            uint32_t(material.parallaxEnabled)|(uint32_t(material.parallaxShadows)<<1u),projection?projection->rowCount:0u,
+            (material.materialPolicy<<2u)|(uint32_t(material.parallaxShadows)<<1u),projection?projection->rowCount:0u,
             actor?actor->vertices:0u,actor?actor->triangles:0u,actor?actor->parts:0u,characterView.moverCount};
         void* mapped=nullptr;const D3D12_RANGE noRead{};
         DX::ThrowIfFailed(slot->constants->Map(0,&noRead,&mapped));

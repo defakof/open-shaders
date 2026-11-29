@@ -430,6 +430,7 @@ namespace DX12Native
 						specializedCapacity,allocation->directoryBytes,allocation->payloadBytes);
 			}
 			bool parallaxEnabled = false, parallaxShadows = false;
+			uint32_t materialPolicy = 0;
 			uint32_t rawInputDraws = 0;
 			std::shared_ptr<const NativePBR::RawInputFrame> rawRasterEvidence;
 			std::shared_ptr<const Eval> rasterMaterialEvaluation;
@@ -608,7 +609,7 @@ namespace DX12Native
 			return free && (lastFrame==UINT32_MAX || frame-lastFrame>=(continuous?1u:30u));
 		}
 		void Dispatch(const GraphicsBackend& backend,std::shared_ptr<const RasterFrame> raster,
-			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,bool parallaxEnabled=false,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
+			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,uint32_t materialPolicy=0,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr,
 			std::shared_ptr<Acquisition::Coordinator> authority=nullptr)
@@ -807,7 +808,7 @@ namespace DX12Native
 				const uint32_t pitchPixels=(gridWidth+7u)&~7u;
 				const uint64_t bytes=uint64_t(pitchPixels)*gridHeight*kSampleStride;
 				const uint64_t identityBytes=uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kRayIdentityStride;
-				const uint64_t requestedShadowBytes=parallaxEnabled && parallaxShadowEnabled ?
+				const uint64_t requestedShadowBytes=(materialPolicy & 7u) != 0u && parallaxShadowEnabled ?
 					uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kParallaxShadowStride : 0u;
 				const auto layout=NativePBR::SpecializedMaterial::Plan(gridWidth,gridHeight);
 				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX) {
@@ -950,7 +951,7 @@ namespace DX12Native
 				}
 				slot->camera=Eval::Buffer(device,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
 				const Camera constants{slot->raster->camera.CameraProjInverse,slot->raster->camera.CameraViewInverse,
-					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,parallaxEnabled ? 1u : 0u,parallaxWarpFixEnabled ? 1u : 0u,shadowPlane ? 1u : 0u,std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
+					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,materialPolicy,parallaxWarpFixEnabled ? 1u : 0u,shadowPlane ? 1u : 0u,std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
 					slot->rasterEvaluation ? slot->rasterEvaluation->instanceCount : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->recordCount : 0u, evaluation.recordCount,
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
@@ -1150,7 +1151,8 @@ namespace DX12Native
 					materialFrame->specializedEnabled=pending->output->specializedEnabled;
 					materialFrame->specializedCapacity=pending->output->specializedCapacity;
 					materialFrame->specializedAllocationBytes=pending->output->specializedAllocationBytes;
-					materialFrame->parallaxEnabled=parallaxEnabled;
+					materialFrame->materialPolicy=materialPolicy;
+					materialFrame->parallaxEnabled=(materialPolicy & 7u)!=0u;
 					materialFrame->parallaxShadows=shadowPlane;
 					materialFrame->rawInputDraws=pending->rawInputs ? pending->rawInputs->draws : 0u;
 					materialFrame->rawRasterEvidence=pending->rawInputs;

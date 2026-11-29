@@ -4,6 +4,8 @@
 
 #include "Features/DX12/DX12NativeScreenProbe.h"
 #include "NativeRawInputCapture.h"
+#include "NativeExtendedMaterialSettings.h"
+#include <atomic>
 
 namespace NativePBR
 {
@@ -16,6 +18,12 @@ namespace NativePBR
 		void OnRuntimeDisabled() override { InvalidateGeneration(); Release(); }
 		void ClearShaderCache() override { InvalidateGeneration(); Release(); }
 		void Poll(uint32_t frame);
+		void DataLoaded() override;
+		void DrawExtendedMaterialSettings();
+		void LoadExtendedMaterialSettings(const json& input);
+		json SaveExtendedMaterialSettings() const;
+		static void MigrateExtendedMaterialSettings(json& root);
+		ExtendedMaterialSettings GetExtendedMaterialSettings() const { return ExtendedMaterialSettings::FromMask(extendedMaterialMask.load(std::memory_order_acquire)); }
 		json GetDiagnostics() override;
 		bool WantsFrame(uint32_t frame) const { return !probe || probe->WantsFrame(frame, true); }
 		bool HasEvaluator() const { return bool(probe); }
@@ -36,6 +44,7 @@ namespace NativePBR
 		void Release();
 
 	private:
+		std::atomic<uint32_t> extendedMaterialMask{ ExtendedMaterialSettings::DefaultMask };
 		std::unique_ptr<DX12Native::NativeScreenProbe> probe;
 		std::unique_ptr<DX12Native::ProjectedInputCapture> projection;
 	};

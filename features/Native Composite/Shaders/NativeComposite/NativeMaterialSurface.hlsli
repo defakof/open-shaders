@@ -184,7 +184,7 @@ struct NativeMaterialTriangle
     bool rasterLocal;
 };
 
-Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, NativeMaterialTriangle triData, uint instance, float3 weights, float3 rayObject, float3 rayOffsetX, float3 rayOffsetY, float rayScale, float viewDistance, float3x3 worldToObject, float3x3 objectToWorld, bool parallaxEnabled, bool warpFixEnabled, bool shadowEnabled, float mipBias, uint projectionRow, float3 worldPosition, float projectionNoise, RawRasterSurface raw, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
+Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, NativeMaterialTriangle triData, uint instance, float3 weights, float3 rayObject, float3 rayOffsetX, float3 rayOffsetY, float rayScale, float viewDistance, float3x3 worldToObject, float3x3 objectToWorld, uint materialPolicy, bool warpFixEnabled, bool shadowEnabled, float mipBias, uint projectionRow, float3 worldPosition, float projectionNoise, RawRasterSurface raw, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
     rawUsed = false;
@@ -317,7 +317,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     const bool legacyMask=(material.controls.y & (1u<<8u))!=0u;
     const bool alphaHeight=(material.controls.y & (1u<<10u))!=0u;
     bool complexMask=false;
-    if (legacyMask && material.textures[1].x!=0xffffffffu) {
+    if ((materialPolicy&2u)!=0u && legacyMask && material.textures[1].x!=0xffffffffu) {
         const float epsilon=4.0/255.0;
         float4 coarse=TexLevel(material.textures[1].x,uv,material.properties.z,15.0);
         bool grayscale=abs(coarse.x-coarse.y)<epsilon && abs(coarse.x-coarse.z)<epsilon && abs(coarse.y-coarse.z)<epsilon;
@@ -334,7 +334,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     float3 entryNormal=n;
     float eta=1.0;
     bool interlayerActive=false;
-    if (parallaxEnabled && (binding.flags & SurfaceParallaxReadyBinding)!=0u && material.textures[2].x!=0xffffffffu &&
+    if (((materialPolicy & (alphaHeight ? 2u : 1u))!=0u) && (binding.flags & SurfaceParallaxReadyBinding)!=0u && material.textures[2].x!=0xffffffffu &&
         (binding.flags & 512u)==0u && dot(rayObject,rayObject)>1e-8 && (triData.hasPositions || triData.rasterLocal) &&
         (!alphaHeight || complexHeight)) {
         float3 view=normalize(-rayObject);
@@ -799,7 +799,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     return result;
 }
 
-Sample EvaluateMaterial(uint instanceCount, uint instance, uint primitive, float3 weights, float3 rayObject, float3 rayOffsetX, float3 rayOffsetY, float rayScale, float viewDistance, float3x3 worldToObject, float3x3 objectToWorld, bool parallaxEnabled, bool warpFixEnabled, bool shadowEnabled, float mipBias, uint projectionRow, float3 worldPosition, float projectionNoise, RawRasterSurface raw, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
+Sample EvaluateMaterial(uint instanceCount, uint instance, uint primitive, float3 weights, float3 rayObject, float3 rayOffsetX, float3 rayOffsetY, float rayScale, float viewDistance, float3x3 worldToObject, float3x3 objectToWorld, uint materialPolicy, bool warpFixEnabled, bool shadowEnabled, float mipBias, uint projectionRow, float3 worldPosition, float projectionNoise, RawRasterSurface raw, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
     rawUsed = false;
@@ -831,7 +831,7 @@ Sample EvaluateMaterial(uint instanceCount, uint instance, uint primitive, float
             triData.positions[i] = asfloat(Geometry.Load3(offsets.x+ix[i]*counts.z));
     }
     return EvaluateMaterialTriangle(binding,material,triData,instance,weights,rayObject,rayOffsetX,rayOffsetY,
-        rayScale,viewDistance,worldToObject,objectToWorld,parallaxEnabled,warpFixEnabled,shadowEnabled,mipBias,
+        rayScale,viewDistance,worldToObject,objectToWorld,materialPolicy,warpFixEnabled,shadowEnabled,mipBias,
         projectionRow,worldPosition,projectionNoise,raw,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
 }
 
