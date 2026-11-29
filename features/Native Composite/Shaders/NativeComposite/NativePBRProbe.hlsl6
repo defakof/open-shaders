@@ -1130,10 +1130,10 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
             Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
         // Diagnose projection prerequisites even if upstream base material
         // preparation failed. Keep record, class, mask and evaluation distinct.
-        uint technique=(visible.pixelDescriptor>>24u)&63u;
+        uint lightingTechnique=(visible.pixelDescriptor>>24u)&63u;
         bool snowProjector=visible.auxiliaryKind==2u &&
             (visible.pixelDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
-            (visible.pixelDescriptor&(1u<<1u))==0u && (technique==0u || technique==12u || technique==15u);
+            (visible.pixelDescriptor&(1u<<1u))==0u && (lightingTechnique==0u || lightingTechnique==12u || lightingTechnique==15u);
         if(snowProjector) {
             uint row=0xffffffffu;
             if(ProjectionRowCount && visible.drawIdentity.x!=0u && visible.drawIdentity.x<=(HasRawInput&0x7fffffffu))
@@ -1143,7 +1143,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                 uint4 meta=ProjectionRecords.Load(int3(0,row,0));
                 uint4 roles=ProjectionRecords.Load(int3(7,row,0));
                 bool classOK=meta.z==row && !(meta.x>=0xfffffff9u && meta.x<=0xfffffffeu) &&
-                    ((meta.y>>24u)&63u)==technique &&
+                    ((meta.y>>24u)&63u)==lightingTechnique &&
                     (meta.y&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u));
                 if(!classOK) result.proceduralFlags|=ProceduralProjectionClassMismatch;
                 else if(roles.w>=NativeProjectionTextureCapacity) result.proceduralFlags|=ProceduralSnowMaskMissing;

@@ -202,12 +202,12 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         float3 n=0.0, color=1.0.xxx;
         float footprint=0.0;
         if(triData.rasterLocal) {
-            uint technique=(raw.pixelDescriptor>>24u)&63u;
+            uint lightingTechnique=(raw.pixelDescriptor>>24u)&63u;
             const uint excluded=(1u<<1u)|(1u<<2u)|(1u<<3u)|(1u<<6u)|(1u<<15u)|(1u<<18u)|
                 (1u<<19u)|(1u<<20u)|(1u<<21u)|(1u<<23u)|(1u<<30u)|(1u<<31u);
             if(secondary || !raw.valid || !raw.covered || raw.auxiliaryKind!=0u ||
                projectionRow!=0xffffffffu || (raw.pixelDescriptor&excluded)!=0u ||
-               (raw.vertexDescriptor&6u)!=0u || (technique!=0u && technique!=11u)) {
+               (raw.vertexDescriptor&6u)!=0u || (lightingTechnique!=0u && lightingTechnique!=11u)) {
                 result.proceduralFlags=ProceduralIceIncompatible;
                 return result;
             }

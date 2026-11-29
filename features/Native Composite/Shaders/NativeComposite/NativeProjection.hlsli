@@ -75,17 +75,17 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
     float3 worldMapped=normalize(mul(normal,worldToObject));
     float mask=NativeProjectionTriplanar(textures.w,(metadata.w>>6u)&3u,worldPosition,worldDx,worldDy,weights,params.z,noise,false).x;
     uint descriptor=useRasterDirection?rasterDescriptor:metadata.y;
-    uint technique=(descriptor>>24u)&63u;
-    bool special=technique==12u || technique==15u;
+    uint lightingTechnique=(descriptor>>24u)&63u;
+    bool special=lightingTechnique==12u || lightingTechnique==15u;
     // Original Lighting projected UV equation: tree and HD object LOD
     // use vertexAlpha=1; HD object LOD adds its original vertex correction.
     // This is authored projector coverage, NOT environmental SnowCover.
     if(special && !useRasterDirection) return false;
     float coverage=-params.x*mask+dot(worldMapped,normalize(direction))*(special?1.0:vertexAlpha)-params.w;
-    if(technique==15u) coverage+=(-0.5+vertexAlpha)*2.5;
+    if(lightingTechnique==15u) coverage+=(-0.5+vertexAlpha)*2.5;
     if (!isfinite(coverage)) return false;
     bool snowClassified=(descriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
-        (descriptor&(1u<<1u))==0u && (technique==0u || (special && (descriptor&4u)==0u));
+        (descriptor&(1u<<1u))==0u && (lightingTechnique==0u || (special && (descriptor&4u)==0u));
     // Per-row CPU policy is authoritative for appearance residency. A row
     // whose textures were retired must never enter the texture path even
     // when another shader permutation uses a compile-time comparison switch.
@@ -93,7 +93,7 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
     if(snowPolicy!=0u) {
         uint rowDescriptor=metadata.y;
         uint rowTechnique=(rowDescriptor>>24u)&63u;
-        bool rowSnow=rowTechnique==technique &&
+        bool rowSnow=rowTechnique==lightingTechnique &&
             (rowDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
             (rowDescriptor&(1u<<1u))==0u;
         if(!rowSnow || !snowClassified || (special && snowPolicy==3u)) return false;
