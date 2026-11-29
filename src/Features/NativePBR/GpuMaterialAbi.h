@@ -98,6 +98,7 @@ namespace NativePBR
 	/** @brief Authored feature resources admitted after base surfaces for native integration. */
 	inline uint32_t GpuSpecializedTextureRoles(const Recipe& recipe)
 	{
+		if (recipe.parameters.nativeOpaqueIceReplacement) return 0u;
 		const auto active = ActiveOpaquePbrFlags(recipe);
 		uint32_t result = 0;
 		const auto request = [&](TextureRole role, bool used) {

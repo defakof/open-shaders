@@ -1,6 +1,7 @@
 #include "Features/DX12/DX12MaterialFrameContract.h"
 #include "../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Features/NativePBR/GpuMaterialAbi.h"
+#include "Features/NativePBR/ProceduralAppearancePolicy.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <limits>
@@ -583,4 +584,53 @@ TEST_CASE("Independent specialized role evidence survives unavailable textures",
     REQUIRE(((record.controls[1] & kGpuAuthoredRoleMask) >> kGpuAuthoredRoleShift) == authored);
     REQUIRE((record.controls[1] & kGpuResolvedParameters) != 0u);
     REQUIRE(GpuBaseRequestedTextureRoles(recipe) == kGpuRequiredTextureRoles);
+}
+
+TEST_CASE("Projected snow retirement preserves coverage classification and sampler metadata", "[dx12][materials][procedural]")
+{
+	using namespace NativePBR;
+	constexpr uint32_t snow = (1u << 15u) | (1u << 21u);
+	REQUIRE(IsOrdinarySnowProjector(snow));
+	REQUIRE_FALSE(IsOrdinarySnowProjector(1u << 15u));
+	REQUIRE_FALSE(IsOrdinarySnowProjector(1u << 21u));
+	REQUIRE_FALSE(IsOrdinarySnowProjector(snow | (1u << 1u)));
+	REQUIRE_FALSE(IsOrdinarySnowProjector(snow | (15u << 24u)));
+	constexpr uint32_t sampler = 0x1e4u;
+	for (auto mode : { ProjectedSnowAppearance::Legacy, ProjectedSnowAppearance::ProceduralRetain, ProjectedSnowAppearance::ProceduralRetire }) {
+		const auto packed = PackProjectedSnowPolicy(sampler, mode);
+		REQUIRE((packed & ~kProjectedSnowPolicyMask) == sampler);
+		REQUIRE((packed >> kProjectedSnowPolicyShift) == static_cast<uint32_t>(mode));
+	}
+}
+
+TEST_CASE("Only explicitly opted-in opaque ice recipes omit appearance roles", "[dx12][materials][procedural]")
+{
+	using namespace NativePBR;
+	MaterialData material{};
+	material.legacyMaterial = true;
+	material.nativeIceProfile = 3u;
+	material.texturePaths[0] = "textures/test_ice.dds";
+	material.texturePaths[1] = "textures/test_ice_n.dds";
+	material.texturePathsComplete = true;
+	auto normal = CompileRecipe({ 1u, 1u, material });
+	REQUIRE(GpuBaseRequestedTextureRoles(normal) == 3u);
+	material.nativeOpaqueIceReplacement = true;
+	auto retired = CompileRecipe({ 1u, 2u, material });
+	REQUIRE((retired.issues & (InvalidSnapshot | MissingRequiredTextures | InvalidTexturePath)) == 0u);
+	REQUIRE(GpuBaseRequestedTextureRoles(retired) == 0u);
+	REQUIRE(GpuIndependentSpecializedTextureRoles(retired) == 0u);
+	REQUIRE(GpuSpecializedTextureRoles(retired) == 0u);
+	REQUIRE(GpuAuthoredTextureRoles(retired) == 3u);
+	GpuTextureLocations missing{};
+	for (auto& entry : missing) entry = { kGpuMissingTexture, 0u };
+	auto record = PackGpuMaterialRecord(retired, missing);
+	REQUIRE(record.controls[0] == 0u);
+	REQUIRE(((record.controls[1] >> kGpuIceProfileShift) & 7u) == 3u);
+	REQUIRE((record.controls[1] & kGpuOpaqueIceReplacement) != 0u);
+	REQUIRE((record.controls[1] & kGpuAuthoredRoleMask) == (3u << kGpuAuthoredRoleShift));
+	material.nativeIceProfile = 0u;
+	REQUIRE((CompileRecipe({ 1u, 3u, material }).issues & InvalidSnapshot) != 0u);
+	material.nativeIceProfile = 3u;
+	material.materialAlpha = 0.5f;
+	REQUIRE((CompileRecipe({ 1u, 4u, material }).issues & InvalidSnapshot) != 0u);
 }
