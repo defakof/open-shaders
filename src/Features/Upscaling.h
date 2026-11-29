@@ -466,6 +466,8 @@ public:
 	std::shared_ptr<const DX12Native::NativeUpscalerFrame> nativePreparedFrame;
 	std::shared_ptr<const DX12Native::UpscalerGuideSet> nativeGuideCache;
 	uint32_t nativeFrameGenerationFrame = UINT32_MAX;
+	uint32_t nativeOpaqueOnlyFrame = UINT32_MAX;
+	bool lastNativeOpaqueOnly = false;
 	uint32_t lastNativeLightingQuality = UINT32_MAX;
 	uint32_t lastNativeUpscaleFrame = UINT32_MAX;
 	std::array<uint32_t, 4> lastNativeUpscaleExtent{};

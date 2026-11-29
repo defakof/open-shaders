@@ -154,8 +154,8 @@ namespace DX12Native
 				std::memcmp(&a.CameraPosAdjust, &b.CameraPosAdjust, sizeof(a.CameraPosAdjust)) == 0;
 		};
 		if (!history || !history->material || !history->readyFence || history->quality != quality || !stamp.CanReuse(history->historyIdentity) ||
-			(material->rawRasterEvidence && material->rawRasterEvidence->diagnosticBypass) ||
-			(history && history->material && history->material->rawRasterEvidence && history->material->rawRasterEvidence->diagnosticBypass) ||
+			(material->rawRasterEvidence && !material->rawRasterEvidence->evidence->winnerCertified) ||
+			(history && history->material && history->material->rawRasterEvidence && !history->material->rawRasterEvidence->evidence->winnerCertified) ||
 			!ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) ||
 			!history->material->IsCoherent(history->frame, history->width, history->height) ||
 			history->material->scene != material->scene ||

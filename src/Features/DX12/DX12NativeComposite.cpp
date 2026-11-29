@@ -79,6 +79,12 @@ namespace DX12Native
 
 	void NativeComposite::RetireCompletedInputs()
 	{
+		for (auto& lease : nativeOpaqueLeases) {
+			if (!lease) continue;
+			std::erase_if(lease->consumers, [](const auto& c) { return GpuFenceRetired(c.first.get(), c.second); });
+			if (lease->frame.use_count() == 1 && lease->consumers.empty() &&
+				GpuFenceRetired(lease->frame->producerFence.get(), lease->frame->producerValue)) lease.reset();
+		}
 		for (auto& candidate : slots) {
 			if (!candidate || candidate->untracked || !candidate->frame || !candidate->frame->producerValue || !candidate->fence.fence12)
 				continue;
@@ -600,10 +606,51 @@ namespace DX12Native
 		return fullNativeFinalColor->Apply(frame, target);
 	}
 
+	std::shared_ptr<const NativeComposite::Frame> NativeComposite::PublishNativeOpaque(uint32_t engineFrame, uint32_t pluginFrame, uint32_t width, uint32_t height, ID3D12Device* device)
+	{
+		const auto opaque = GetFullNativeFinalColor(engineFrame);
+		if (!device || !opaque || !opaque->color || !opaque->color->resource || !opaque->readyFence ||
+			!ValidProducerSignal(opaque->readyValue, opaque->readyFence->GetCompletedValue()) ||
+			opaque->width != width || opaque->height != height || opaque->applied) return {};
+		const auto desc = opaque->color->resource->GetDesc();
+		winrt::com_ptr<ID3D12Device> actual;
+		if (FAILED(opaque->color->resource->GetDevice(IID_PPV_ARGS(actual.put()))) || actual.get() != device ||
+			desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != width || desc.Height != height ||
+			desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1) return {};
+		RetireCompletedInputs();
+		for (auto& lease : nativeOpaqueLeases) {
+			if (lease && lease->frame->frame == pluginFrame && lease->frame->nativeOpaqueOwner == opaque) return lease->frame;
+			if (lease) continue;
+			auto frame = std::make_shared<Frame>();
+			frame->color = opaque->color->resource;
+			frame->producerFence = opaque->readyFence;
+			frame->producerValue = opaque->readyValue;
+			frame->frame = pluginFrame;
+			frame->width = width;
+			frame->height = height;
+			frame->format = desc.Format;
+			frame->opaqueOnly = true;
+			frame->nativeOpaqueOwner = opaque;
+			frame->valid = true;
+			lease = std::make_unique<NativeOpaqueLease>();
+			lease->frame = frame;
+			return frame;
+		}
+		return {};
+	}
+
 	bool NativeComposite::Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value)
 	{
 		if (!frame || !fence || !value)
 			return false;
+		for (auto& lease : nativeOpaqueLeases) {
+			if (lease && lease->frame == frame) {
+				winrt::com_ptr<ID3D12Fence> keep;
+				keep.copy_from(fence);
+				lease->consumers.emplace_back(std::move(keep), value);
+				return true;
+			}
+		}
 		for (auto& slot : slots) {
 			if (slot && slot->frame == frame) {
 				winrt::com_ptr<ID3D12Fence> keep;
@@ -617,6 +664,14 @@ namespace DX12Native
 
 	NativeComposite::~NativeComposite()
 	{
+		for (auto& lease : nativeOpaqueLeases) {
+			if (!lease) continue;
+			std::vector<FenceDependency> dependencies{FencePoint(lease->frame->producerFence.get(), lease->frame->producerValue)};
+			for (const auto& consumer : lease->consumers) dependencies.push_back({consumer.first, consumer.second});
+			winrt::com_ptr<ID3D12Device> device;
+			(void)lease->frame->color->GetDevice(IID_PPV_ARGS(device.put()));
+			RetireAfterFences(std::move(lease), std::move(device), std::move(dependencies));
+		}
 		for (auto& slot : slots) {
 			if (!slot)
 				continue;

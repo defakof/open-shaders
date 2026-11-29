@@ -458,7 +458,15 @@ void Deferred::FinishNativeInputs()
 	if (globals::features::dx12Control.WantsMaterialPreparation() && globals::game::graphicsState) {
 		auto& main = globals::game::renderer->GetRuntimeData().renderTargets[forwardRenderTargets[0]];
 		const auto frame = globals::game::graphicsState->GetFrameCount();
-		const bool applied = globals::features::upscaling.nativeComposite.ApplyFullNativeOpaque(frame, Util::AsReal(main.UAV));
+		auto& upscaling = globals::features::upscaling;
+		// Latch once per opaque boundary. The experimental route consumes the
+		// native texture directly; never apply it early and then capture it again.
+		const bool direct = globals::state && globals::state->IsDeveloperMode() &&
+			DX12Native::opaqueOnlyUpscaleDiagnostic.load(std::memory_order_relaxed) &&
+			upscaling.GetUpscaleMethod() == Upscaling::UpscaleMethod::kFSR && !upscaling.IsFrameGenerationActive();
+		upscaling.nativeOpaqueOnlyFrame = direct ? globals::state->frameCount : UINT32_MAX;
+		const bool applied = !direct && upscaling.nativeComposite.ApplyFullNativeOpaque(frame, Util::AsReal(main.UAV));
+		if (frame % 120u == 0u) logger::info("[D03] frame={} directOpaqueRequested={} earlyApply={}", frame, direct, applied);
 		if (frame % 120u == 0u) logger::info("[D01] frame={} opaque application returned={} targetIndex={}", frame, applied, uint32_t(forwardRenderTargets[0]));
 	}
 }

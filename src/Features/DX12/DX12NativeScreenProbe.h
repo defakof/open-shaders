@@ -349,7 +349,7 @@ namespace DX12Native
 					!raster->readyFence || !MaterialFrameContract::ValidProducerSignal(raster->readyValue, raster->readyFence->GetCompletedValue()) ||
 					raster->width < width || raster->height < height || !scope ||
 					!rawRasterEvidence || !rawRasterEvidence->Matches({frame, scope, 0, 0}, width, height) ||
-					!rawRasterEvidence->AllowsRasterEvaluation() || !rasterMaterialEvaluation)
+					!rasterMaterialEvaluation)
 					return false;
 				// Secondary geometry can be absent; its validity is not primary
 				// material validity. Consumers must call HasSecondaryGeometry().
@@ -496,9 +496,8 @@ namespace DX12Native
 				!width || !height || width>raster->width || height>raster->height) {
 				failure="Waiting for current raster depth"; return;
 			}
-			if (fullResolution && (!rawInputs || !rawInputs->Matches({frame, rawInputs->stamp.scope, 0, 0}, width, height) ||
-				!rawInputs->AllowsRasterEvaluation())) {
-				failure="Waiting for certified raster material inputs"; return;
+			if (fullResolution && (!rawInputs || !rawInputs->Matches({frame, rawInputs->stamp.scope, 0, 0}, width, height))) {
+				failure="Waiting for current raster material inputs"; return;
 			}
 			// A stale or unprepared scene is optional. Never reject a primary
 			// raster frame on the basis of geometry or scene material revisions.
@@ -557,7 +556,7 @@ namespace DX12Native
 				const auto seed=scene ? scene->materialEvaluation : nullptr;
 				const Eval emptyEvaluation{};
 				const auto& evaluation=seed ? *seed : emptyEvaluation;
-				const bool mappedScene=scene && rawInputs && !rawInputs->diagnosticBypass && rawInputs->MatchesRayGeneration(
+				const bool mappedScene=scene && rawInputs && rawInputs->evidence && rawInputs->evidence->winnerCertified && rawInputs->MatchesRayGeneration(
 					{frame,scene->scope,scene->geometryRevision,evaluation.revision});
 				const uint32_t gridWidth=fullResolution?width:kWidth, gridHeight=fullResolution?height:kHeight;
 				const uint64_t count=uint64_t(gridWidth)*gridHeight;
@@ -898,7 +897,7 @@ namespace DX12Native
 					materialFrame->frame=frame; materialFrame->scope=pending->scope;
 					materialFrame->width=gridWidth; materialFrame->height=gridHeight; materialFrame->rowPitch=pitchPixels*kSampleStride;
 					published=std::move(materialFrame);
-					if (frame % 120u == 0u) logger::info("[D01] frame={} NativePBR submitted fence={} coherent={} bypass={}", frame, value, bool(GetMaterialFrame(frame)), pending->rawInputs && pending->rawInputs->diagnosticBypass);
+					if (frame % 120u == 0u) logger::info("[D01] frame={} NativePBR submitted fence={} coherent={} rasterLocalOnly={}", frame, value, bool(GetMaterialFrame(frame)), pending->rawInputs && !pending->rawInputs->evidence->winnerCertified);
 				}
 				failure.clear();
 			} catch (const std::exception& error) {

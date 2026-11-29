@@ -3176,7 +3176,9 @@ void Upscaling::PublishNativeFrameParameters(uint32_t width, uint32_t height)
 	publication->generationFrameTimeMs = RE::GetSecondsSinceLastFrame() * 1000.f;
 	publication->lightingQuality = globals::features::dx12NativeScene.GetFullNativeQuality(
 		globals::game::graphicsState ? globals::game::graphicsState->GetFrameCount() : UINT32_MAX);
-	const bool changed = lastNativeLightingQuality != publication->lightingQuality;
+	const bool opaqueOnly = publication->color && publication->color->opaqueOnly;
+	const bool changed = lastNativeLightingQuality != publication->lightingQuality || lastNativeOpaqueOnly != opaqueOnly;
+	lastNativeOpaqueOnly = opaqueOnly;
 	const bool sameFrameReset = nativePreparedFrame && nativePreparedFrame->frame == publication->frame && nativePreparedFrame->resetHistory;
 	lastNativeLightingQuality = publication->lightingQuality;
 	const std::array<uint32_t, 4> extent{width, height, publication->displayWidth, publication->displayHeight};
@@ -3925,7 +3927,14 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		const bool dx12Reads = (globals::features::dx12Control.RequiresNativeUpscaler() &&
 			(upscaleMethod == UpscaleMethod::kFSR || upscaleMethod == UpscaleMethod::kDLSS)) ||
 			runtimeFSRReads || (upscaleMethod == UpscaleMethod::kDLSS && upscaling.nativeDLSS.GetFailure().empty());
-		if (dx12Reads || shadow)
+		const bool directOpaque = globals::features::dx12Control.UsesExclusiveMaterials() &&
+			upscaling.nativeOpaqueOnlyFrame == globals::state->frameCount;
+		if (directOpaque) {
+			const auto engineFrame = globals::game::graphicsState->GetFrameCount();
+			upscaling.nativeCompositeFrame = upscaling.nativeComposite.PublishNativeOpaque(engineFrame, globals::state->frameCount,
+				uint32_t(renderSize.x), uint32_t(renderSize.y), upscaling.dx12SwapChain.d3d12Device.get());
+			if (engineFrame % 120u == 0u) logger::info("[D03] frame={} directNativeColor={} forwardColorExcluded=true", engineFrame, bool(upscaling.nativeCompositeFrame));
+		} else if (dx12Reads || shadow)
 			upscaling.nativeCompositeFrame = upscaling.nativeComposite.Capture(
 				upscaling.dx12SwapChain.d3d11Device.get(),
 				upscaling.dx12SwapChain.d3d11Context.get(),
