@@ -128,6 +128,9 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
         projectedWeight=weight;
         return true;
     }
+    // Authored zero coverage is an exact no-op. Missing appearance SRVs or
+    // stochastic appearance samples cannot invalidate an uncovered receiver.
+    if (weight==0.0) return true;
     if (any(textures.xyz>=NativeProjectionTextureCapacity)) return false;
     float diffuseScale=scales.x*params.z, detailScale=scales.y*params.z;
     float3 projectedColor=NativeProjectionTriplanar(textures.x,metadata.w&3u,worldPosition,worldDx,worldDy,weights,diffuseScale,noise,true).xyz;
