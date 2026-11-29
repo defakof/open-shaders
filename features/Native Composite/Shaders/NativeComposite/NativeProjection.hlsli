@@ -4,6 +4,10 @@
 #include "Common/Shading.hlsli"
 #include "Common/Triplanar.hlsli"
 #include "Common/Random.hlsli"
+#include "NativeSnowMaterial.hlsli"
+#ifndef NATIVE_PROCEDURAL_SNOW
+#define NATIVE_PROCEDURAL_SNOW 1
+#endif
 
 #if defined(NATIVE_SECONDARY_SURFACE)
 ByteAddressBuffer ProjectionLookup : register(t529);
@@ -46,9 +50,10 @@ float3 NativeProjectionEncode(float3 v)
 bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 worldDx,float3 worldDy,
     float3x3 objectToWorld,float3x3 worldToObject,float3 face,float3 n,float3 t,float3 b,float vertexAlpha,
     float noise,MaterialRecord material,inout float3 base,inout float3 normal,inout float4 packed,out float projectedWeight,
-    float3 rasterDirection,bool useRasterDirection)
+    float3 rasterDirection,bool useRasterDirection,uint rasterDescriptor,out NativeSnowSurface snow)
 {
     projectedWeight=0.0;
+    snow=(NativeSnowSurface)0;
     uint4 metadata=ProjectionRecords.Load(int3(0,row,0));
     // Reserved typed material rows are never projector records.
     if ((metadata.x>=0xfffffff9u && metadata.x<=0xfffffffeu) ||
@@ -70,8 +75,34 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
     float mask=NativeProjectionTriplanar(textures.w,(metadata.w>>6u)&3u,worldPosition,worldDx,worldDy,weights,params.z,noise,false).x;
     float coverage=-params.x*mask+dot(worldMapped,normalize(direction))*vertexAlpha-params.w;
     if (!isfinite(coverage)) return false;
+    // Only ordinary, explicitly snow-marked projected Lighting draws.
+    // A snow permutation alone never supplies coverage. Exclude techniques
+    // with different legacy projection equations until parity is established.
+    uint descriptor=useRasterDirection?rasterDescriptor:metadata.y;
+    uint technique=(descriptor>>24u)&63u;
+    bool snowProjector=NATIVE_PROCEDURAL_SNOW!=0 &&
+        (descriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
+        (descriptor&(1u<<1u))==0u && (technique==0u || technique==1u || technique==2u);
+    float weight=scales.w<=0.5 ? (coverage>0.0?1.0:0.0) : smoothstep(0.0,1.0,5.0*(0.1+coverage));
+    if (snowProjector) {
+        // Coverage was computed with the original mapped base normal and
+        // authored mask. Snow appearance must not require the other SRVs.
+        float3 snowTint=SrgbToLinear(max(tint.xyz*(scales.w<=0.5?1.0.xxx:material.projected.xyz),0.0));
+        // Use world-space gradients and transform the resulting normal back
+        // into the evaluator's normal space, including nonuniform scaling.
+        if (!NativeEvaluateSnowSurface(weight,worldPosition,worldN,
+            NativeProceduralFootprint(worldDx,worldDy),snowTint,true,snow)) return false;
+        if(weight>0.0) {
+            float3 local=mul(snow.normal,objectToWorld);
+            if(!all(isfinite(local)) || dot(local,local)<=1e-8) return false;
+            snow.normal=normalize(local);
+        }
+        projectedWeight=weight;
+        return true;
+    }
     if (scales.w<=0.5) {
         if (coverage>0.0) base=SrgbToLinear(max(tint.xyz,0.0));
+        projectedWeight=weight;
         return true;
     }
     if (any(textures.xyz>=NativeProjectionTextureCapacity)) return false;
@@ -87,7 +118,6 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
     combined=normalize(combined);
     float3 projected=normalize(t*combined.x+b*combined.y+n*combined.z);
     projected=ReorientNormal(projected,normal,n);
-    float weight=smoothstep(0.0,1.0,5.0*(0.1+coverage));
     float3 blendedNormal=lerp(normal,projected,weight);
     if (!all(isfinite(blendedNormal)) || dot(blendedNormal,blendedNormal)<=1e-8) return false;
     normal=normalize(blendedNormal);

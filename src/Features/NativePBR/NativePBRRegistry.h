@@ -86,6 +86,7 @@ namespace NativePBR
 		std::array<LandscapeTile, 6> landscapeTiles{};
 		bool texturePathsComplete = false;
 		bool textureSetParametersResolved = false;
+		uint32_t nativeIceProfile = 0;
 		bool operator==(const MaterialData&) const = default;
 	};
 

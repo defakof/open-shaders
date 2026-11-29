@@ -996,7 +996,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection);
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
-        if (visible.auxiliaryKind==2u) {
+        if (visible.auxiliaryKind==2u || (visible.auxiliaryKind==0u && visible.materialOrdinal!=0u)) {
             float2 step=2.0/float2(GridSize);
             float3 center=w.xyz/w.w;
             dx=ProbeRayOffset(clip+float2(step.x,0),z,center);

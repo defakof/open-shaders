@@ -13,6 +13,8 @@ namespace PBRRecords
 
 	struct TextureSetData
 	{
+		// Native-only explicit classification: 0 unknown, 1 non-ice, 2..5 ice profiles.
+		uint32_t nativeIceProfile = 0;
 		float roughnessScale = 1.f;
 		float displacementScale = 1.f;
 		float specularLevel = 0.04f;

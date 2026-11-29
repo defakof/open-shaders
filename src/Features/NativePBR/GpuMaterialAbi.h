@@ -55,6 +55,8 @@ namespace NativePBR
 	inline constexpr uint32_t kGpuAuthoredRoleShift = 16u;
 	inline constexpr uint32_t kGpuAuthoredRoleMask = 0x7fu << kGpuAuthoredRoleShift;
 	inline constexpr uint32_t kGpuResolvedParameters = 1u << 23u;
+	// Existing reserved controls.y bits; no record layout or stride change.
+	inline constexpr uint32_t kGpuIceProfileShift = 24u;
 	inline constexpr uint32_t kRayMaterialOptionParallax = 1u << 0;
 	inline constexpr uint32_t kRayMaterialOptionComplex = 1u << 1;
 	inline constexpr uint32_t kRayMaterialOptionSnowParallaxUV = 1u << 2;
@@ -248,7 +250,8 @@ namespace NativePBR
 			(source.legacyMaterial ? kGpuLegacyMaterial : 0u) |
 			(source.legacyHeightAlpha ? kGpuLegacyHeightAlpha : 0u) |
 			((GpuAuthoredTextureRoles(a_recipe) << kGpuAuthoredRoleShift) & kGpuAuthoredRoleMask) |
-			(source.textureSetParametersResolved ? kGpuResolvedParameters : 0u),
+			(source.textureSetParametersResolved ? kGpuResolvedParameters : 0u) |
+			((source.nativeIceProfile <= 5u ? source.nativeIceProfile : 0u) << kGpuIceProfileShift),
 			uint32_t(source.kind), ActiveOpaquePbrFlags(a_recipe) };
 		return result;
 	}

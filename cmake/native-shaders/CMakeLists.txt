@@ -53,3 +53,19 @@ add_custom_command(
 )
 add_custom_target(native_specialized_screen_validation DEPENDS "${_specialized_screen_out}")
 add_dependencies(native_shader_validation native_specialized_screen_validation)
+
+# Compile procedural material fixtures; compilation is not GPU execution.
+foreach(_material IN ITEMS Snow Ice)
+    set(_test "${NATIVE_SHADER_SOURCE_ROOT}/tests/shaders/Native${_material}MaterialValidation.hlsl")
+    set(_out "${CMAKE_CURRENT_BINARY_DIR}/Native${_material}MaterialValidation.dxil")
+    add_custom_command(
+        OUTPUT "${_out}"
+        COMMAND "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3 -WX -Ges -Gis
+            -I "${_specialized_include}" -Fo "${_out}" "${_test}"
+        DEPENDS "${_test}" "${_specialized_include}/NativeSnowMaterial.hlsli"
+            "${_specialized_include}/NativeIceMaterial.hlsli" "${_specialized_include}/NativeProceduralMaterial.hlsli"
+        VERBATIM
+    )
+    add_custom_target(native_${_material}_material_validation DEPENDS "${_out}")
+    add_dependencies(native_shader_validation native_${_material}_material_validation)
+endforeach()

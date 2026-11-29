@@ -2,6 +2,10 @@
 #define NATIVE_MATERIAL_SURFACE_HLSLI
 #include "NativeSurface.hlsli"
 #include "NativeRawRasterSurface.hlsli"
+#include "NativeIceMaterial.hlsli"
+#ifndef NATIVE_PROCEDURAL_ICE
+#define NATIVE_PROCEDURAL_ICE 1
+#endif
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
 #include "NativeSpecializedMaterial.hlsli"
 #define NATIVE_SPECIALIZED_OUT , out NativeSpecializedEvaluation specialized
@@ -373,6 +377,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     packed.a*=material.base.w;
     float projectionWeight=0.0;
     bool projectionApplied=false;
+    NativeSnowSurface snow=(NativeSnowSurface)0;
 #if defined(NATIVE_MATERIAL_PROJECTION)
     if (projectionRow!=0xffffffffu && (binding.flags&512u)==0u && triData.rasterLocal && raw.auxiliaryKind==2u) {
         // The direction is the actual interpolated world-space TexProj from ABI v6.
@@ -384,7 +389,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             all(isfinite(secondaryUV)) && dot(face,face)>1e-8)
             projectionApplied=NativeApplyProjection(projectionRow,instance,worldPosition,rayOffsetX,rayOffsetY,
                 objectToWorld,worldToObject,face,n,t,b,saturate(vertexAlpha),
-                projectionNoise,material,base,normal,packed,projectionWeight,direction,true);
+                projectionNoise,material,base,normal,packed,projectionWeight,direction,true,raw.pixelDescriptor,snow);
     } else if (projectionRow!=0xffffffffu && triData.hasPositions && (binding.flags&512u)==0u) {
         float3 p0=triData.positions[0];
         float3 e1=triData.positions[1]-p0;
@@ -396,7 +401,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         if (validX && validY)
             projectionApplied=NativeApplyProjection(projectionRow,instance,worldPosition,mul(objectToWorld,dx),mul(objectToWorld,dy),
                 objectToWorld,worldToObject,cross(e1,e2),n,t,b,(binding.flags&1u)!=0u ? saturate(vertexAlpha) : 1.0,
-                projectionNoise,material,base,normal,packed,projectionWeight,0.0,false);
+                projectionNoise,material,base,normal,packed,projectionWeight,0.0,false,0u,snow);
     }
 #endif
     if ((binding.flags & 1u) != 0u) base *= SrgbToLinear(color);
@@ -467,7 +472,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     }
     if((material.controls.y&1u)!=0u) {
         NativeSpecializedMarkPresent(specialized,SpecializedGlint);
-        if(projectionRow==0xffffffffu) NativeSpecializedSetGlint(specialized,material.glint);
+        if(projectionRow==0xffffffffu || (projectionApplied && projectionWeight==0.0)) NativeSpecializedSetGlint(specialized,material.glint);
     }
 #endif
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
@@ -618,7 +623,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     if(triData.rasterLocal && raw.auxiliaryKind==4u)
         NativeSpecializedSetEyeNormal(specialized,asfloat(raw.auxiliary.xyz));
     // Projected specialized blending remains unavailable.
-    if(projectionWeight>0.0) specialized.valid&=~specialized.present;
+    if(projectionWeight>0.0 && snow.coverage==0.0) specialized.valid&=~specialized.present;
 #endif
     if (triData.rasterLocal && raw.auxiliaryKind==4u &&
         !HasNativeCoat(coat) && !HasNativeFuzz(coat) && !HasNativeThinSurface(coat) && !HasNativeSubsurface(coat)) {
@@ -632,6 +637,87 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     if (projectionWeight>0.0) {
         coat.colorStrength.w*=1.0-projectionWeight;
         if (HasNativeSubsurface(coat) || HasNativeThinSurface(coat)) coat.subsurface.w=lerp(coat.subsurface.w,1.0,projectionWeight);
+    }
+    // Explicit ice recipes are appearance-only replacements. Keep original
+    // alpha/geometry/visibility; the existing opaque and secondary routes own those.
+    uint iceProfile=(material.controls.y>>24u)&7u;
+    bool proceduralIce=false;
+    if (NATIVE_PROCEDURAL_ICE!=0 && iceProfile>=NativeIceClear && iceProfile<=NativeIceFractured &&
+        (projectionRow==0xffffffffu || snow.coverage>0.0 || (projectionApplied && projectionWeight==0.0))) {
+        float3 icePosition=worldPosition;
+        float3 iceNormal=normalize(mul(n,worldToObject));
+        float footprint=0.0;
+        if(triData.rasterLocal) {
+            footprint=NativeProceduralFootprint(rayOffsetX,rayOffsetY);
+            // No object-local position for posed raster receivers.
+            if((raw.vertexDescriptor&2u)!=0u) footprint=0.0;
+        } else if(triData.hasPositions) {
+            float3 e1=triData.positions[1]-triData.positions[0];
+            float3 e2=triData.positions[2]-triData.positions[0];
+            float2 bx,by; float3 dx,dy;
+            if(NativeTriangleDifferential(rayObject,rayOffsetX,rayScale,e1,e2,bx,dx) &&
+               NativeTriangleDifferential(rayObject,rayOffsetY,rayScale,e1,e2,by,dy))
+                footprint=NativeProceduralFootprint(mul(objectToWorld,dx),mul(objectToWorld,dy));
+        }
+        NativeIceSurface ice;
+        if(NativeEvaluateIceSurface(iceProfile,icePosition,iceNormal,footprint,ice)) {
+            float3 localIce=mul(ice.normal,objectToWorld);
+            if(all(isfinite(localIce)) && dot(localIce,localIce)>1e-8) {
+                result.color.rgb=ice.diffuseReflectance;
+                result.normal=float4(normalize(localIce),ice.roughness);
+                result.f0=float4(NativeSnowF0.xxx,0.0);
+                result.emission=float4(0,0,0,1);
+                proceduralIce=true;
+            }
+        }
+    }
+    // The ABI publishes one set of base parameters. This is explicitly
+    // an approximation for fractional area coverage, exact at endpoints.
+    float snowCoverage=snow.coverage;
+    if(snowCoverage>0.0) {
+        float3 snowBase=snow.diffuseReflectance;
+        if((binding.flags&1u)!=0u) snowBase*=SrgbToLinear(color);
+        result.color.rgb=lerp(result.color.rgb,snowBase,snowCoverage);
+        float3 mixture=lerp(result.normal.xyz,snow.normal,snowCoverage);
+        result.normal.xyz=dot(mixture,mixture)>1e-8?normalize(mixture):snow.normal;
+        result.normal.w=lerp(result.normal.w,snow.roughness,snowCoverage);
+        result.f0=lerp(result.f0,float4(snow.dielectricF0.xxx,0.0),snowCoverage);
+        result.emission=lerp(result.emission,float4(0,0,0,1),snowCoverage);
+    }
+    if(proceduralIce || snowCoverage>=1.0) {
+        // Pure replacements have no exposed underlying specialized lobes.
+        coat=(NativeCoatSample)0;
+        shadow=(NativeParallaxShadowSample)0;
+#ifdef NATIVE_SPECIALIZED_V2_PRODUCER
+        specialized=(NativeSpecializedEvaluation)0;
+        NativeSpecializedKnownMissing(specialized,NativeSpecializedKnownBits);
+#endif
+    } else if(snowCoverage>0.0) {
+        // The original projection path already attenuates legacy coat/SSS.
+        // V2 coat and fuzz have independent representable scalar weights.
+        // Other lobes require an explicit area-weight contract; keep unknown
+        // rather than claiming an exact layered response.
+#ifdef NATIVE_SPECIALIZED_V2_PRODUCER
+        // Known scalar weights are restored below only when the authored
+        // property was valid before projection.
+        const uint unsupported=SpecializedInterlayer|SpecializedThin|SpecializedFront|SpecializedBack|
+            SpecializedTransmission|SpecializedSpecularControls|SpecializedAnisotropy|SpecializedTangent|
+            SpecializedGlint|SpecializedEyeNormal;
+        specialized.valid&=~unsupported;
+        float uncovered=1.0-snowCoverage;
+        if((specialized.valid&SpecializedCoat)!=0u) {
+            float2 v=NativeSpecializedUnpackHalf2(specialized.payload.coatColorStrength.y);
+            specialized.payload.coatColorStrength.y=NativeSpecializedPackHalf2(float2(v.x,v.y*uncovered));
+        }
+        if((specialized.valid&SpecializedFuzz)!=0u) {
+            float2 v=NativeSpecializedUnpackHalf2(specialized.payload.fuzz.y);
+            specialized.payload.fuzz.y=NativeSpecializedPackHalf2(float2(v.x,v.y*uncovered));
+        }
+        if((specialized.valid&SpecializedSSS)!=0u) {
+            float2 v=NativeSpecializedUnpackHalf2(specialized.payload.subsurface.y);
+            specialized.payload.subsurface.y=NativeSpecializedPackHalf2(float2(v.x,lerp(v.y,1.0,snowCoverage)));
+        }
+#endif
     }
     return result;
 }
