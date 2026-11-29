@@ -174,7 +174,7 @@ float2 NativeTerrainLodHash(float2 p)
 }
 // Six authored base layers and up to two borrowed seam layers. Original LOD,
 // snow and displacement inputs are consumed; advanced terrain lobes remain limited.
-Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float distance,float3 worldPosition,float noise,
+Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float distance,float3 worldPosition,float3 worldDx,float3 worldDy,float noise,
     out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
@@ -198,6 +198,16 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     if (total<=1e-6 || !isfinite(total)) return result;
     const float2 originalUV=raw.uv;
     const uint snowMask=RasterLandscapeRows.Load(address+36u);
+    // CPU row bits originate from the engine textureIsSnow array and
+    // exact-path-verified borrowed seam sources. Never use PackedSnow or
+    // the snow-normal mask enable bit as a coverage fraction.
+    const bool proceduralTerrain=NATIVE_PROCEDURAL_SNOW!=0 &&
+        ((raw.pixelDescriptor>>24u)&63u)==8u && snowMask!=0u;
+    NativeSnowSurface terrainSnow=(NativeSnowSurface)0;
+    bool terrainSnowReady=false;
+    if(proceduralTerrain)
+        terrainSnowReady=NativeEvaluateSnowSurface(1.0,worldPosition,raw.normal,
+            NativeProceduralFootprint(worldDx,worldDy),1.0.xxx,true,terrainSnow);
     const bool disableVertexColors=RasterLandscapeRows.Load(address+40u)!=0u;
     const uint variation=RasterLandscapeRows.Load(address+44u);
     const float3 terrainTint=disableVertexColors ? 1.0.xxx : SrgbToLinear(raw.color.rgb);
@@ -226,9 +236,13 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         heightIndex[k]=0xffffffffu; heightMode[k]=0u; heightMip[k]=0.0; heightScale[k]=0.0;
         if (weights[k]<=1e-6) continue;
         uint bi=k<4u ? row0[k] : row1[k-4u];
-        if (bi>=RasterBindingCount) { result.color.a=SurfaceMissingTextures; return result; }
+        bool snowLayer=terrainSnowReady && (snowMask&(1u<<k))!=0u;
+        // Missing snow appearance is not a reason to lose terrain geometry.
+        // Known resident displacement below is still evaluated. No invented
+        // displacement is produced for unavailable recipes.
+        if (bi>=RasterBindingCount) { if(snowLayer) continue; result.color.a=SurfaceMissingTextures; return result; }
         Binding binding=RasterMaterialBindings[bi];
-        if (binding.materialIndex>=RasterRecordCount) { result.color.a=SurfaceMissingTextures; return result; }
+        if (binding.materialIndex>=RasterRecordCount) { if(snowLayer) continue; result.color.a=SurfaceMissingTextures; return result; }
         MaterialRecord material=RasterMaterialRecords[binding.materialIndex];
         if (ParallaxEnabled!=0u && material.textures[2].x<NativeTextureIndexLimit &&
             isfinite(material.base.z) && material.base.z>0.0) {
@@ -272,7 +286,8 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     raw.auxiliaryKind=0u;
     const float3x3 identity=float3x3(1,0,0,0,1,0,0,0,1);
     Sample blended=(Sample)0;
-    float used=0.0, snowAlpha=0.0;
+    float used=0.0, snowAlpha=0.0, proceduralWeight=0.0;
+    bool snowAlphaComplete=true;
     // Keep the full material evaluator in a bounded loop instead of cloning
     // eight conditional structured-buffer loads into DXIL handle PHIs.
     [loop] for (uint layer=0u; layer<8u; ++layer) {
@@ -280,6 +295,30 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         // Do not drop small authored or borrowed terrain weights.
         if (weight<=1e-6) continue;
         uint bindingIndex=layer<4u ? row0[layer] : row1[layer-4u];
+        if(terrainSnowReady && (snowMask&(1u<<layer))!=0u) {
+            // Each classified authored layer contributes its exact weight.
+            // Retain alpha-mask sampling where it is available for the
+            // legacy normal overlay on the uncovered portion only.
+            bool alphaReady=false;
+            if(bindingIndex<RasterBindingCount) {
+                Binding snowBinding=RasterMaterialBindings[bindingIndex];
+                if(snowBinding.materialIndex<RasterRecordCount) {
+                    MaterialRecord snowMaterial=RasterMaterialRecords[snowBinding.materialIndex];
+                    if(snowMaterial.textures[0].x<NativeTextureIndexLimit) {
+                        float alpha=NativeSurfaceTex(snowMaterial.textures[0].x,raw.uv,snowMaterial.properties.z,raw,MaterialMipBias).a;
+                        alphaReady=isfinite(alpha);
+                        if(alphaReady) snowAlpha+=saturate(alpha)*weight;
+                    }
+                }
+            }
+            snowAlphaComplete=snowAlphaComplete&&alphaReady;
+            blended.color.rgb+=terrainSnow.diffuseReflectance*weight;
+            blended.normal+=float4(terrainSnow.normal,terrainSnow.roughness)*weight;
+            blended.f0+=float4(terrainSnow.dielectricF0.xxx,0.0)*weight;
+            blended.emission+=float4(0,0,0,1)*weight;
+            used+=weight; proceduralWeight+=weight;
+            continue;
+        }
         if (bindingIndex>=RasterBindingCount) { result.color.a=SurfaceMissingTextures; return result; }
         Binding binding=RasterMaterialBindings[bindingIndex];
         if (binding.materialIndex>=RasterRecordCount) { result.color.a=SurfaceMissingTextures; return result; }
@@ -288,8 +327,8 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
         NativeSpecializedEvaluation layerSpecialized;
 #endif
-        Sample surface=EvaluateMaterialTriangle(binding,material,tri,0u,float3(1,0,0),viewRay,0,0,1.0,distance,
-            identity,identity,false,false,false,MaterialMipBias,0xffffffffu,0.0,0.0,raw,sampled,unusedCoat,unusedShadow
+        Sample surface=EvaluateMaterialTriangle(binding,material,tri,0u,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
+            identity,identity,false,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
             ,layerSpecialized
 #endif
@@ -317,6 +356,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     if (terrainRow!=0xffffffffu) {
         const float4 snow=asfloat(ProjectionRecords.Load(int3(6,terrainRow,0)));
         if ((raw.pixelDescriptor&(1u<<21u))!=0u && all(isfinite(snow)) &&
+            proceduralWeight<used && (snowAlphaComplete || snow.z==0.0) &&
             snowAlpha/used*snow.z+(1.0-snow.z)>1e-5 && snow.w!=1.0 && snow.w>0.0 &&
             row0.x<RasterBindingCount) {
             Binding first=RasterMaterialBindings[row0.x];
@@ -330,7 +370,10 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
                     land.z+=1.0;
                     float3 combined=land*dot(land,sn)-sn*land.z;
                     float3 normal=combined.x*raw.tangent+combined.y*raw.bitangent+combined.z*raw.normal;
-                    if (all(isfinite(normal)) && dot(normal,normal)>1e-8) blended.normal.xyz=normalize(normal);
+                    if (all(isfinite(normal)) && dot(normal,normal)>1e-8) {
+                         float3 adjusted=lerp(blended.normal.xyz,normalize(normal),saturate(1.0-proceduralWeight/used));
+                         if(dot(adjusted,adjusted)>1e-8) blended.normal.xyz=normalize(adjusted);
+                     }
                 }
             }
         }
@@ -875,7 +918,7 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     if (preparedRow>=RasterPreparedSourceCount) { result.color.a=(DiagnosticGates & 0x30000u)!=0u ? -25.0 : SurfaceMissingTextures; return result; }
     raw.materialOrdinal=preparedRow+1u;
     if (raw.auxiliaryKind==1u)
-        return EvaluateRasterLandscape(raw,viewRay,distance,worldPosition,noise,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        return EvaluateRasterLandscape(raw,viewRay,distance,worldPosition,worldDx,worldDy,noise,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
     Binding binding=RasterMaterialBindings[raw.materialOrdinal-1u];
     if (binding.materialIndex==0xffffffffu) {
         if ((binding.flags&SurfaceMissingBaseTexturesBinding)!=0u) result.color.a=SurfaceMissingTextures;
@@ -996,7 +1039,39 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection);
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
-        if (visible.auxiliaryKind==2u || (visible.auxiliaryKind==0u && visible.materialOrdinal!=0u)) {
+        bool needsMaterialFootprint=visible.auxiliaryKind==2u;
+        if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u) &&
+           visible.materialOrdinal!=0u && visible.materialOrdinal<=RasterSourceCount) {
+            uint prepared=RasterMaterialLookup.Load((visible.materialOrdinal-1u)*4u);
+            if(prepared<RasterPreparedSourceCount) {
+                if(visible.auxiliaryKind==1u) {
+                    // Only terrain rows with classified snow or ice need
+                    // extra world gradients; inspect their existing bindings.
+                    uint address=prepared*48u;
+                    needsMaterialFootprint=NATIVE_PROCEDURAL_SNOW!=0 &&
+                        RasterLandscapeRows.Load(address+36u)!=0u;
+                    if(!needsMaterialFootprint && NATIVE_PROCEDURAL_ICE!=0) {
+                        [loop] for(uint layer=0u;layer<8u;++layer) {
+                            uint bi=RasterLandscapeRows.Load(address+layer*4u);
+                            if(bi>=RasterBindingCount) continue;
+                            Binding binding=RasterMaterialBindings[bi];
+                            if(binding.materialIndex>=RasterRecordCount) continue;
+                            uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
+                            if(profile>=NativeIceClear && profile<=NativeIceFractured) {
+                                needsMaterialFootprint=true; break;
+                            }
+                        }
+                    }
+                } else if(NATIVE_PROCEDURAL_ICE!=0 && prepared<RasterBindingCount) {
+                    Binding binding=RasterMaterialBindings[prepared];
+                    if(binding.materialIndex<RasterRecordCount) {
+                        uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
+                        needsMaterialFootprint=profile>=NativeIceClear && profile<=NativeIceFractured;
+                    }
+                }
+            }
+        }
+        if (needsMaterialFootprint) {
             float2 step=2.0/float2(GridSize);
             float3 center=w.xyz/w.w;
             dx=ProbeRayOffset(clip+float2(step.x,0),z,center);

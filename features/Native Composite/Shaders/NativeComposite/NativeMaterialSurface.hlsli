@@ -378,6 +378,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     float projectionWeight=0.0;
     bool projectionApplied=false;
     NativeSnowSurface snow=(NativeSnowSurface)0;
+    bool proceduralSnow=false;
 #if defined(NATIVE_MATERIAL_PROJECTION)
     if (projectionRow!=0xffffffffu && (binding.flags&512u)==0u && triData.rasterLocal && raw.auxiliaryKind==2u) {
         // The direction is the actual interpolated world-space TexProj from ABI v6.
@@ -389,7 +390,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             all(isfinite(secondaryUV)) && dot(face,face)>1e-8)
             projectionApplied=NativeApplyProjection(projectionRow,instance,worldPosition,rayOffsetX,rayOffsetY,
                 objectToWorld,worldToObject,face,n,t,b,saturate(vertexAlpha),
-                projectionNoise,material,base,normal,packed,projectionWeight,direction,true,raw.pixelDescriptor,snow);
+                projectionNoise,material,base,normal,packed,projectionWeight,direction,true,raw.pixelDescriptor,snow,proceduralSnow);
     } else if (projectionRow!=0xffffffffu && triData.hasPositions && (binding.flags&512u)==0u) {
         float3 p0=triData.positions[0];
         float3 e1=triData.positions[1]-p0;
@@ -401,7 +402,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         if (validX && validY)
             projectionApplied=NativeApplyProjection(projectionRow,instance,worldPosition,mul(objectToWorld,dx),mul(objectToWorld,dy),
                 objectToWorld,worldToObject,cross(e1,e2),n,t,b,(binding.flags&1u)!=0u ? saturate(vertexAlpha) : 1.0,
-                projectionNoise,material,base,normal,packed,projectionWeight,0.0,false,0u,snow);
+                projectionNoise,material,base,normal,packed,projectionWeight,0.0,false,0u,snow,proceduralSnow);
     }
 #endif
     if ((binding.flags & 1u) != 0u) base *= SrgbToLinear(color);
@@ -428,13 +429,15 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     #if defined(NATIVE_SECONDARY_SURFACE)
     result.color = float4(base,projectionRow!=0xffffffffu && !projectionApplied ? SurfaceFeatureLimited : SurfaceEvaluatedBase);
 #else
-    // Preserve primary ownership policy until projected receiver parity is verified.
-    result.color = float4(base,projectionRow!=0xffffffffu ? SurfaceFeatureLimited : SurfaceEvaluatedBase);
+    // Base receiver status describes evaluated material, not row existence.
+    // Unsupported general projection retains its previous limited status.
+    result.color = float4(base,projectionRow!=0xffffffffu && !proceduralSnow ? SurfaceFeatureLimited : SurfaceEvaluatedBase);
 #endif
     result.normal = float4(normal,roughness);
     result.f0 = float4(f0,metallic);
     result.emission = float4(emission,saturate(packed.b));
-    if (unsupportedRasterTechnique || (triData.rasterLocal && (binding.flags & 512u)!=0u)) result.color.a = SurfaceFeatureLimited;
+    if ((unsupportedRasterTechnique && !(proceduralSnow && raw.auxiliaryKind==2u)) ||
+        (triData.rasterLocal && (binding.flags & 512u)!=0u)) result.color.a = SurfaceFeatureLimited;
     // Model-space raster results remain feature-limited: legacy separate
     // specular maps and unsupported compressed model normals are not certified.
     // Keep the normal-mapped direct-light normal. The eye-center normal is
@@ -673,7 +676,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     }
     // The ABI publishes one set of base parameters. This is explicitly
     // an approximation for fractional area coverage, exact at endpoints.
-    float snowCoverage=snow.coverage;
+    float snowCoverage=proceduralSnow && projectionApplied ? snow.coverage : 0.0;
     if(snowCoverage>0.0) {
         float3 snowBase=snow.diffuseReflectance;
         if((binding.flags&1u)!=0u) snowBase*=SrgbToLinear(color);
@@ -703,6 +706,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         const uint unsupported=SpecializedInterlayer|SpecializedThin|SpecializedFront|SpecializedBack|
             SpecializedTransmission|SpecializedSpecularControls|SpecializedAnisotropy|SpecializedTangent|
             SpecializedGlint|SpecializedEyeNormal;
+        if((specialized.present&unsupported)!=0u) result.color.a=SurfaceFeatureLimited;
         specialized.valid&=~unsupported;
         float uncovered=1.0-snowCoverage;
         if((specialized.valid&SpecializedCoat)!=0u) {

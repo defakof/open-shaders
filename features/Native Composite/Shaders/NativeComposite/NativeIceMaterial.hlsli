@@ -76,6 +76,8 @@ bool NativeEvaluateIceSurface(uint profile,float3 position,float3 geometricNorma
     ice.diffuseReflectance=saturate(ice.absorptionTransmission*scattering*0.75);
     ice.roughness=clamp(roughness+0.18*ice.fracture,0.045,1.0);
     ice.normal=NativeProceduralNormal(n,gradient,0.18);
+    float3 original=geometricNormal*rsqrt(n2);
+    if(dot(ice.normal,original)<=0.0) ice.normal=original;
     return true;
 }
 #endif

@@ -623,6 +623,8 @@ namespace DX12Native
 						const auto& paths = source.rasterLandscapeTextures[layer];
 						if (paths[0].empty() || paths[1].empty()) continue;
 						NativePBR::MaterialData material;
+						material.nativeIceProfile = catalog && !source.rasterLandscapeEditorIds[layer].empty() ?
+							catalog->FindIceProfile(source.rasterLandscapeEditorIds[layer]) : 0u;
 						material.legacyMaterial = true;
 						material.clampMode = uint32_t(source.clampMode);
 						material.uvOffsetScale[0] = material.uvOffsetScale[1] = source.uvTransform;

@@ -10,12 +10,21 @@ the original hard threshold or soft transition. The procedural route bypasses
 the three projected appearance texture samples but retains the coverage mask.
 Other projector techniques preserve their original path. BaseObjectIsSnow is
 not automatically full coverage: Lighting.hlsl GetSnowParameterY uses it with
-alpha. Terrain PackedSnow remains an appearance modifier; actual layer snow
-classification and borrowed seams still need audited acquisition.
+alpha. Terrain PackedSnow remains an appearance modifier. The existing CPU row
+mask originates from BSLightingShaderMaterialLandscape::textureIsSnow and
+path-verified borrowed NativeLayerSources. Ordinary MTLand now evaluates
+classified snow layers procedurally at their original blend weights, retaining
+available original alpha masks for the legacy normal overlay on uncovered
+terrain. Missing non-snow layers still reject rather than renormalizing.
+Known resident displacement is preserved, but unavailable snow-layer
+displacement cannot be certified; LOD transition remains unchanged.
 
-The exact TXST editor-ID recipe catalog (Data/PBRTextureSets) accepts
-nativeIceProfile: 0 unknown/default, 1 explicitly non-ice, 2 clear, 3 glacial,
-4 frosted, 5 fractured. No automatic filename or multilayer inference and no
+The native-only exact TXST editor-ID catalog (Data/NativePBRIceMaterials)
+accepts one JSON file named <TXSTEditorID>.json with e.g.
+`{"profile":"glacial"}`. Allowed values: non-ice, clear, glacial, frosted,
+fractured. Unknown or conflicting entries resolve to 0. Explicit profile
+metadata is separate from shared TruePBR recipes and cannot convert a vanilla
+material to TruePBR. No automatic filename or multilayer inference and no
 shipped asset mappings; only explicitly configured recipes activate ice.
 Reserved controls.y bits 24..26 carry the classification; binary layout and
 all raster and specialized ABI strides are unchanged. This is a semantic
@@ -47,9 +56,10 @@ world coordinates are used; moving rigid coordinate equivalence and posed
 materials are not certified. Missing footprints produce reduced detail.
 The NATIVE_PROCEDURAL_SNOW and NATIVE_PROCEDURAL_ICE compile-time comparison
 switches default on; runtime developer UI controls are outstanding.
-The source still requires underlying base textures before projection; no
-native texture retirement, measured VRAM saving or full-covered residency
-bypass is claimed. No changes to authored opacity or geometry, raster ABI,
+The projected source still requires underlying base textures before coverage;
+ordinary classified terrain snow bypasses missing appearance bindings at
+evaluation time. No native texture retirement or measured VRAM saving is
+claimed. No changes to authored opacity or geometry, raster ABI,
 specialized ABI, D01/D02/D11a, or lighting ownership.
 
 ## Validation and limitations
@@ -57,7 +67,10 @@ CMake native shader validation now compiles both standalone fixtures.
 Neither compiled nor dispatched locally. Build/CI and in-game validation
 pending. Source audit identified appearance residency coupling and stochastic
 sampling as potential instability causes, not confirmed runtime causes.
-Terrain receiver rejection, base snow, LOD, tree projection, terrain snow
-seams and transparent ice need further work. No measured performance or VRAM
+Ordinary terrain snow no longer requires a valid appearance-only binding for
+classified snow layers. Borrowed seam coverage still requires exact-path
+producer metadata, and runtime parity remains untested. Non-snow layer
+rejection, base-object snow, LOD, tree projection, transparent and multilayer
+ice need further work. No measured performance or VRAM
 claims. The native path remains feature-limited where prior unsupported
 techniques/properties exist. This is a partial executable integration.

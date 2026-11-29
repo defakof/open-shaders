@@ -45,7 +45,6 @@ namespace NativePBR
 	{
 		MaterialData result = a_base;
 		result.textureSetParametersResolved = true;
-		result.nativeIceProfile = a_config.nativeIceProfile <= 5u ? a_config.nativeIceProfile : 0u;
 		result.roughnessScale = a_config.roughnessScale;
 		result.displacementScale = a_config.displacementScale;
 		result.specularLevel = a_config.specularLevel;

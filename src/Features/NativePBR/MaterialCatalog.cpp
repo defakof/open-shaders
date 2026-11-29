@@ -27,6 +27,12 @@ const PBRRecords::MaterialObjectData* NativePBR::MaterialCatalogSnapshot::FindMa
 	return editorId ? FindMaterialObject(editorId) : nullptr;
 }
 
+uint32_t NativePBR::MaterialCatalogSnapshot::FindIceProfile(std::string_view a_editorId) const
+{
+	auto it = iceProfiles.find(Util::ToLowerAscii(a_editorId));
+	return it == iceProfiles.end() ? 0u : it->second;
+}
+
 void NativePBR::MaterialCatalog::Load(bool a_verbose)
 {
 	auto catalog = std::make_shared<MaterialCatalogSnapshot>();
@@ -48,6 +54,35 @@ void NativePBR::MaterialCatalog::Load(bool a_verbose)
 		} catch (const std::exception& e) {
 			++catalog->rejectedMaterialObjects;
 			logger::warn("[NativePBR] material object {} rejected: {}", a_editorId, e.what());
+			return false;
+		}
+	}, a_verbose, "NativePBR");
+
+	// A native-only catalog: adding a classification must never turn a
+	// vanilla texture set into a TruePBR recipe or alter DX12-off loading.
+	PBRRecords::ReadConfigs("Data\\NativePBRIceMaterials", [catalog](const std::string& a_editorId, const json& a_config) {
+		try {
+			const auto profile = a_config.at("profile").get<std::string>();
+			uint32_t value = 0;
+			if (profile == "non-ice") value = 1u;
+			else if (profile == "clear") value = 2u;
+			else if (profile == "glacial") value = 3u;
+			else if (profile == "frosted") value = 4u;
+			else if (profile == "fractured") value = 5u;
+			if (!value || a_editorId.empty()) {
+				logger::warn("[NativePBR] invalid explicit ice classification {}", a_editorId);
+				return false;
+			}
+			const auto [it, inserted] = catalog->iceProfiles.try_emplace(Util::ToLowerAscii(a_editorId), value);
+			// Conflicts are unknown, not last-writer wins.
+			if (!inserted && it->second != value) {
+				it->second = 0u;
+				logger::warn("[NativePBR] conflicting ice classifications for {}", a_editorId);
+				return false;
+			}
+			return true;
+		} catch (const std::exception& e) {
+			logger::warn("[NativePBR] ice classification {} rejected: {}", a_editorId, e.what());
 			return false;
 		}
 	}, a_verbose, "NativePBR");

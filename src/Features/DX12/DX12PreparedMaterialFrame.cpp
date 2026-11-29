@@ -65,9 +65,10 @@ namespace DX12Native
 			(!rasterLocal || HasFlag(source.observedShaderFlags, F::kMenuScreen))) return {};
 		const auto flags = source.authoredShaderFlags.value_or(source.observedShaderFlags);
 		const bool pbr = HasFlag(flags, F::kMenuScreen);
+		const uint32_t iceProfile = catalog && !source.textureSetEditorId.empty() ? catalog->FindIceProfile(source.textureSetEditorId) : 0u;
 		const bool legacyEnvironment = !pbr && (flags & kEnvironmentMapping) != 0;
 		const bool legacyParallax = !pbr && (flags & kParallax) != 0;
-		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax) return {};
+		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax && iceProfile < 2u) return {};
 		if (!pbr && HasFlag(flags, F::kMultiLayerParallax)) return {};
 		if (HasFlag(flags, F::kLODLandscape) || HasFlag(flags, F::kMultiTextureLandscape) ||
 			HasFlag(flags, F::kRefraction) || HasFlag(flags, F::kTempRefraction) ||
@@ -76,6 +77,7 @@ namespace DX12Native
 				HasFlag(flags, F::kVertexAlpha) || source.alpha != 1.0f))) return {};
 		constexpr std::array<size_t, 7> slots{ 0, 1, 5, 2, 3, 7, 6 };
 		NativePBR::MaterialData material;
+		material.nativeIceProfile = iceProfile;
 		material.materialAlpha = source.alpha;
 		material.clampMode = uint32_t(source.clampMode);
 		material.uvOffsetScale[0] = source.uvTransform;

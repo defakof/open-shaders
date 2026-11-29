@@ -50,10 +50,11 @@ float3 NativeProjectionEncode(float3 v)
 bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 worldDx,float3 worldDy,
     float3x3 objectToWorld,float3x3 worldToObject,float3 face,float3 n,float3 t,float3 b,float vertexAlpha,
     float noise,MaterialRecord material,inout float3 base,inout float3 normal,inout float4 packed,out float projectedWeight,
-    float3 rasterDirection,bool useRasterDirection,uint rasterDescriptor,out NativeSnowSurface snow)
+    float3 rasterDirection,bool useRasterDirection,uint rasterDescriptor,out NativeSnowSurface snow,out bool proceduralSnow)
 {
     projectedWeight=0.0;
     snow=(NativeSnowSurface)0;
+    proceduralSnow=false;
     uint4 metadata=ProjectionRecords.Load(int3(0,row,0));
     // Reserved typed material rows are never projector records.
     if ((metadata.x>=0xfffffff9u && metadata.x<=0xfffffffeu) ||
@@ -90,13 +91,16 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
         float3 snowTint=SrgbToLinear(max(tint.xyz*(scales.w<=0.5?1.0.xxx:material.projected.xyz),0.0));
         // Use world-space gradients and transform the resulting normal back
         // into the evaluator's normal space, including nonuniform scaling.
+        NativeSnowSurface evaluated;
         if (!NativeEvaluateSnowSurface(weight,worldPosition,worldN,
-            NativeProceduralFootprint(worldDx,worldDy),snowTint,true,snow)) return false;
+            NativeProceduralFootprint(worldDx,worldDy),snowTint,true,evaluated)) return false;
         if(weight>0.0) {
-            float3 local=mul(snow.normal,objectToWorld);
+            float3 local=mul(evaluated.normal,objectToWorld);
             if(!all(isfinite(local)) || dot(local,local)<=1e-8) return false;
-            snow.normal=normalize(local);
+            evaluated.normal=normalize(local);
         }
+        snow=evaluated;
+        proceduralSnow=true;
         projectedWeight=weight;
         return true;
     }
