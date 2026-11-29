@@ -1,6 +1,7 @@
 #include "LandscapeSeamsFix.h"
 
 #include "Globals.h"
+#include "Features/DX12/DX12Control.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
 #include "ShaderCache.h"
 #include "State.h"

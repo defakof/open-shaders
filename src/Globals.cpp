@@ -543,19 +543,19 @@ namespace globals
 	};
 	struct NativeInputBlendBind
 	{
-		static void thunk(ID3D11DeviceContext* c, ID3D11BlendState* state, const FLOAT factors[4], UINT mask)
+		static void thunk(ID3D11DeviceContext* c, ID3D11BlendState* blendState, const FLOAT factors[4], UINT mask)
 		{
-			func(c, state, factors, mask);
-			if (c == globals::d3d::context) globals::features::dx12NativeScene.ObserveNativeInputBlend(state, mask);
+			func(c, blendState, factors, mask);
+			if (c == globals::d3d::context) globals::features::dx12NativeScene.ObserveNativeInputBlend(blendState, mask);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 	struct NativeInputDepthBind
 	{
-		static void thunk(ID3D11DeviceContext* c, ID3D11DepthStencilState* state, UINT stencil)
+		static void thunk(ID3D11DeviceContext* c, ID3D11DepthStencilState* depthState, UINT stencil)
 		{
-			func(c, state, stencil);
-			if (c == globals::d3d::context) globals::features::dx12NativeScene.ObserveNativeInputDepth(state);
+			func(c, depthState, stencil);
+			if (c == globals::d3d::context) globals::features::dx12NativeScene.ObserveNativeInputDepth(depthState);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};

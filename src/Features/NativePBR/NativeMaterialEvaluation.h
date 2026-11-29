@@ -7,7 +7,7 @@
 #include "Features/NativePBR/MaterialCatalog.h"
 #include "Features/NativePBR/MaterialInterpretation.h"
 #include "RE/B/BSShaderProperty.h"
-#include "VideoMemoryBudget.h"
+#include "Features/DX12/VideoMemoryBudget.h"
 #include <DirectXTex.h>
 #include "RE/B/BSResourceNiBinaryStream.h"
 #include <directx/d3dx12.h>

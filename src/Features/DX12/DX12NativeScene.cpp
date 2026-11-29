@@ -1322,7 +1322,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		source.softFalloffDepth = effect->softFalloffDepth;
 		source.clampMode = static_cast<int32_t>(effect->effectClampMode.get());
 	}
-	scalars.colorOffset = runtime.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_COLOR) ? 0u : UINT32_MAX;
+	scalars.colorOffset = runtime.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_COLORS) ? 0u : UINT32_MAX;
 	if (rasterMaterialCache.empty()) rasterMaterialCache.resize(4096);
 	const auto identity = (scalars.rasterLandscapeLayers || (scalars.observedShaderFlags & static_cast<uint64_t>(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV))) ?
 		reinterpret_cast<uintptr_t>(&geometry) : reinterpret_cast<uintptr_t>(base);
@@ -1366,9 +1366,10 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 			if (draws.active && !draws.finalized && draws.stamp.frame == frame && draws.scene &&
 				draws.scene->inputs && !draws.casterMatches.empty() && draws.scene == acceleration.GetScene()) {
 				const auto counts = tri->GetTrishapeRuntimeData();
+				auto vertexDesc = rt.vertexDesc;
 				const DX12::CasterSource live{ reinterpret_cast<uintptr_t>(&geometry),
 					reinterpret_cast<uintptr_t>(rt.rendererData->rawVertexData), reinterpret_cast<uintptr_t>(rt.rendererData->rawIndexData),
-					counts.vertexCount, uint32_t(counts.triangleCount) * 3u, rt.vertexDesc.GetSize(), 0 };
+					counts.vertexCount, uint32_t(counts.triangleCount) * 3u, vertexDesc.GetSize(), 0 };
 				const auto& cached = draws.casterMatches[(live.geometry >> 4u) % draws.casterMatches.size()];
 				if (cached.match.Valid() && cached.match.ordinal < draws.scene->inputs->geometry.size()) {
 					const auto& shape = draws.scene->inputs->geometry[cached.match.ordinal];
@@ -1949,9 +1950,9 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		std::array<std::vector<size_t>,MaterialFrameContract::kTransferClassCount> classes;
 		const bool secondaryScene=draws.scene && draws.scene==acceleration.GetScene() &&
 			draws.stamp.geometryRevision && draws.stamp.materialRevision;
-		for (const auto& raster:draws.rasterProjectionTextures) {
-			const auto& observation=raster.texture;
-			if (!raster.rasterDraw || raster.rasterDraw>draws.drawRecords.size() ||
+		for (const auto& projectionDraw:draws.rasterProjectionTextures) {
+			const auto& observation=projectionDraw.texture;
+			if (!projectionDraw.rasterDraw || projectionDraw.rasterDraw>draws.drawRecords.size() ||
 				observation.conflicted) continue;
 			const bool terrain=observation.rowKind==kRasterTerrainRow;
 			if (terrain ? (observation.constantSlot<kOtherSnapshotCapacity ||
@@ -1961,20 +1962,20 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			const bool needsPixelConstants=!terrain || observation.constantOffsets[2]!=UINT32_MAX || observation.constantOffsets[3]!=UINT32_MAX;
 			if ((observation.constantOffsets[0]!=UINT32_MAX && !slot.views[0]) || (needsPixelConstants && !slot.views[1])) continue;
 			uint32_t instance=observation.rowKind;
-			if (instance==UINT32_MAX && secondaryScene && raster.sceneInstance!=UINT32_MAX) {
-				const auto property=draws.projection.find(raster.sceneInstance);
-				const auto match=draws.projectionTextures.find(raster.sceneInstance);
+			if (instance==UINT32_MAX && secondaryScene && projectionDraw.sceneInstance!=UINT32_MAX) {
+				const auto property=draws.projection.find(projectionDraw.sceneInstance);
+				const auto match=draws.projectionTextures.find(projectionDraw.sceneInstance);
 				if (property!=draws.projection.end() && property->second.ValidProjection() &&
 					match!=draws.projectionTextures.end() && !match->second.conflicted && !match->second.repeatedConstants)
-					instance=raster.sceneInstance;
+					instance=projectionDraw.sceneInstance;
 			}
 			if (inputs.size() == kMaxProjectedDraws) break;
 			const uint32_t lane=observation.rowKind==kRasterTerrainRow ? 6u : 0u;
 			classes[lane].push_back(inputs.size());
 			inputs.push_back({instance,observation.descriptor,observation.samplerModes,
-				{observation.constantOffsets[0]==UINT32_MAX ? nullptr : slot.views[0].get(),needsPixelConstants?slot.views[1].get():nullptr},observation.constantOffsets,observation.views,raster.rasterDraw});
+				{observation.constantOffsets[0]==UINT32_MAX ? nullptr : slot.views[0].get(),needsPixelConstants?slot.views[1].get():nullptr},observation.constantOffsets,observation.views,projectionDraw.rasterDraw});
 			inputs.back().extraSamplerModes=observation.extraData;
-			const auto& source=draws.drawSourceViews[raster.rasterDraw-1u];
+			const auto& source=draws.drawSourceViews[projectionDraw.rasterDraw-1u];
 			const std::array<uint32_t,4> slots=terrain ? std::array<uint32_t,4>{13u,15u,UINT32_MAX,UINT32_MAX} : std::array<uint32_t,4>{3u,8u,10u,11u};
 			for (size_t role=0;role<slots.size();++role) {
 				const uint32_t original=slots[role];
@@ -2514,7 +2515,7 @@ json DX12NativeScene::GetStatus() const
 			{ "availableContributions", reconstructed ? reconstructed->available : 0u },
 			{ "winnerCertified", reconstructed && reconstructed->rasterWinnerCertified },
 			{ "completeLightingCoverage", reconstructed && reconstructed->completeLightingCoverage },
-			{ "finalColorPublished", finalColor != nullptr }, { "applicationEligible", finalColor && finalColor->applicationEligible },
+			{ "finalColorPublished", finalColor != nullptr },
 			{ "applicationSubmitted", finalColor && finalColor->applied } };
 	}
 	status["ownership"] = { { "granted", ownershipGranted.load(std::memory_order_relaxed) },

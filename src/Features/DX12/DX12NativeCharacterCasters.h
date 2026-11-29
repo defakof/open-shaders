@@ -11,6 +11,7 @@
 #include "CharacterPreparationPolicy.h"
 #include "Utils/ActorUtils.h"
 #include "Utils/FileSystem.h"
+#include "Utils/PerfUtils.h"
 #include "Utils/SkinnedMesh.h"
 #include "Utils/TracyZones.h"
 
@@ -277,10 +278,10 @@ namespace DX12Native
             bool TryGrow(uint64_t count, uint64_t limit)
             {
                 if (count > limit || !DX12::HasAvailableSystemMemory(count)) return false;
-                auto current = counter->load(std::memory_order_relaxed);
+                auto reservedBytes = counter->load(std::memory_order_relaxed);
                 do {
-                    if (current > limit - count) return false;
-                } while (!counter->compare_exchange_weak(current, current + count,
+                    if (reservedBytes > limit - count) return false;
+                } while (!counter->compare_exchange_weak(reservedBytes, reservedBytes + count,
                     std::memory_order_acq_rel, std::memory_order_relaxed));
                 bytes += count;
                 return true;

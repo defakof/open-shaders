@@ -23,6 +23,7 @@
 #include "VanillaBinding.h"
 
 #include "Features/CSUtility.h"
+#include "Features/DX12/DX12Control.h"
 #include "Features/DX12/DX12NativeScene.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
 #include "Features/Effects11.h"
