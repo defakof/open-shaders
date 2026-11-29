@@ -1202,6 +1202,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 	}
 	next.casterMatches = std::move(draws.casterMatches);
 	next.geometryOrdinals = std::move(draws.geometryOrdinals);
+	next.geometryBindings = std::move(draws.geometryBindings);
 	next.materialOrdinals = std::move(draws.materialOrdinals);
 	next.drawRecords = std::move(draws.drawRecords);
 	next.drawSourceViews = std::move(draws.drawSourceViews);
@@ -1210,6 +1211,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 	next.projectionTextures = std::move(draws.projectionTextures);
 	next.rasterProjectionTextures = std::move(draws.rasterProjectionTextures);
 	next.geometryOrdinals.clear();
+	next.geometryBindings.clear();
 	next.materialOrdinals.clear();
 	next.drawRecords.clear();
 	next.drawSourceViews.clear();
@@ -1699,7 +1701,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 			transform[3]=geometry.world.translate.x; transform[7]=geometry.world.translate.y; transform[11]=geometry.world.translate.z;
 			const auto key=reinterpret_cast<uintptr_t>(&geometry);
 			auto found=proceduralPlacementWitnesses.find(key);
-			if(found==proceduralPlacementWitnesses.end() && proceduralPlacementWitnesses.size()<8192u)
+			if(found==proceduralPlacementWitnesses.end())
 				found=proceduralPlacementWitnesses.try_emplace(key,ProceduralPlacementWitness{owner->GetFormID(),materialIdentity,transform,false}).first;
 			if(found==proceduralPlacementWitnesses.end()) stationary=false;
 			else {
@@ -1757,9 +1759,14 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		result->textureSourceRevision = textures->provenanceRevision;
 		result->textureMetadataRevision = textures->metadataRevision;
 	}
-	// Do not replace a durable positive binding with an oversized source
-	// observation. It cannot establish a new complete source publication.
-	// The current draw still receives its independently observed evidence.
+	// A failed TXST observation is not a source revision. Preserve the
+	// last immutable binding of the same material instead of publishing
+	// an empty texture namespace to the primary native evaluator.
+	if (entry && entry->snapshot && entry->property == identity && entry->material == materialIdentity &&
+		entry->textures && (!textures || textures->oversized)) {
+		++fullNativeRasterDraws.materialSnapshotHits;
+		return entry->snapshot;
+	}
 	if (entry && !(textures && textures->oversized)) {
 		entry->property = identity;
 		entry->material = materialIdentity;
@@ -1835,7 +1842,9 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 	++draws.draws;
 	const auto& runtime = geometry.GetGeometryRuntimeData();
 	const auto geometryKey = static_cast<const void*>(&geometry);
-	draws.activeGeometry = draws.geometryOrdinals.try_emplace(geometryKey, uint32_t(draws.geometryOrdinals.size()+1)).first->second;
+	const auto [geometryOrdinal, newGeometry] = draws.geometryOrdinals.try_emplace(geometryKey, uint32_t(draws.geometryOrdinals.size()+1));
+	draws.activeGeometry = geometryOrdinal->second;
+	if (newGeometry) draws.geometryBindings.push_back(acceleration.AcquireGeometryMaterial(geometry));
 	draws.activeMaterial = 0;
 	if (runtime.shaderProperty) {
 		// A shared property pointer does not prove identical material inputs:
@@ -2176,9 +2185,35 @@ void DX12NativeScene::CaptureRasterProjectedDraw(uint32_t rasterDraw, uint32_t s
 		const auto existing=draws.projectionTextures.find(sceneInstance);
 		if (existing!=draws.projectionTextures.end()) existing->second.repeatedConstants=true;
 	}
-	if (!DX12Native::MaterialFrameContract::ConstantSnapshotFits(draws.constantSnapshots,draws.grassConstantSnapshots,kOtherSnapshotCapacity)) return;
 	ProjectedTextureObservation observation;
 	observation.descriptor=descriptor;
+	// Only stationary, ordinary authored snow is eligible for permanent
+	// world-space projector constants. Moving/skinned projectors still
+	// require fresh posed evidence; never reuse a stale transform for them.
+	if (NativePBR::IsOrdinarySnowProjector(descriptor) &&
+		!(descriptor & static_cast<uint32_t>(Flags::Skinned)) &&
+		draws.activeGeometry && draws.activeGeometry<=draws.geometryBindings.size() &&
+		draws.activeMaterial && draws.activeMaterial<=draws.materialSources.size()) {
+		auto* binding=draws.geometryBindings[draws.activeGeometry-1u];
+		const auto& source=draws.materialSources[draws.activeMaterial-1u];
+		if (binding && source && source->stationarySnowCoordinates && source==binding->snapshot) {
+			auto& snow=binding->snowProjections[descriptor];
+			if (!snow) snow=std::make_shared<DX12Native::SnowProjectionBinding>();
+			observation.snowBinding=snow;
+			observation.snowSource=source;
+			const auto policy=NativePBR::projectedSnowAppearance.load(std::memory_order_relaxed);
+			if (snow->publication && snow->source==source &&
+				(snow->publication->samplerModes>>30u)==policy) {
+				observation.nativeSnow=snow->publication;
+				observation.samplerModes=observation.nativeSnow->samplerModes;
+				observation.observed=true;
+				if (secondary) draws.projectionTextures.try_emplace(sceneInstance,observation);
+				draws.rasterProjectionTextures.push_back({rasterDraw,secondary?sceneInstance:UINT32_MAX,std::move(observation)});
+				return;
+			}
+		}
+	}
+	if (!DX12Native::MaterialFrameContract::ConstantSnapshotFits(draws.constantSnapshots,draws.grassConstantSnapshots,kOtherSnapshotCapacity)) return;
 	constexpr std::array<uint32_t,4> slots{3,8,10,11};
 	for (size_t i=0;i<slots.size();++i) {
 		observation.samplerModes|=(static_cast<uint32_t>(state.PSTextureAddressMode[slots[i]].get())&3u)<<(2u*i);
@@ -2451,7 +2486,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 	// secondary instance lookup is published only for unambiguous matches.
 	if (backend) {
 		using namespace DX12Native;
-		std::vector<ProjectedInputDraw> inputs;
+		std::vector<ProjectedInputDraw> inputs, residentSnow;
 		// Stage at most one publication worth of candidates per class; the
 		// GPU row, descriptor and upload limits remain unchanged.
 		inputs.reserve(kMaxProjectedDraws * MaterialFrameContract::kTransferClassCount);
@@ -2465,12 +2500,6 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			if (!projectionDraw.rasterDraw || projectionDraw.rasterDraw>draws.drawRecords.size() ||
 				observation.conflicted) continue;
 			const bool terrain=observation.rowKind==kRasterTerrainRow;
-			if (terrain ? (observation.constantSlot<kOtherSnapshotCapacity ||
-				observation.constantSlot-kOtherSnapshotCapacity>=draws.terrainConstantSnapshots) :
-				observation.constantSlot>=draws.constantSnapshots) continue;
-			const auto& slot=projectedConstantPool[observation.constantSlot];
-			const bool needsPixelConstants=!terrain || observation.constantOffsets[2]!=UINT32_MAX || observation.constantOffsets[3]!=UINT32_MAX;
-			if ((observation.constantOffsets[0]!=UINT32_MAX && !slot.views[0]) || (needsPixelConstants && !slot.views[1])) continue;
 			uint32_t instance=observation.rowKind;
 			if (instance==UINT32_MAX && secondaryScene && projectionDraw.sceneInstance!=UINT32_MAX) {
 				const auto property=draws.projection.find(projectionDraw.sceneInstance);
@@ -2479,12 +2508,32 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 					match!=draws.projectionTextures.end() && !match->second.conflicted && !match->second.repeatedConstants)
 					instance=projectionDraw.sceneInstance;
 			}
-			if (inputs.size() == kMaxProjectedDraws) break;
+			if (observation.nativeSnow) {
+				ProjectedInputDraw input;
+				input.instance=instance;
+				input.descriptor=observation.descriptor;
+				input.rasterDraw=projectionDraw.rasterDraw;
+				input.nativeSnow=observation.nativeSnow;
+				input.samplerModes=observation.nativeSnow->samplerModes & ~NativePBR::kProjectedSnowReducedDetail;
+				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
+					input.samplerModes|=NativePBR::kProjectedSnowReducedDetail;
+				residentSnow.push_back(std::move(input));
+				continue;
+			}
+			if (terrain ? (observation.constantSlot<kOtherSnapshotCapacity ||
+				observation.constantSlot-kOtherSnapshotCapacity>=draws.terrainConstantSnapshots) :
+				observation.constantSlot>=draws.constantSnapshots) continue;
+			const auto& slot=projectedConstantPool[observation.constantSlot];
+			const bool needsPixelConstants=!terrain || observation.constantOffsets[2]!=UINT32_MAX || observation.constantOffsets[3]!=UINT32_MAX;
+			if ((observation.constantOffsets[0]!=UINT32_MAX && !slot.views[0]) || (needsPixelConstants && !slot.views[1])) continue;
+			if (inputs.size() == kMaxProjectedDraws) continue;
 			const uint32_t lane=observation.rowKind==kRasterTerrainRow ? 6u : 0u;
 			classes[lane].push_back(inputs.size());
 			inputs.push_back({instance,observation.descriptor,observation.samplerModes,
 				{observation.constantOffsets[0]==UINT32_MAX ? nullptr : slot.views[0].get(),needsPixelConstants?slot.views[1].get():nullptr},observation.constantOffsets,observation.views,projectionDraw.rasterDraw});
 			inputs.back().extraSamplerModes=observation.extraData;
+			inputs.back().snowBinding=observation.snowBinding;
+			inputs.back().snowSource=observation.snowSource;
 			// Retire only the three appearance roles of the same ordinary
 			// snow projector whose coverage consumer is procedural. Keep
 			// authored mask, constants and all engine-owned views.
@@ -2633,13 +2682,18 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		std::array<uint32_t,MaterialFrameContract::kTransferClassCount> remaining{}, used{};
 		for (size_t lane=0; lane<classes.size(); ++lane) remaining[lane]=uint32_t(classes[lane].size());
 		std::vector<ProjectedInputDraw> admitted;
-		admitted.reserve(kMaxProjectedDraws);
+		admitted.reserve(residentSnow.size()+kMaxProjectedDraws);
+		for (auto& resident:residentSnow) {
+			if (admitted.size()>=kMaxPublishedProjectionRows) break;
+			admitted.push_back(std::move(resident));
+		}
+		const auto residentRows=admitted.size();
 		uint32_t cursor=nativeMaterialTransferSequence%MaterialFrameContract::kTransferClassCount;
 		// Reserve rows for every captured terrain candidate. Interleave import
 		// ordering, but do not let unrelated classes exhaust its row quota.
 		const uint32_t otherRowLimit=kMaxProjectedDraws-remaining[6];
 		uint32_t otherRows=0;
-		while (admitted.size()<kMaxProjectedDraws) {
+		while (admitted.size()-residentRows<kMaxProjectedDraws && admitted.size()<kMaxPublishedProjectionRows) {
 			const uint32_t lane=otherRows>=otherRowLimit ? (remaining[6]?6u:UINT32_MAX) : MaterialFrameContract::NextTransferClass(remaining,cursor);
 			if (lane==UINT32_MAX) break;
 			if (lane!=6u) ++otherRows;

@@ -189,6 +189,9 @@ private:
 		uint32_t rowKind=UINT32_MAX, extraData=0;
 		std::array<uint32_t, 4> constantOffsets{};
 		bool repeatedConstants = false;
+		std::shared_ptr<DX12Native::SnowProjectionBinding> snowBinding;
+		std::shared_ptr<const DX12Native::PreparedSnowProjection> nativeSnow;
+		std::shared_ptr<const DX12::PreparedMaterialSource> snowSource;
 	};
 	bool CaptureProjectedConstants(ProjectedTextureObservation& observation);
 	void CaptureRasterProjectedDraw(uint32_t rasterDraw, uint32_t sceneInstance);
@@ -218,6 +221,7 @@ private:
 		std::vector<CasterMatchEntry> casterMatches;
 		uint32_t matchHits = 0, matchMisses = 0;
 		std::unordered_map<const void*, uint32_t> geometryOrdinals, materialOrdinals;
+		std::vector<DX12Native::AccelerationWorker::GeometryMaterialBinding*> geometryBindings;
 		std::vector<NativePBR::RasterDrawRecord> drawRecords;
 		std::vector<std::shared_ptr<const NativePBR::RasterSourceViews>> drawSourceViews;
 		std::vector<std::shared_ptr<const DX12::PreparedMaterialSource>> materialSources;

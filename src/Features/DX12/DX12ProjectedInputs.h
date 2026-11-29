@@ -25,6 +25,9 @@ namespace DX12Native
 	inline constexpr uint32_t kProjectedTextureRoles = 4;
 	inline constexpr uint32_t kProjectedTextureCapacity = kMaxProjectedDraws * kProjectedTextureRoles;
 	inline constexpr uint32_t kProjectedRecordColumns = 8;
+	inline constexpr uint32_t kMaxPublishedProjectionRows = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+	struct PreparedSnowProjection;
+	struct SnowProjectionBinding;
 	// Reserved non-scene row IDs in the existing private transfer record.
 	inline constexpr uint32_t kRasterGrassRow = UINT32_MAX - 1u;
 	inline constexpr uint32_t kRasterDistantTreeRow = UINT32_MAX - 2u;
@@ -45,6 +48,9 @@ namespace DX12Native
 		std::array<TextureRevision::ViewStamp,kProjectedTextureRoles> revisions{};
 		std::array<TextureRevision::ViewStamp,2> extraRevisions{};
 		uint32_t retiredAppearanceRoles = 0;
+		std::shared_ptr<const PreparedSnowProjection> nativeSnow;
+		std::shared_ptr<SnowProjectionBinding> snowBinding;
+		std::shared_ptr<const void> snowSource;
 	};
 	struct ProjectedInputFrame
 	{
@@ -57,10 +63,12 @@ namespace DX12Native
 			uint64_t bytes = 0, nativeBytes = 0;
 			bool immutable = false;
 			TextureRevision::Stamp contentRevision{};
-			bool uploaded = false;
+			bool uploaded = false, persistentPinned = false;
 		};
 		MaterialFrameContract::RasterIdentityStamp stamp{};
 		std::unique_ptr<WrappedResource> records;
+		std::vector<std::shared_ptr<const PreparedSnowProjection>> snowSources;
+		winrt::com_ptr<ID3D12Resource> snowRecordStorage, snowPatchUpload;
 		std::vector<Texture> textures;
 		std::vector<uint32_t> instances, rasterDraws;
 		std::vector<uint32_t> residentRoleMasks; // transfer availability, not pixel evaluation
@@ -77,6 +85,20 @@ namespace DX12Native
 			return stamp == requested && rowCount && records && records->resource && readyFence &&
 				MaterialFrameContract::ValidProducerSignal(readyValue, readyFence->GetCompletedValue());
 		}
+	};
+
+	// Native immutable coverage publication. Geometry retains this independently
+	// of frame slots, D3D11 views, cache eviction, and acceleration rebuilds.
+	struct PreparedSnowProjection
+	{
+		winrt::com_ptr<ID3D12Resource> records;
+		std::array<ProjectedInputFrame::Texture, kProjectedTextureRoles> textures;
+		uint32_t row=0, samplerModes=0;
+	};
+	struct SnowProjectionBinding
+	{
+		std::shared_ptr<const void> source;
+		std::shared_ptr<const PreparedSnowProjection> publication;
 	};
 
 	// Recreate typed views; never copy from a shader-visible descriptor heap.
@@ -287,6 +309,12 @@ namespace DX12Native
 			if (!inserted) return known->second;
 			if (frame.textures.size() >= kProjectedTextureCapacity) return UINT32_MAX;
 			const auto publish = [&](ProjectedInputFrame::Texture entry) {
+				for (uint32_t i=0; i<frame.textures.size(); ++i)
+					if (frame.textures[i].resource.get()==entry.resource.get()) {
+						frame.allocationBytes-=entry.bytes;
+						known->second=i;
+						return i;
+					}
 				const auto index = static_cast<uint32_t>(frame.textures.size());
 				frame.textures.push_back(std::move(entry));
 				known->second = index;
@@ -373,7 +401,7 @@ namespace DX12Native
 				return UINT32_MAX;
 			ProjectedInputFrame::Texture entry;
 			const auto old = std::ranges::find_if(reusable, [view,contentRevision](const auto& item) {
-				return item.source.get()==view && item.resource && (item.immutable || item.bridge ||
+				return !item.persistentPinned && item.source.get()==view && item.resource && (item.immutable || item.bridge ||
 					(contentRevision && item.contentRevision==contentRevision));
 			});
 			// Immutable resident hits bypass transfer limits; mutable resources
@@ -475,7 +503,7 @@ namespace DX12Native
 		{
 			current.reset();
 			if (!GraphicsBackend::CheckNativeDeviceHealth(backend.d3d12Device.get(), backend.d3d11Device.get())) return;
-			if (draws.empty() || draws.size() > kMaxProjectedDraws || !stamp.scope)
+			if (draws.empty() || draws.size() > kMaxPublishedProjectionRows || !stamp.scope)
 				return;
 			std::shared_ptr<ProjectedInputFrame> pending;
 			bool submitted = false, transferSubmitted = false;
@@ -515,10 +543,11 @@ namespace DX12Native
 				}
 				// Reuse the small record image; imported textures are immutable for a
 				// published frame and released only after its fence and borrowers retire.
-				if (!*free) {
+				const auto recordHeight=std::max<uint32_t>(kMaxProjectedDraws,static_cast<uint32_t>(draws.size()));
+				if (!*free || (*free)->records->resource->GetDesc().Height<recordHeight) {
 					D3D12_RESOURCE_DESC desc{};
 					desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-					desc.Width = kProjectedRecordColumns; desc.Height = kMaxProjectedDraws;
+					desc.Width = kProjectedRecordColumns; desc.Height = recordHeight;
 					desc.DepthOrArraySize = 1; desc.MipLevels = 1;
 					desc.Format = DXGI_FORMAT_R32G32B32A32_UINT; desc.SampleDesc = { 1, 0 };
 					desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -526,7 +555,7 @@ namespace DX12Native
 					if (!bytes) return;
 					auto replacement = std::make_shared<ProjectedInputFrame>();
 					D3D11_TEXTURE2D_DESC shared{};
-					shared.Width = kProjectedRecordColumns; shared.Height = kMaxProjectedDraws;
+					shared.Width = kProjectedRecordColumns; shared.Height = recordHeight;
 					shared.MipLevels = shared.ArraySize = 1; shared.Format = desc.Format;
 					shared.SampleDesc = { 1, 0 }; shared.Usage = D3D11_USAGE_DEFAULT;
 					shared.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
@@ -535,6 +564,9 @@ namespace DX12Native
 					*free = std::move(replacement);
 				}
 				pending = *free;
+				pending->snowSources.clear();
+				pending->snowRecordStorage=nullptr;
+				pending->snowPatchUpload=nullptr;
 				TrimCache(stamp.frame,draws);
 				std::erase_if(failedDescriptors, [&](const auto& entry) {
 					return MaterialFrameContract::ProjectionRetryDue(stamp.frame, entry.second, kFailureCooldown);
@@ -580,7 +612,21 @@ namespace DX12Native
 						pending->rasterAliases.emplace_back(alias, constants.metadata[2]);
 					for (size_t i = 0; i < draw.views.size(); ++i) {
 						submitted = true;
-						constants.textures[i] = ImportTexture(*pending, reusable, draw.views[i].get(),draw.revisions[i]);
+						if (draw.nativeSnow) {
+							const auto& texture=draw.nativeSnow->textures[i];
+							constants.textures[i]=UINT32_MAX;
+							if (texture.resource) {
+								const auto found=std::ranges::find_if(pending->textures,[&](const auto& other) {
+									return other.resource.get()==texture.resource.get();
+								});
+								if (found!=pending->textures.end()) constants.textures[i]=uint32_t(found-pending->textures.begin());
+								else if (pending->textures.size()<kProjectedTextureCapacity) {
+									constants.textures[i]=uint32_t(pending->textures.size());
+									pending->textures.push_back(texture);
+									pending->allocationBytes+=texture.bytes;
+								}
+							}
+						} else constants.textures[i] = ImportTexture(*pending, reusable, draw.views[i].get(),draw.revisions[i]);
 						if (draw.views[i] && constants.textures[i] == UINT32_MAX) ++pending->missingTextures;
 					}
 					constants.extras={UINT32_MAX,UINT32_MAX,draw.extraSamplerModes,0u};
@@ -612,6 +658,7 @@ namespace DX12Native
 				context->CSSetShader(packShader.get(), nullptr, 0);
 				context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 				for (size_t i = 0; i < draws.size(); ++i) {
+					if (draws[i].nativeSnow) continue;
 					context->UpdateSubresource(packConstants.get(), 0, nullptr, &records[i], 0, 0);
 					auto* parameters = packConstants.get();
 					context->CSSetConstantBuffers(0, 1, &parameters);
@@ -625,6 +672,94 @@ namespace DX12Native
 				ID3D11ShaderResourceView* oldReads[]{ previousReads[0].get(), previousReads[1].get() };
 				context->CSSetShaderResources(0, 2, oldReads);
 				context->CSSetShader(previousShader.get(), nullptr, 0);
+				// Retained rows are copied and rebound entirely on DX12. Only
+				// newly observed source constants go through the engine bridge.
+				auto* device=owner.d3d12Device.get();
+				auto* commands=pending->transferCommands.get();
+				std::vector<std::pair<size_t,std::shared_ptr<PreparedSnowProjection>>> acquiredSnow;
+				const bool hasResidentSnow=std::ranges::any_of(draws,[](const auto& draw){return bool(draw.nativeSnow);});
+				auto* recordResource=pending->records->resource.get();
+				if (hasResidentSnow) {
+					const CD3DX12_HEAP_PROPERTIES uploadHeap(D3D12_HEAP_TYPE_UPLOAD);
+					const auto uploadDesc=CD3DX12_RESOURCE_DESC::Buffer(uint64_t(draws.size())*D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+					DX::ThrowIfFailed(device->CreateCommittedResource(&uploadHeap,D3D12_HEAP_FLAG_NONE,&uploadDesc,
+						D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(pending->snowPatchUpload.put())));
+					void* mapped=nullptr;
+					const D3D12_RANGE noRead{0,0};
+					DX::ThrowIfFailed(pending->snowPatchUpload->Map(0,&noRead,&mapped));
+					auto* bytes=static_cast<uint8_t*>(mapped);
+					for (size_t i=0;i<draws.size();++i) if (draws[i].nativeSnow) {
+						auto* row=bytes+i*D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+						std::copy_n(reinterpret_cast<const uint8_t*>(records[i].metadata.data()),16,row);
+						std::copy_n(reinterpret_cast<const uint8_t*>(records[i].textures.data()),16,row+7u*16u);
+					}
+					pending->snowPatchUpload->Unmap(0,nullptr);
+					auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(recordResource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+					commands->ResourceBarrier(1,&barrier);
+					for (uint32_t i=0;i<draws.size();++i) if (const auto& snow=draws[i].nativeSnow) {
+						pending->snowSources.push_back(snow);
+						auto sourceBarrier=CD3DX12_RESOURCE_BARRIER::Transition(snow->records.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+						commands->ResourceBarrier(1,&sourceBarrier);
+						const CD3DX12_TEXTURE_COPY_LOCATION source(snow->records.get(),0u),target(recordResource,0u);
+						const D3D12_BOX constantsBox{1u,snow->row,0u,7u,snow->row+1u,1u};
+						commands->CopyTextureRegion(&target,1u,i,0u,&source,&constantsBox);
+						std::swap(sourceBarrier.Transition.StateBefore,sourceBarrier.Transition.StateAfter);
+						commands->ResourceBarrier(1,&sourceBarrier);
+						D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+						footprint.Offset=uint64_t(i)*D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+						footprint.Footprint={DXGI_FORMAT_R32G32B32A32_UINT,kProjectedRecordColumns,1u,1u,D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+						const CD3DX12_TEXTURE_COPY_LOCATION patch(pending->snowPatchUpload.get(),footprint);
+						const D3D12_BOX metadataBox{0u,0u,0u,1u,1u,1u}, texturesBox{7u,0u,0u,8u,1u,1u};
+						commands->CopyTextureRegion(&target,0u,i,0u,&patch,&metadataBox);
+						commands->CopyTextureRegion(&target,7u,i,0u,&patch,&texturesBox);
+					}
+					std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
+					commands->ResourceBarrier(1,&barrier);
+				}
+				// Acquire complete native coverage once. The new storage is
+				// separate from the recycled projection frame texture.
+				for (size_t i=0;i<draws.size();++i) {
+					const auto& draw=draws[i];
+					if (!draw.snowBinding || !draw.snowSource || draw.nativeSnow ||
+						records[i].textures[3]==UINT32_MAX) continue;
+					bool complete=true;
+					for (size_t role=0;role<draw.views.size();++role)
+						if (draw.views[role] && records[i].textures[role]==UINT32_MAX) complete=false;
+					if (!complete) continue;
+					auto snow=std::make_shared<PreparedSnowProjection>();
+					snow->row=uint32_t(acquiredSnow.size()); snow->samplerModes=draw.samplerModes;
+					for (size_t role=0;role<draw.views.size();++role) {
+						const auto index=records[i].textures[role];
+						if (index==UINT32_MAX) continue;
+						auto& texture=pending->textures[index];
+						texture.persistentPinned=true;
+						snow->textures[role]=texture;
+						auto& native=snow->textures[role];
+						native.source=nullptr; native.bridge.reset(); native.uploaded=false; native.bytes=native.nativeBytes;
+					}
+					acquiredSnow.emplace_back(i,std::move(snow));
+				}
+				if (!acquiredSnow.empty()) {
+					const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
+					const auto desc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_UINT,kProjectedRecordColumns,uint32_t(acquiredSnow.size()),1,1);
+					if (!Allocation(desc) || FAILED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+						D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(pending->snowRecordStorage.put())))) acquiredSnow.clear();
+					else {
+						auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(recordResource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+						commands->ResourceBarrier(1,&barrier);
+						const CD3DX12_TEXTURE_COPY_LOCATION source(recordResource,0u),target(pending->snowRecordStorage.get(),0u);
+						for (auto& [index,snow]:acquiredSnow) {
+							const auto row=uint32_t(index);
+							const D3D12_BOX box{0u,row,0u,kProjectedRecordColumns,row+1u,1u};
+							commands->CopyTextureRegion(&target,0u,snow->row,0u,&source,&box);
+							snow->records=pending->snowRecordStorage;
+						}
+						const D3D12_RESOURCE_BARRIER finish[]{
+							CD3DX12_RESOURCE_BARRIER::Transition(recordResource,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),
+							CD3DX12_RESOURCE_BARRIER::Transition(pending->snowRecordStorage.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)};
+						commands->ResourceBarrier(UINT(std::size(finish)),finish);
+					}
+				}
 				pending->rowCount = static_cast<uint32_t>(draws.size());
 				submitted = true;
 				const auto value = producer.Next();
@@ -632,7 +767,7 @@ namespace DX12Native
 				pending->readyValue = value;
 				context->Flush();
 				DX::ThrowIfFailed(pending->transferCommands->Close());
-				if (transferred) {
+				if (transferred || hasResidentSnow || !acquiredSnow.empty()) {
 					DX::ThrowIfFailed(owner.commandQueue->Wait(producer.fence12.get(), value));
 					pending->readyFence = transferFence;
 					pending->readyValue = UINT64_MAX;
@@ -642,6 +777,13 @@ namespace DX12Native
 					const auto complete = ++transferValue;
 					DX::ThrowIfFailed(owner.commandQueue->Signal(transferFence.get(), complete));
 					pending->readyValue = complete;
+				}
+				// Installation occurs only after ordered DX12 submission and a
+				// successful fence signal. No partial mask replaces a binding.
+				for (auto& [index,snow]:acquiredSnow) {
+					const auto& draw=draws[index];
+					draw.snowBinding->source=draw.snowSource;
+					draw.snowBinding->publication=std::move(snow);
 				}
 				current = pending;
 				// All subsequent consumers use this same ordered DX12 queue.

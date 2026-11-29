@@ -19,6 +19,7 @@ namespace NativePBR { struct MaterialCatalogSnapshot; }
 
 namespace DX12Native
 {
+	struct SnowProjectionBinding;
 	struct BottomLevel
 	{
 		std::shared_ptr<const DX12::Shape> shape;
@@ -155,6 +156,7 @@ namespace DX12Native
 			std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
 			std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> ordinaryCatalog;
 			bool ordinaryEligible = false;
+			std::unordered_map<uint32_t, std::shared_ptr<SnowProjectionBinding>> snowProjections;
 		};
 
 		const GeometryMaterialBinding* FindGeometryMaterial(const RE::BSGeometry& geometry) const
@@ -167,9 +169,6 @@ namespace DX12Native
 		{
 			if (auto it = geometryMaterials.find(&geometry); it != geometryMaterials.end())
 				return &it->second;
-			// Do not evict a live publication to admit another geometry.
-			// At capacity the original observation can still serve this frame.
-			if (geometryMaterials.size() >= kGeometryMaterialCapacity) return nullptr;
 			auto& entry = geometryMaterials.try_emplace(&geometry).first->second;
 			entry.geometry = RE::NiPointer<RE::BSGeometry>{&geometry};
 			return &entry;
@@ -183,7 +182,6 @@ namespace DX12Native
 		bool WholeCellBudgetDeferred(uint64_t revision) const;
 
 	private:
-		static constexpr size_t kGeometryMaterialCapacity = 8192;
 		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
 		struct State;
 		void RequestImpl(std::shared_ptr<const DX12::Grid> a_grid, bool staged);
