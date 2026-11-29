@@ -564,6 +564,18 @@ TEST_CASE("Actor capture cadence and asynchronous pose age are independent", "[d
     CHECK(ActorPoseAgeAllowed(0, UINT32_MAX, 1));
 }
 
+namespace
+{
+	void ExhaustAcquisitionRoutes(DX12Native::Acquisition::Coordinator& coordinator, const DX12Native::Acquisition::Ticket& ticket, bool additional = false)
+	{
+		using DX12Native::Acquisition::Route;
+		REQUIRE(coordinator.Exhaust(ticket, Route::Prepared));
+		REQUIRE(coordinator.Exhaust(ticket, Route::SharedCache));
+		REQUIRE(coordinator.Exhaust(ticket, Route::EngineMetadata));
+		if (additional) REQUIRE(coordinator.Exhaust(ticket, Route::NaturalDraw));
+	}
+}
+
 TEST_CASE("Native acquisition deduplicates pending dependencies and bounds retries", "[dx12][acquisition]")
 {
 	using namespace DX12Native::Acquisition;
@@ -572,6 +584,7 @@ TEST_CASE("Native acquisition deduplicates pending dependencies and bounds retri
 	const auto first = coordinator.Submit(request);
 	REQUIRE(first.admitted);
 	REQUIRE(coordinator.Begin(first.ticket));
+	ExhaustAcquisitionRoutes(coordinator, first.ticket);
 	REQUIRE(coordinator.Await(first.ticket, Route::NaturalDraw));
 	request.consumers = 2;
 	for (uint32_t frame = 0; frame < 600; ++frame) {
@@ -610,6 +623,7 @@ TEST_CASE("Native acquisition draw authorization is independent and disabled by 
 	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 0, 0};
 	const auto first = coordinator.Submit(request);
 	REQUIRE(coordinator.Begin(first.ticket));
+	ExhaustAcquisitionRoutes(coordinator, first.ticket, true);
 	REQUIRE(coordinator.Await(first.ticket, Route::AdditionalDraw));
 	CHECK_FALSE(coordinator.ClaimAdditionalDraw(first.ticket, 1, false));
 	CHECK_FALSE(coordinator.ClaimAdditionalDraw(first.ticket, 1, true));
@@ -619,6 +633,7 @@ TEST_CASE("Native acquisition draw authorization is independent and disabled by 
 	request.key.property = 5;
 	const auto second = coordinator.Submit(request);
 	REQUIRE(coordinator.Begin(second.ticket));
+	ExhaustAcquisitionRoutes(coordinator, second.ticket, true);
 	REQUIRE(coordinator.Await(second.ticket, Route::AdditionalDraw));
 	CHECK_FALSE(coordinator.ClaimAdditionalDraw(second.ticket, 2, true));
 	REQUIRE(coordinator.FinishAdditionalDraw(first.ticket));
@@ -628,7 +643,112 @@ TEST_CASE("Native acquisition draw authorization is independent and disabled by 
 	request.key.property = 6;
 	const auto third = coordinator.Submit(request);
 	REQUIRE(coordinator.Begin(third.ticket));
+	ExhaustAcquisitionRoutes(coordinator, third.ticket, true);
 	REQUIRE(coordinator.Await(third.ticket, Route::AdditionalDraw));
 	CHECK_FALSE(coordinator.ClaimAdditionalDraw(third.ticket, 3, true));
 	CHECK(coordinator.GetCounters().drawAuthorizations == 2);
+}
+
+TEST_CASE("Acquisition publication checks expanded requirements and scope atomically", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 0, 1};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	request.consumers = 2;
+	request.requirements = 3;
+	CHECK_FALSE(coordinator.Submit(request).admitted);
+	CHECK(coordinator.Read(first.ticket).requested == 3);
+	const auto partial = coordinator.Publish(first.ticket, 1, 0, std::make_shared<const int>(7));
+	CHECK(partial.state == State::Updated);
+	CHECK(partial.Pending() == 2);
+	CHECK(coordinator.Drain(1, 4).size() == 1);
+	const auto retry = coordinator.Retry(first.ticket);
+	REQUIRE(retry.admitted);
+	CHECK(retry.subscription == first.subscription);
+	CHECK(retry.ticket.serial != first.ticket.serial);
+	REQUIRE(coordinator.Begin(retry.ticket));
+	CHECK_FALSE(coordinator.Publish(first.ticket, 3, 0, std::make_shared<const int>(8)).ticket);
+	CHECK_FALSE(coordinator.Publish(retry.ticket, 2, 0, std::make_shared<const int>(8)).ticket);
+	const auto ready = coordinator.Publish(retry.ticket, 3, 0, std::make_shared<const int>(9));
+	CHECK(ready.state == State::Ready);
+	CHECK(coordinator.ReadPublication(retry.ticket).data);
+	CHECK_FALSE(coordinator.Retire(retry.ticket, true));
+	CHECK(coordinator.Drain(1, 4).size() == 1);
+	const auto events = coordinator.Drain(2, 4);
+	REQUIRE(events.size() == 1);
+	CHECK(events.front().status.ticket.serial == retry.ticket.serial);
+	CHECK(events.front().status.acquired == 3);
+	CHECK_FALSE(coordinator.Retire(retry.ticket, false));
+	CHECK(coordinator.Retire(retry.ticket, true));
+	CHECK_FALSE(coordinator.ReadPublication(retry.ticket).data);
+	const auto again = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(again.ticket));
+	coordinator.Reset();
+	CHECK_FALSE(coordinator.Publish(again.ticket, 3, 0, std::make_shared<const int>(10)).ticket);
+	CHECK_FALSE(coordinator.ReadPublication(again.ticket).data);
+	const auto invalidated = coordinator.Drain(2, 4);
+	REQUIRE(invalidated.size() == 1);
+	CHECK(invalidated.front().status.state == State::Invalidated);
+}
+
+TEST_CASE("Acquisition capacity recovers after cancellation delivery", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 1, 1, Dependency::Placement, 1}, 1, 0, 0};
+	const auto first = coordinator.Submit(request);
+	for (size_t i = 2; i <= Coordinator::kCapacity; ++i) {
+		request.key.identity = i;
+		REQUIRE(coordinator.Submit(request).admitted);
+	}
+	++request.key.identity;
+	const auto denied = coordinator.Submit(request);
+	CHECK_FALSE(denied.admitted);
+	REQUIRE(coordinator.Cancel(first.ticket));
+	CHECK_FALSE(coordinator.Retire(first.ticket, false));
+	const auto cancelled = coordinator.Drain(1, 1);
+	REQUIRE(cancelled.size() == 1);
+	CHECK(cancelled.front().status.state == State::Cancelled);
+	REQUIRE(coordinator.Retire(first.ticket, false));
+	CHECK(coordinator.AdmissionGeneration() != denied.admissionGeneration);
+	CHECK(coordinator.Submit(request).admitted);
+}
+
+TEST_CASE("Natural acquisition is single-claim across concurrent observers", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Placement, 4}, 1, 0, 0};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	CHECK_FALSE(coordinator.Await(first.ticket, Route::NaturalDraw));
+	ExhaustAcquisitionRoutes(coordinator, first.ticket);
+	REQUIRE(coordinator.Await(first.ticket, Route::NaturalDraw));
+	std::atomic<int> claims{0};
+	{
+		std::jthread a([&]{ if (coordinator.ClaimNaturalDraw(request.key)) ++claims; });
+		std::jthread b([&]{ if (coordinator.ClaimNaturalDraw(request.key)) ++claims; });
+	}
+	CHECK(claims.load() == 1);
+	CHECK_FALSE(coordinator.ClaimNaturalDraw(request.key));
+	CHECK(coordinator.GetCounters().disarmed == 1);
+}
+
+TEST_CASE("Cancellation invalidates an outstanding draw reservation", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 0, 0};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	ExhaustAcquisitionRoutes(coordinator, first.ticket, true);
+	REQUIRE(coordinator.Await(first.ticket, Route::AdditionalDraw));
+	REQUIRE(coordinator.ConfigureDrawPolicy({1, 1, 2, 1, false, true}));
+	REQUIRE(coordinator.ClaimAdditionalDraw(first.ticket, 1, true));
+	REQUIRE(coordinator.Cancel(first.ticket));
+	CHECK(coordinator.GetCounters().outstandingDraws == 0);
+	CHECK_FALSE(coordinator.FinishAdditionalDraw(first.ticket));
+	CHECK_FALSE(coordinator.Complete(first.ticket, State::Ready).ticket);
 }

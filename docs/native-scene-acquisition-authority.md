@@ -67,3 +67,49 @@ outstanding draw limits. These are source-level tests; they require CI or a loca
 build to execute. Runtime Tracy evidence, original/extra draw counts, pending
 age, producer notifications, actual consumer migration, scheduler wiring,
 thread audit and cross-frame acquisition suppression are outstanding.
+
+## A01–A09 lifecycle checkpoint
+
+The coordinator now offers a transaction-owned immutable publication slot.
+Publish validates the active ticket and cumulative acquired/unsupported masks
+under the same lock as installation and completion. The producer must not
+independently install an authoritative payload; Worker B must integrate the
+slot and source-owner invalidation events. The API cannot prove semantic validity
+of type-erased payloads or revoke a copy already retained by a consumer.
+Consumer authority must revalidate identity/revision at consumption boundaries.
+
+Subscriptions are distinct from attempt serials. Latest permission events
+coalesce per subscription and are drained in bounded batches by consumer bit.
+Cancellation and invalidation survive reset until drained. Admission generation
+allows blocked callers to defer retry until capacity changes. Terminal retirement
+requires delivered events plus source-owner confirmation of durable positive or
+negative cache ownership (except cancellation). There is not yet an integrated
+durable negative-result cache or Worker C scheduler wake/drain consumer.
+
+Requested/acquired/unsupported masks are separate; partial completion cannot
+mark unresolved properties ready. A newly merged requirement is visible to the
+producer through Read. Cumulative payloads preserve previously acquired bits.
+An indexed natural-draw claim has an atomic negative fast path and locked exact
+claim on possible matches. No production hook uses it yet because source IDs and
+revision coverage from Worker B are not present. Route exhaustion is recorded
+in order by the producer, not inferred from mere pending state. Cancellation
+and invalidation release outstanding draw reservations. No draw executor exists;
+both production budgets remain zero. A future executor still needs RAII and
+quiescence semantics; policy-only test authorization is not execution.
+
+Executable change: the existing original geometry callback now shares one
+stack-only owner observation between mover detection and raster metadata,
+including negative results. Added actual opaque draw-hook and material/ancestry
+counts. No cross-frame cache based on engine pointers is introduced.
+Geometry revision is insufficient to certify raster material source freshness;
+TXST provenance revision does not cover all live property mutations.
+ObserveRasterMaterial still executes before the old snapshot cache comparison.
+
+Explicit-call source inspection: DX12Resources.cpp, DX12NativeCharacterCasters.h,
+DX12NativeScreenProbe.h, DX12ProjectedInputs.h, DX12NativeEnvironment.cpp,
+NativeCubemaps.cpp, Hooks.cpp and State.cpp were inspected for direct render/draw
+and replay calls. No engine geometry replay was found in the listed native
+capture/transfer/scene files; NativeCubemaps invokes a native water SSR Draw.
+This limited search does not certify all transitive engine calls or detours.
+Original draw count is scoped to StampFullNativeIndexedDraw, not global Skyrim.
+No ABI, gates, FG or snow changes. New tests added, execution pending.

@@ -47,6 +47,16 @@ struct DX12NativeScene final : OverlayFeature
 	{
 		return acquisition.Read(ticket);
 	}
+	std::vector<DX12Native::Acquisition::Event> DrainAcquisitionEvents(uint64_t consumer, size_t limit)
+	{
+		return acquisition.Drain(consumer, limit);
+	}
+	uint64_t AcquisitionEventGeneration() const { return acquisition.EventGeneration(); }
+	uint64_t AcquisitionAdmissionGeneration() const { return acquisition.AdmissionGeneration(); }
+	DX12Native::Acquisition::Publication ReadAcquisitionPublication(const DX12Native::Acquisition::Ticket& ticket) const
+	{
+		return acquisition.ReadPublication(ticket);
+	}
 	void DrawSettings() override;
 	void DrawDevSettings();
 	void DrawLightConsolidationSettings();
@@ -210,6 +220,7 @@ private:
 		std::vector<std::shared_ptr<const DX12::PreparedMaterialSource>> materialSources;
 		std::unordered_map<uint32_t,uint32_t> incompatibleIceRows;
 		uint32_t materialSnapshotHits = 0, materialSnapshotMisses = 0;
+		uint32_t originalDrawCalls = 0, expensiveMaterialObservations = 0, ownerQueries = 0, ownerReuses = 0;
 		uint32_t staticOwnerBypasses = 0;
 		uint32_t activeGeometry = 0, activeMaterial = 0, nextRasterDraw = 0;
 		uint32_t activeSceneInstance = 0, activePrimitiveCount = 0;
@@ -277,7 +288,10 @@ private:
 	std::string materialDiscoveryExportStatus;
 	void ObserveMaterialDiscovery(const std::shared_ptr<const DX12::PreparedMaterialSource>& source, uint32_t pixel, uint32_t vertex, bool opaqueDraw);
 	void DrawMaterialDiscovery();
-	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry);
+	// Stack-only witness, never a cross-frame identity or async input.
+	struct DrawOwnerObservation { bool queried = false, read = false; const RE::TESObjectREFR* owner = nullptr; };
+	const RE::TESObjectREFR* ObserveDrawOwner(RE::BSGeometry& geometry, DrawOwnerObservation& observation);
+	std::shared_ptr<const DX12::PreparedMaterialSource> ObserveRasterMaterial(RE::BSGeometry& geometry, DrawOwnerObservation& owner);
 	NativePBR::RawInputCapture rawInputCapture;
 	std::unique_ptr<DX12Native::DirectLightingTrace> fullNativeDirect;
 	void DispatchFullNativeIndirect();

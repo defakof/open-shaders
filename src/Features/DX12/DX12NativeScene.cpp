@@ -1400,26 +1400,27 @@ void DX12NativeScene::InvalidateNativeInputVisibility()
 	}
 }
 
-std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRasterMaterial(RE::BSGeometry& geometry)
+const RE::TESObjectREFR* DX12NativeScene::ObserveDrawOwner(RE::BSGeometry& geometry, DrawOwnerObservation& observation)
+{
+	if (!observation.queried) {
+		CS_DRAW_ZONE("DX12::Acquisition::DrawOwner");
+		observation.owner = Util::FindSceneOwner(&geometry, false, &observation.read);
+		observation.queried = true;
+		++fullNativeRasterDraws.ownerQueries;
+	} else ++fullNativeRasterDraws.ownerReuses;
+	return observation.owner;
+}
+
+std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRasterMaterial(RE::BSGeometry& geometry, DrawOwnerObservation& ownerObservation)
 {
 	CS_DRAW_ZONE("DX12::RasterInputs::MaterialSnapshot");
+	++fullNativeRasterDraws.expensiveMaterialObservations;
 	const auto& runtime = geometry.GetGeometryRuntimeData();
 	const auto* base = runtime.shaderProperty.get();
 	DX12::PreparedMaterialSource scalars;
 	uintptr_t materialIdentity = 0;
 	std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
-	// The same original draw may need ownership for both the projected material
-	// override and procedural placement. Acquire once, including negative results.
-	bool ownerQueried = false, ancestryRead = false;
-	const RE::TESObjectREFR* sceneOwner = nullptr;
-	const auto getOwner = [&]() {
-		if (!ownerQueried) {
-			CS_DRAW_ZONE("DX12::Acquisition::MaterialOwner");
-			sceneOwner = Util::FindSceneOwner(&geometry, false, &ancestryRead);
-			ownerQueried = true;
-		}
-		return sceneOwner;
-	};
+	const auto getOwner = [&]() { return ObserveDrawOwner(geometry, ownerObservation); };
 	if (base && NativePBR::HasGrassMaterialSource(*base)) {
 		const auto source=NativePBR::ReadGrassMaterialSource(*base);
 		if (source && base->material && base->material->GetType()==RE::BSShaderMaterial::Type::kLighting) {
@@ -1444,7 +1445,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
 		if (property->flags.any(Flag::kProjectedUV) && property->flags.any(Flag::kVertexLighting)) {
 			const auto* reference = getOwner();
-			if (ancestryRead && reference && reference->data.objectReference &&
+			if (ownerObservation.read && reference && reference->data.objectReference &&
 				reference->data.objectReference->formType==RE::FormType::Static) {
 				const auto* stat=static_cast<const RE::TESObjectSTAT*>(reference->data.objectReference);
 				const auto* mato=stat->data.materialObj;
@@ -1564,7 +1565,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	const bool projected=(scalars.observedShaderFlags & static_cast<uint64_t>(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV))!=0u;
 	if (classifiedIce || projected || discovery) {
 		const auto* owner = getOwner();
-		const auto* ownerBase = owner && ancestryRead ? owner->data.objectReference : nullptr;
+		const auto* ownerBase = owner && ownerObservation.read ? owner->data.objectReference : nullptr;
 		// Static base placement, not membership in a TLAS, establishes the
 		// stationary coordinate route. Controlled/dynamic/posed shapes are
 		// deliberately reduced-detail until local/rest coordinates exist.
@@ -1604,7 +1605,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		if (discovery) {
 			scalars.discoveryStationaryPlacement=stationary;
 			scalars.discoveryGeometryClass = runtime.skinInstance ? 3u : stationary ? 1u :
-				(owner && ancestryRead ? 2u : 0u);
+				(owner && ownerObservation.read ? 2u : 0u);
 			scalars.discoveryAlphaProperty = bool(runtime.alphaProperty);
 			if (textures) {
 				scalars.discoveryTxstFormID = textures->formID;
@@ -1654,6 +1655,7 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 	}
 	const auto frame = globals::game::graphicsState->GetFrameCount();
 	auto& draws = fullNativeRasterDraws;
+	DrawOwnerObservation ownerObservation;
 	// Only known dynamic non-actor owners are admitted here. Actor attachments
 	// are already captured by the actor path; static geometry must not be duplicated.
 	if (characterCasters && backend) {
@@ -1690,9 +1692,8 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 			if (coveredStatic) ++draws.staticOwnerBypasses;
 			else {
 			CS_DRAW_ZONE("DX12::RigidMover::OwnerLookup");
-			bool ancestryRead = false;
-			const auto* reference = Util::FindSceneOwner(&geometry, false, &ancestryRead);
-			if (ancestryRead && reference && reference->IsDynamicForm() && !reference->IsActor()) {
+			const auto* reference = ObserveDrawOwner(geometry, ownerObservation);
+			if (ownerObservation.read && reference && reference->IsDynamicForm() && !reference->IsActor()) {
 				const auto moverGrid = globals::features::dx12Resources.GetGrid();
 				if (moverGrid && !moverGrid->requested.empty())
 					characterCasters->ObserveRigidMover(*backend, geometry, frame, moverGrid->requested.front().scope, moverGrid->geometryRevision);
@@ -1710,7 +1711,7 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 		// A shared property pointer does not prove identical material inputs:
 		// vertex color participation, placement overrides and live material
 		// revisions can differ. Intern the immutable observed source instead.
-		const auto source = ObserveRasterMaterial(geometry);
+		const auto source = ObserveRasterMaterial(geometry, ownerObservation);
 		if (source) {
 			const auto [entry, inserted] = draws.materialOrdinals.try_emplace(source.get(), uint32_t(draws.materialSources.size()+1));
 			draws.activeMaterial = entry->second;
@@ -2067,6 +2068,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	auto& draws = fullNativeRasterDraws;
 	if (!draws.active || draws.finalized || !state || !globals::game::graphicsState ||
 		draws.stamp.frame != globals::game::graphicsState->GetFrameCount()) return;
+	++draws.originalDrawCalls;
 	auto& data = state->permutationData;
 	data.nativeRasterInstance = data.nativeRasterPrimitiveCount = 0;
 	data.nativeRasterMaterialIndex = UINT32_MAX;
@@ -2782,7 +2784,10 @@ json DX12NativeScene::GetStatus() const
 			{ "boundedRetries", acquired.retries }, { "failures", acquired.failures },
 			{ "armed", acquired.armed }, { "disarmed", acquired.disarmed },
 			{ "drawAuthorizations", acquired.drawAuthorizations }, { "drawDenied", acquired.drawDenied },
-			{ "outstandingDraws", acquired.outstandingDraws }, { "defaultGameplayDrawBudget", 0u } };
+			{ "outstandingDraws", acquired.outstandingDraws }, { "defaultGameplayDrawBudget", 0u },
+			{ "pendingEvents", acquired.pendingEvents }, { "activeRequests", acquired.activeRequests },
+			{ "maxPendingAgeMs", acquired.maxPendingAgeMs }, { "retired", acquired.retired },
+			{ "stalePublications", acquired.stalePublications }, { "coordinatorExecutedDraws", 0u }, { "defaultLoadingDrawBudget", 0u } };
 		const auto world = worldFrame.load(std::memory_order_acquire);
 		status["worldCamera"] = { { "engineFrame", world ? world->engineFrame : 0u },
 			{ "pluginFrame", world ? world->pluginFrame : 0u }, { "identity", world ? world->cameraIdentity : 0u },
@@ -2867,6 +2872,8 @@ json DX12NativeScene::GetStatus() const
 			{ "ambiguousDraws", draws.ambiguous }, { "rejectedDraws", draws.rejected }, { "finalized", draws.finalized },
 			{ "casterLookupHits", draws.matchHits }, { "casterLookupMisses", draws.matchMisses },
 			{ "materialSnapshotHits", draws.materialSnapshotHits }, { "materialSnapshotMisses", draws.materialSnapshotMisses },
+			{ "observedOriginalDrawCalls", draws.originalDrawCalls }, { "expensiveMaterialObservations", draws.expensiveMaterialObservations },
+			{ "ownerQueries", draws.ownerQueries }, { "suppressedOwnerQueries", draws.ownerReuses },
 			{ "staticOwnerBypasses", draws.staticOwnerBypasses },
 			{ "integerIdentity", true }, { "rasterDrawRecords", draws.drawRecords.size() },
 			{ "rawInputPublished", bool(rawInputCapture.GetForFrame(draws.stamp.frame)) },
