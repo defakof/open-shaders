@@ -6,6 +6,7 @@
 #include "Utils/TracyZones.h"
 
 #include "Features/DX12/DX12NativeScene.h"
+#include "Features/LinearLighting.h"
 #include "Features/Upscaling.h"
 #include "Globals.h"
 #include "GpuPass.h"
