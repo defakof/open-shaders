@@ -111,7 +111,7 @@ void DX12NativeScene::DrawDevSettings()
 		};
 		gate("D01: bypass global raster certification", Winner);
 		gate("D02: ignore RT0 write mask", RT0Mask);
-		gate("D11a: admit diagnostic reconstruction history", DiagnosticHistory);
+		ImGui::TextUnformatted("D11a: diagnostic reconstruction history suspended (D14)");
 		const auto mask=requested.load(std::memory_order_relaxed);
 		int view=(mask & TemporalView) ? 2 : (mask & ValidityView) ? 1 : 0;
 		const char* views[]{"Normal rendering", "Native pixel validity", "Temporal material validity changes"};
