@@ -219,7 +219,7 @@ namespace DX12Native::Acquisition
 		// Move resolved results out of the temporary attempt table. Retained
 		// positive/negative results stay revision-bound and cannot be evicted
 		// merely to admit new work. Cancellation needs no retained result.
-		bool Retire(const Ticket& ticket, bool durableResult)
+		bool Retire(const Ticket& ticket, bool durableResult, bool retainResult = true)
 		{
 			auto lock = AcquireLock();
 			auto* e = Find(ticket);
@@ -227,7 +227,7 @@ namespace DX12Native::Acquisition
 				e->drawOutstanding || notifications.contains(e->subscription) ||
 				(e->state != State::Cancelled && !durableResult)) return false;
 			std::shared_ptr<const void> data;
-			if (e->state == State::Cancelled) {
+			if (e->state == State::Cancelled || !retainResult) {
 				data = std::move(e->data);
 				entries.erase(ticket.key);
 			} else {
@@ -294,7 +294,7 @@ namespace DX12Native::Acquisition
 		{
 			auto lock = AcquireLock();
 			auto* e = Find(ticket);
-			if (!e || e->state != State::Preparing || e->drawOutstanding) return false;
+			if (!e || (e->state != State::Preparing && e->state != State::Updated) || e->drawOutstanding) return false;
 			e->state = State::AwaitingResourceCompletion;
 			return true;
 		}

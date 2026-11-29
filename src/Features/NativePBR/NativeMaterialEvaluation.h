@@ -11,6 +11,7 @@
 #include <DirectXTex.h>
 #include "RE/B/BSResourceNiBinaryStream.h"
 #include <directx/d3dx12.h>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -40,6 +41,16 @@ namespace DX12Native
 			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
 		};
 		using TextureCache = std::unordered_map<std::string, std::shared_ptr<const Texture>>;
+
+		struct RasterRecipeSource
+		{
+			std::shared_ptr<const DX12::PreparedMaterialSource> source;
+			uint64_t identity = 0;
+			std::vector<std::optional<NativePBR::Recipe>> recipes;
+		};
+		std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> rasterRecipeCatalog;
+		std::vector<std::shared_ptr<const RasterRecipeSource>> rasterRecipes;
+		uint32_t compiledRasterSources = 0, reusedRasterSources = 0;
 
 		TextureCache textures;
 		std::vector<std::shared_ptr<const Texture>> poolTextures;
@@ -612,9 +623,21 @@ namespace DX12Native
 		// One binding per raster material ordinal, independent of TLAS indexing.
 		static std::shared_ptr<NativeMaterialEvaluation> PrepareRasterBindings(ID3D12Device* device,
 			std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, uint64_t revision,
-			const NativePBR::MaterialCatalogSnapshot* catalog, const NativeMaterialEvaluation* seed,
-			const TextureCache& previous, std::vector<Upload>& uploads)
+			std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalogOwner, const NativeMaterialEvaluation* seed,
+			const TextureCache& previous, std::vector<Upload>& uploads, const NativeMaterialEvaluation* previousRaster = nullptr)
 		{
+			ZoneScopedN("NativePBR::CompileChangedRasterSources");
+			const auto* catalog = catalogOwner.get();
+			static std::atomic<uint64_t> nextIdentity{1};
+			std::vector<std::shared_ptr<const RasterRecipeSource>> compiledRows(materials.size());
+			std::unordered_map<const DX12::PreparedMaterialSource*, std::shared_ptr<const RasterRecipeSource>> retained;
+			std::unordered_multimap<std::string_view, std::shared_ptr<const RasterRecipeSource>> byTexture;
+			if (previousRaster && previousRaster->rasterRecipeCatalog == catalogOwner)
+				for (const auto& row : previousRaster->rasterRecipes) if (row && row->source) {
+					retained.emplace(row->source.get(), row);
+					byTexture.emplace(row->source->texturePaths[0], row);
+				}
+			uint32_t reusedSources = 0;
 			PreparedMaterialFrame prepared;
 			prepared.geometryRevision = revision; // allocator generation for this independent table
 			// Keep invalid backing storage for an empty source table; no source
@@ -633,6 +656,23 @@ namespace DX12Native
 			for (size_t i = 0; i < materials.size(); ++i) {
 				if (!materials[i]) continue;
 				const auto& source = *materials[i];
+				std::shared_ptr<const RasterRecipeSource> cached;
+				if (const auto found = retained.find(materials[i].get()); found != retained.end()) cached = found->second;
+				if (!cached) {
+					const auto range = byTexture.equal_range(source.texturePaths[0]);
+					for (auto row = range.first; row != range.second; ++row)
+						if (*row->second->source == source) { cached = row->second; break; }
+				}
+				std::shared_ptr<RasterRecipeSource> changed;
+				if (cached) { compiledRows[i] = cached; ++reusedSources; }
+				else {
+					changed = std::make_shared<RasterRecipeSource>();
+					changed->source = materials[i];
+					changed->recipes.resize(source.rasterLandscapeLayers == 6u ? 8u : 1u);
+					changed->identity = nextIdentity.fetch_add(8, std::memory_order_relaxed);
+					compiledRows[i] = changed;
+				}
+				const auto sourceIdentity = compiledRows[i]->identity;
 				// Effect uses its draw-local typed transfer evaluator, not a Lighting recipe.
 				if (source.rasterEffect) continue;
 				if (source.rasterLandscapeLayers == 6u && source.clampMode >= 0 && source.clampMode <= 3) {
@@ -644,39 +684,44 @@ namespace DX12Native
 						if (std::isfinite(source.rasterLandscapeSnow[layer]) && source.rasterLandscapeSnow[layer] > 0.0f) row[9] |= 1u << layer;
 						const auto& paths = source.rasterLandscapeTextures[layer];
 						if (paths[0].empty() || paths[1].empty()) continue;
-						NativePBR::MaterialData material;
-						material.nativeIceProfile = catalog && !source.rasterLandscapeEditorIds[layer].empty() ?
-							catalog->FindIceProfile(source.rasterLandscapeEditorIds[layer]) : 0u;
-						// Terrain coordinates are the fixed world landscape, not a mover.
-						material.nativeStationaryIceCoordinates=material.nativeIceProfile>=2u;
-						material.legacyMaterial = true;
-						material.clampMode = uint32_t(source.clampMode);
-						material.uvOffsetScale[0] = material.uvOffsetScale[1] = source.uvTransform;
-						material.texturePaths[0] = paths[0];
-						material.texturePaths[1] = paths[1];
-						// Match the exact seasonal TXST, including borrowed seam layers.
-						// A configured PBR layer must never silently become a legacy layer.
-						const auto* config = catalog && !source.rasterLandscapeEditorIds[layer].empty() ?
-							catalog->FindTextureSet(source.rasterLandscapeEditorIds[layer]) : nullptr;
-						if (config) {
-							material.legacyMaterial = false;
-							material.texturePaths[2] = source.rasterLandscapePbrPaths[layer][0];
-							material.texturePaths[4] = source.rasterLandscapePbrPaths[layer][1];
-							material.roughnessScale = config->roughnessScale;
-							material.displacementScale = config->displacementScale;
-							material.specularLevel = config->specularLevel;
-							material.textureSetParametersResolved = true;
-							material.glint = NativePBR::InterpretGlint(config->glintParameters);
+						if (!cached) {
+							NativePBR::MaterialData material;
+							material.nativeIceProfile = catalog && !source.rasterLandscapeEditorIds[layer].empty() ?
+								catalog->FindIceProfile(source.rasterLandscapeEditorIds[layer]) : 0u;
+							// Terrain coordinates are the fixed world landscape, not a mover.
+							material.nativeStationaryIceCoordinates=material.nativeIceProfile>=2u;
+							material.legacyMaterial = true;
+							material.clampMode = uint32_t(source.clampMode);
+							material.uvOffsetScale[0] = material.uvOffsetScale[1] = source.uvTransform;
+							material.texturePaths[0] = paths[0];
+							material.texturePaths[1] = paths[1];
+							// Match the exact seasonal TXST, including borrowed seam layers.
+							// A configured PBR layer must never silently become a legacy layer.
+							const auto* config = catalog && !source.rasterLandscapeEditorIds[layer].empty() ?
+								catalog->FindTextureSet(source.rasterLandscapeEditorIds[layer]) : nullptr;
+							if (config) {
+								material.legacyMaterial = false;
+								material.texturePaths[2] = source.rasterLandscapePbrPaths[layer][0];
+								material.texturePaths[4] = source.rasterLandscapePbrPaths[layer][1];
+								material.roughnessScale = config->roughnessScale;
+								material.displacementScale = config->displacementScale;
+								material.specularLevel = config->specularLevel;
+								material.textureSetParametersResolved = true;
+								material.glint = NativePBR::InterpretGlint(config->glintParameters);
+							}
+							material.texturePathsComplete = true;
+							const auto identity = (uint64_t(3) << 62) | (sourceIdentity + layer);
+							changed->recipes[layer] = NativePBR::CompileRecipe({identity, 1u, std::move(material)});
 						}
-						material.texturePathsComplete = true;
-						const auto identity = (uint64_t(3) << 62) | (uint64_t(i) * 8u + layer + 1u);
-						auto recipe = NativePBR::CompileRecipe({identity, revision, std::move(material)});
+						const auto& recipe = compiledRows[i]->recipes[layer];
+						if (!recipe) continue;
+						const auto identity = recipe->identity;
 						row[layer] = uint32_t(prepared.bindings.size());
-						prepared.bindings.push_back(NativePBR::PackGpuDrawBinding(identity, revision, UINT32_MAX, 0));
+						prepared.bindings.push_back(NativePBR::PackGpuDrawBinding(identity, recipe->revision, UINT32_MAX, 0));
 						// Terrain uses the raw world-space tangent basis. Do
 						// not interpret vanilla snow/specular markers as PBR lobes.
 						sources.push_back({ 0u, 0u, true, false, false, true });
-						prepared.recipes.push_back(std::move(recipe));
+						prepared.recipes.push_back(*recipe);
 					}
 					continue;
 				}
@@ -684,18 +729,25 @@ namespace DX12Native
 					(source.observedShaderFlags & static_cast<uint64_t>(F::kMenuScreen))) continue;
 				const auto flags = source.authoredShaderFlags.value_or(source.observedShaderFlags);
 				const auto has = [flags](F flag) { return (flags & static_cast<uint64_t>(flag)) != 0; };
-				const auto identity = (uint64_t(1) << 63) | (uint64_t(i) + 1u);
-				auto recipe = CompilePreparedMeshRecipe(source, identity, revision, catalog, source.rasterMaterialObjectEditorId, nullptr, nullptr, true);
+				const auto identity = (uint64_t(1) << 63) | sourceIdentity;
+				if (!cached) changed->recipes[0] = CompilePreparedMeshRecipe(source, identity, 1u, catalog, source.rasterMaterialObjectEditorId, nullptr, nullptr, true);
+				const auto& recipe = compiledRows[i]->recipes[0];
 				if (!recipe) continue;
 				sources[i] = { flags, source.observedShaderFlags, true, source.colorOffset != UINT32_MAX, !source.rasterMaterialObjectEditorId.empty(),
 					source.rasterPbrGrass || has(F::kFace) || has(F::kHairTint) || has(F::kTreeAnim) || has(F::kVertexAlpha) ||
 					(!source.authoredShaderFlags && has(F::kGlowMap)) };
-				prepared.bindings[i] = NativePBR::PackGpuDrawBinding(identity, revision, UINT32_MAX, 0);
-				prepared.recipes.push_back(std::move(*recipe));
+				prepared.bindings[i] = NativePBR::PackGpuDrawBinding(identity, recipe->revision, UINT32_MAX, 0);
+				prepared.recipes.push_back(*recipe);
 			}
 			auto result = PrepareForBindings(device, prepared, sources, previous, uploads, seed, true, true);
 			if (result) {
 				result->rasterSourceCount = uint32_t(materials.size());
+				result->rasterRecipeCatalog = std::move(catalogOwner);
+				result->rasterRecipes = std::move(compiledRows);
+				result->reusedRasterSources = reusedSources;
+				result->compiledRasterSources = uint32_t(materials.size()) - reusedSources;
+				TracyPlot("NativePBR::CompiledRasterSources", int64_t(result->compiledRasterSources));
+				TracyPlot("NativePBR::ReusedRasterSources", int64_t(reusedSources));
 				result->rasterLandscapeRows = Table(device, landscapeRows);
 			}
 			return result;

@@ -1,5 +1,6 @@
 #pragma once
 #include "DX12GpuTimestampPair.h"
+#include "DX12NativeAcquisition.h"
 
 #include "DX12NativeAcceleration.h"
 #include "DX12NativeRasterCapture.h"
@@ -104,8 +105,15 @@ namespace DX12Native
 			std::shared_ptr<const Eval> result;
 			std::vector<Eval::Upload> uploads;
 			std::string failure;
-			std::atomic<bool> finished{false};
+			std::shared_ptr<Acquisition::Coordinator> authority;
+			Acquisition::Ticket ticket;
+			Acquisition::Status completion;
+			~RasterPreparation() { if (authority && ticket) (void)authority->Cancel(ticket); }
 		};
+		static constexpr uint64_t kRasterConsumer = 1ull << 0;
+		static constexpr uint32_t kCpuPrepared = 1u, kGpuResident = 2u;
+		std::shared_ptr<Acquisition::Coordinator> rasterAuthority;
+		uint64_t rasterEventGeneration = 0;
 		std::shared_ptr<RasterPreparation> rasterJob;
 		std::shared_ptr<const Eval> rasterCache;
 		std::shared_ptr<const Eval> unavailableRaster;
@@ -174,7 +182,8 @@ namespace DX12Native
 			uint32_t scope, uint32_t frame, std::span<const Source> sources,
 			std::shared_ptr<const Eval> seed, std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalog)
 		{
-			if (!gate || rasterJob || (lastRasterFailure!=UINT32_MAX && frame-lastRasterFailure<30u)) return;
+			ZoneScopedN("NativePBR::AdmitRasterPreparation");
+			if (!gate || !rasterAuthority || rasterJob || (lastRasterFailure!=UINT32_MAX && frame-lastRasterFailure<30u)) return;
 			// A saturated scheduler is not a missing material revision. Wait for
 			// its coalesced capacity permission before rebuilding the input batch.
 			if (blockedRasterGate.lock()==gate && blockedRasterGeneration==gate->CapacityGeneration()) return;
@@ -228,26 +237,43 @@ namespace DX12Native
 			} else {
 				for (const auto& source:sources) append(source);
 			}
+			static std::atomic<uint64_t> nextBatchIdentity{1};
+			job->authority = rasterAuthority;
+			const auto request = job->authority->Submit({
+				{scope, nextBatchIdentity.fetch_add(1, std::memory_order_relaxed), 1u, Acquisition::Dependency::Material, 0u},
+				kRasterConsumer, 0u, kCpuPrepared | kGpuResident});
+			if (!request.admitted) return;
+			job->ticket = request.ticket;
 			// Even a frame with no acquired material metadata needs an explicit
 			// invalid-material publication, not a failed raster submission.
 			std::weak_ptr<RasterPreparation> weak=job;
 			if (!gate->CompleteReservation(reservation,[weak,device=backend.d3d12Device] {
 				const auto retained=weak.lock();
-				if (!retained) return;
+				if (!retained || !retained->authority->Begin(retained->ticket)) return;
+				ZoneScopedN("NativePBR::PrepareRasterDependencies");
 				try {
 					const Eval::TextureCache empty;
 					const auto& previous=retained->previous ? retained->previous->textures :
 						(retained->seed ? retained->seed->textures : empty);
 					retained->result=Eval::PrepareRasterBindings(device.get(),retained->sources,retained->revision,
-						retained->catalog.get(),retained->seed.get(),previous,retained->uploads);
+						retained->catalog,retained->seed.get(),previous,retained->uploads,retained->previous.get());
 					if (!retained->result) retained->failure="Raster residency budget or recipe preparation unavailable";
 				} catch (const std::exception& e) { retained->failure=e.what(); }
 				catch (...) { retained->failure="Raster material preparation failed"; }
-				retained->finished.store(true,std::memory_order_release);
+				if (retained->result)
+					(void)retained->authority->Publish(retained->ticket, kCpuPrepared, 0u, retained->result);
+				else
+					(void)retained->authority->Publish(retained->ticket, 0u, 0u, {});
 			})) return;
 			reservation=0;
 			rasterJob=std::move(job);
 			lastRasterAttempt=frame;
+		}
+
+		void CancelRasterPreparation()
+		{
+			if (rasterJob && rasterJob->authority) (void)rasterJob->authority->Cancel(rasterJob->ticket);
+			rasterJob.reset();
 		}
 
 		void Initialize(const GraphicsBackend& backend)
@@ -445,7 +471,7 @@ namespace DX12Native
 		{
 			stats={}; failure.clear(); lastFrame=UINT32_MAX; published.reset();
 			transformScene.reset(); transformTable = nullptr; transformCount = 0;
-			rasterJob.reset(); rasterCache.reset(); rasterCatalog.reset(); rasterSources.clear();
+			CancelRasterPreparation(); rasterCache.reset(); rasterCatalog.reset(); rasterSources.clear();
 			unavailableRaster.reset(); unavailableSeed.reset();
 			rasterCacheScope=0; lastRasterFailure=UINT32_MAX; lastRasterAttempt=UINT32_MAX;
 			blockedRasterGate.reset(); blockedRasterGeneration=0;
@@ -533,8 +559,25 @@ namespace DX12Native
 		void Dispatch(const GraphicsBackend& backend,std::shared_ptr<const RasterFrame> raster,
 			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,bool parallaxEnabled=false,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
-			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr)
+			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr,
+			std::shared_ptr<Acquisition::Coordinator> authority=nullptr)
 		{
+			if (rasterAuthority != authority) {
+				CancelRasterPreparation();
+				rasterAuthority = std::move(authority);
+				rasterEventGeneration = 0;
+			}
+			if (rasterAuthority && rasterEventGeneration != rasterAuthority->EventGeneration()) {
+				ZoneScopedN("NativePBR::DeliverAcquisitionPermissions");
+				const auto generation = rasterAuthority->EventGeneration();
+				const auto events = rasterAuthority->Drain(kRasterConsumer, Acquisition::Coordinator::kCapacity);
+				for (const auto& event : events) {
+					if (rasterJob && event.status.ticket.serial == rasterJob->ticket.serial &&
+						event.status.subscription == rasterJob->ticket.serial) rasterJob->completion = event.status;
+					(void)rasterAuthority->Retire(event.status.ticket, true, false);
+				}
+				rasterEventGeneration = generation;
+			}
 			if (!WantsFrame(frame,continuous)) {
 				if (fullResolution && rawInputs && (rawInputs->diagnosticGates & DiagnosticGates::TraceMask))
 					logger::info("[D13] frame={} material dispatch unavailable: submission admission",frame);
@@ -584,10 +627,13 @@ namespace DX12Native
 						failure="Incoherent raster material source rows"; return;
 					}
 					const auto scope=rawInputs->stamp.scope;
-					if (rasterJob && rasterJob->finished.load(std::memory_order_acquire)) {
-						if (rasterJob->scope!=scope || rasterJob->catalog!=catalog) rasterJob.reset();
-						else if (!rasterJob->result) {
-							failure=rasterJob->failure; rasterJob.reset(); lastRasterFailure=frame;
+					if (rasterJob && (rasterJob->scope != scope || rasterJob->catalog != catalog ||
+						rasterJob->completion.state == Acquisition::State::Invalidated ||
+						rasterJob->completion.state == Acquisition::State::Cancelled)) CancelRasterPreparation();
+					if (rasterJob && (rasterJob->completion.state == Acquisition::State::Updated ||
+						rasterJob->completion.state == Acquisition::State::Ready)) {
+						if (!rasterJob->result) {
+							failure=rasterJob->failure; CancelRasterPreparation(); lastRasterFailure=frame;
 						} else preparedJob=rasterJob;
 					}
 					if (preparedJob && rasterCache && rasterCacheScope==scope && rasterCatalog==catalog) {
@@ -621,7 +667,7 @@ namespace DX12Native
 							if (trace) logger::info("[D14] frame={} rejected material generation={} retained={} lostVisibleRows={} age={}",frame,
 								preparedJob->revision,rasterCache->revision,lost,frame-preparedJob->queuedFrame);
 							preparedJob.reset();
-							rasterJob.reset();
+							CancelRasterPreparation();
 							lastRasterFailure=frame;
 						}
 					}
@@ -983,6 +1029,19 @@ namespace DX12Native
 					if(trace) logger::info("[D14] frame={} material generation replaced old={} new={} rows={} recipes={} age={}",frame,
 						rasterCache?rasterCache->revision:0u,pending->rasterEvaluation->revision,preparedJob->sources.size(),
 						pending->rasterEvaluation->residentRecipes,frame-preparedJob->queuedFrame);
+					const auto authority = preparedJob->authority;
+					const auto ticket = preparedJob->ticket;
+					const auto result = pending->rasterEvaluation;
+					const auto completionFence = pending->fence;
+					if (authority->AwaitResource(ticket)) {
+						if (!NotifyOnFence(FencePoint(completionFence.get(), value), [authority, ticket, result, completionFence, value] {
+							ZoneScopedN("NativePBR::RasterResidencyCompletion");
+							if (GpuFenceRetired(completionFence.get(), value))
+								(void)authority->Publish(ticket, kCpuPrepared | kGpuResident, 0u, result);
+							else (void)authority->Cancel(ticket);
+						})) (void)authority->Cancel(ticket);
+					}
+					preparedJob->ticket = {};
 					rasterCache=pending->rasterEvaluation;
 					rasterCatalog=preparedJob->catalog;
 					rasterCacheScope=preparedJob->scope;
@@ -1029,7 +1088,7 @@ namespace DX12Native
 				published.reset();
 				if (submitted && pending) {
 					// Do not record upload commands twice after submission.
-					if (preparedJob && rasterJob==preparedJob) rasterJob.reset();
+					if (preparedJob && rasterJob==preparedJob) CancelRasterPreparation();
 					pending->discard=true;
 					const auto rescue=nextValue+1;
 					if (SUCCEEDED(backend.commandQueue->Signal(fence.get(),rescue))) {

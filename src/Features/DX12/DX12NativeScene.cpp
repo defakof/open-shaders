@@ -828,7 +828,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 			raster.Capture(*backend, Util::GetCurrentSceneDepthSRV(false), &world->camera, frame, motion, world->jitter);
 		}
 		if (!GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(), backend->d3d11Device.get())) return;
-		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame));
+		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame), acquisition);
 	}
 	const auto material = globals::features::nativePBR.Get(frame);
 	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
@@ -1237,7 +1237,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 		draws.stamp.scope = location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
 	if (terrainSnapshotScope!=draws.stamp.scope) {
 		proceduralPlacementWitnesses.clear();
-		acquisition.Reset(draws.stamp.scope);
+		acquisition->Reset(draws.stamp.scope);
 		terrainSnapshotScope=draws.stamp.scope;
 		terrainSnapshotStart=0;
 	}
@@ -2774,7 +2774,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 {
 	if (!loadingResetPending.exchange(false, std::memory_order_acq_rel))
 		return;
-	acquisition.Reset();
+	acquisition->Reset();
 	terrainSnapshotScope = 0;
 	iceClassification.Reset();
 	frameNativeModeID.store(UINT32_MAX, std::memory_order_release);
@@ -2810,7 +2810,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::OnRuntimeDisabled()
 {
-	acquisition.Reset();
+	acquisition->Reset();
 	terrainSnapshotScope = 0;
 	iceClassification.Reset();
 	rawInputCapture.Reset();
@@ -2904,7 +2904,7 @@ json DX12NativeScene::GetStatus() const
 		{ "frameNativeMode", magic_enum::enum_name(GetFrameNativeMode()) },
 		{ "perLightVisibility", false } };
 	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
-		const auto acquired = acquisition.GetCounters();
+		const auto acquired = acquisition->GetCounters();
 		status["nativeAcquisition"] = { { "entries", acquired.entries }, { "admitted", acquired.admitted },
 			{ "deduplicated", acquired.deduplicated }, { "suppressed", acquired.suppressed },
 			{ "capacityRejected", acquired.capacityRejected }, { "retryPermissions", acquired.permissions },

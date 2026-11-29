@@ -44,21 +44,21 @@ struct DX12NativeScene final : OverlayFeature
 	DX12Native::Acquisition::Status RequestAcquisition(const DX12Native::Acquisition::Request& request)
 	{
 		if (!AllowsNativeSceneWork()) return {};
-		return acquisition.Submit(request);
+		return acquisition->Submit(request);
 	}
 	DX12Native::Acquisition::Status ReadAcquisition(const DX12Native::Acquisition::Ticket& ticket) const
 	{
-		return acquisition.Read(ticket);
+		return acquisition->Read(ticket);
 	}
 	std::vector<DX12Native::Acquisition::Event> DrainAcquisitionEvents(uint64_t consumer, size_t limit)
 	{
-		return acquisition.Drain(consumer, limit);
+		return acquisition->Drain(consumer, limit);
 	}
-	uint64_t AcquisitionEventGeneration() const { return acquisition.EventGeneration(); }
-	uint64_t AcquisitionAdmissionGeneration() const { return acquisition.AdmissionGeneration(); }
+	uint64_t AcquisitionEventGeneration() const { return acquisition->EventGeneration(); }
+	uint64_t AcquisitionAdmissionGeneration() const { return acquisition->AdmissionGeneration(); }
 	DX12Native::Acquisition::Publication ReadAcquisitionPublication(const DX12Native::Acquisition::Ticket& ticket) const
 	{
-		return acquisition.ReadPublication(ticket);
+		return acquisition->ReadPublication(ticket);
 	}
 	void DrawSettings() override;
 	void DrawDevSettings();
@@ -157,7 +157,7 @@ private:
 	bool nativeSessionStarted = false;  // Render/main-thread lifecycle.
 	std::atomic<bool> loadingResetPending{ false };
 	void ApplyPendingLoadingReset();
-	DX12Native::Acquisition::Coordinator acquisition{true};
+	std::shared_ptr<DX12Native::Acquisition::Coordinator> acquisition = std::make_shared<DX12Native::Acquisition::Coordinator>(true);
 	std::optional<GraphicsBackend> backend;
 	DX12Native::RasterCapture raster;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
