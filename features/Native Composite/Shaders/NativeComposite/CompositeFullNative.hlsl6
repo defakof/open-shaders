@@ -39,7 +39,30 @@ void main(uint3 id : SV_DispatchThreadID)
     uint ownership = Ownership.Load(pixel * 4u);
     if (DiagnosticView != 0u) {
         float3 c=float3(0.08,0.08,0.08);
-        if ((DiagnosticView & (1u<<17)) != 0u) {
+        const uint materialView = DiagnosticView & (0x3fu<<20u);
+        if (materialView != 0u) {
+            const uint surface=id.y*MaterialPitch+id.x*NativeSurfaceStride;
+            const float4 base=UnpackHalf4(Materials.Load2(surface));
+            const float4 normal=UnpackHalf4(Materials.Load2(surface+8u));
+            const float4 emission=UnpackHalf4(Materials.Load2(surface+24u));
+            // Magenta denotes missing or invalid input, not valid zero radiance.
+            c=float3(1,0,1);
+            if (HasEvaluatedNativeBase(base.a) && all(isfinite(base))) {
+                if ((materialView & (1u<<20)) != 0u) c=max(base.rgb,0.0);
+                else if ((materialView & (1u<<21)) != 0u && all(isfinite(normal.xyz)) && dot(normal.xyz,normal.xyz)>1e-8)
+                    c=normalize(normal.xyz)*0.5+0.5;
+                else if ((materialView & (1u<<22)) != 0u && isfinite(normal.w)) c=saturate(normal.w).xxx;
+                else if ((materialView & (1u<<23)) != 0u && isfinite(emission.a)) c=saturate(emission.a).xxx;
+                else if ((materialView & ((1u<<24)|(1u<<25))) != 0u) {
+                    const bool direct=(materialView & (1u<<24))!=0u;
+                    const uint contribution=direct ? ContributionDirectDiffuse : ContributionIndirectDiffuse;
+                    const uint offset=pixel*6u*NativeOpaqueRadianceStride+(direct ? 0u : 24u);
+                    const float4 signal=UnpackHalf4(Signals.Load2(offset));
+                    if ((Available & contribution)!=0u && all(isfinite(signal)) && signal.a==float(contribution))
+                        c=max(signal.rgb,0.0);
+                }
+            }
+        } else if ((DiagnosticView & (1u<<17)) != 0u) {
             uint change=(ownership>>24)&3u;
             c=change==1u ? float3(1,0,0) : change==2u ? float3(0,1,0) :
                 change==3u ? float3(0.04,0.12,0.8) : float3(0.12,0.12,0.12);
