@@ -20,6 +20,7 @@
 #include <cmath>
 #include <mutex>
 #include <list>
+#include <iterator>
 #include <unordered_map>
 #include <vector>
 
@@ -134,6 +135,7 @@ namespace NativePBR
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+		using TextureRetirementOrder = std::list<const RE::BSTextureSet*>;
 		struct TextureSource
 		{
 			// Retain the actual ref-counted conversion object, not its address.
@@ -143,8 +145,12 @@ namespace NativePBR
 			uint32_t formID = 0, localFormID = 0;
 			std::string plugin;
 			bool ambiguous = false;
+			TextureRetirementOrder::iterator retirementPosition;
 		};
 		std::mutex textureMutex;
+		// Oldest conversion observation first; ordinary snapshot hits do not
+		// acquire this mutex merely to maintain retirement ordering.
+		TextureRetirementOrder textureRetirementOrder;
 		std::unordered_map<const RE::BSTextureSet*, TextureSource> textureSources;
 		uint64_t nextTextureIdentity = 0; // Protected by textureMutex, never reset.
 
@@ -319,15 +325,28 @@ namespace NativePBR
 		if (signature.empty())
 			return;
 		// Release evicted references outside the mutex; destruction can enter engine code.
-		decltype(textureSources) retired;
+		decltype(textureSources)::node_type retired;
 		std::scoped_lock lock(textureMutex);
-		if (textureSources.size() >= kMaxTextureSources && !textureSources.contains(converted))
-			retired.swap(textureSources);
 		auto [it, inserted] = textureSources.try_emplace(converted);
 		auto& entry = it->second;
 		if (inserted) {
+			// Retire one old conversion rather than discarding every identity.
+			// Keep the evicted object alive until after releasing the mutex.
+			try {
+				textureRetirementOrder.push_back(converted);
+			} catch (...) {
+				textureSources.erase(it);
+				throw;
+			}
+			entry.retirementPosition = std::prev(textureRetirementOrder.end());
 			entry.owner = RE::NiPointer<RE::BSTextureSet>{converted};
 			entry.identity = ++nextTextureIdentity;
+			if (textureSources.size() > kMaxTextureSources) {
+				retired = textureSources.extract(textureRetirementOrder.front());
+				textureRetirementOrder.pop_front();
+			}
+		} else {
+			textureRetirementOrder.splice(textureRetirementOrder.end(), textureRetirementOrder, entry.retirementPosition);
 		}
 		bool changed = false;
 		if (inserted || entry.signature != signature) {
