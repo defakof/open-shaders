@@ -8,6 +8,7 @@
 #	include "Effects11.h"
 #endif
 #include "Globals.h"
+#include "Deferred.h"
 #include "I18n/I18n.h"
 #include "LinearLighting.h"
 #include "Menu.h"
@@ -1076,6 +1077,10 @@ namespace
 	{
 		static void WINAPI thunk(ID3D11DeviceContext* This, ID3D11BlendState* pBlendState, const FLOAT BlendFactor[4], UINT SampleMask)
 		{
+			if (globals::deferred && globals::deferred->PatchNativeForwardBlend(This, pBlendState)) {
+				func(This,pBlendState,BlendFactor,SampleMask);
+				return;
+			}
 			if (pBlendState && !globals::game::isVR) {
 				auto& hdr = globals::features::hdrDisplay;
 				const bool d3d11HdrCapture = hdr.loaded && hdr.settings.enableHDR && hdr.uiTexture;

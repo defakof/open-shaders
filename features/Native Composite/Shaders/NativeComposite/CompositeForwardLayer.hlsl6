@@ -1,0 +1,24 @@
+// Native opaque is authoritative; the raster layer contains independent
+// forward RGB accumulated against zero and remaining background transmittance.
+// Preserve the established kMAIN gamma storage domain for the upscaler and
+// postprocessing. Alpha of native opaque is validity, NOT opacity.
+Texture2D<float4> NativeOpaque : register(t0);
+Texture2D<float4> ForwardLayer : register(t1);
+RWTexture2D<float4> UpscaleColor : register(u0);
+cbuffer Constants : register(b0) { uint2 Size; uint SignedGamma; };
+[numthreads(8,8,1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= Size)) return;
+    float4 native=NativeOpaque.Load(int3(id.xy,0));
+    float4 overlay=ForwardLayer.Load(int3(id.xy,0));
+    float3 base=0.0;
+    if ((native.a==1.0 || native.a==2.0) && all(isfinite(native.rgb))) {
+        base=pow(abs(native.rgb),1.0/1.6);
+        if (SignedGamma) base*=sign(native.rgb);
+    }
+    if (!all(isfinite(overlay))) overlay=float4(0,0,0,1);
+    // Additive forward: T=1. Conventional over: T=1-alpha.
+    // Opaque forward: T=0. Black RGB is never a transparency test.
+    UpscaleColor[id.xy]=float4(overlay.rgb+saturate(overlay.a)*base,1.0);
+}

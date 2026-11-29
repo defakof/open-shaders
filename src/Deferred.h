@@ -1,6 +1,8 @@
 #pragma once
 
 #include <DirectXMath.h>
+#include <unordered_map>
+#include <winrt/base.h>
 
 #include "Buffer.h"
 #include "RE/B/BSShadowDirectionalLight.h"
@@ -104,6 +106,9 @@ public:
 
 	/** @brief Ends deferred rendering, restores forward targets, and triggers DeferredPasses. */
 	void EndDeferred();
+	bool HasNativeForwardOverlay(uint32_t frame) const;
+	void EndNativeForwardOverlay();
+	bool PatchNativeForwardBlend(ID3D11DeviceContext* context, ID3D11BlendState*& state);
 
 	/**
 	 * @brief Binds or unbinds Masks2 as render target 3 around a forward eye draw.
@@ -183,6 +188,10 @@ private:
 	void PublishOpaqueRasterInputs();
 	void FinalizeNativeInputs();
 	void FinishNativeInputs();
+	uint32_t nativeForwardOverlayFrame = UINT32_MAX;
+	winrt::com_ptr<ID3D11RenderTargetView> nativeForwardOverlayTarget;
+	struct NativeForwardBlendEntry { winrt::com_ptr<ID3D11BlendState> original, patched; };
+	std::unordered_map<ID3D11BlendState*, NativeForwardBlendEntry> nativeForwardBlendCache;
 
 	template <typename T>
 	void SetShadowCascadeParameters(T& lightData, DirectionalShadowLightData& dd);

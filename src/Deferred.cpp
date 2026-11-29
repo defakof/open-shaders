@@ -314,6 +314,7 @@ void Deferred::BeginNativeInputs()
 
 void Deferred::BeginOpaqueInputs()
 {
+	EndNativeForwardOverlay();
 	sceneDepthFinal = false;
 	if (!globals::state->inWorld)
 		return;
@@ -454,20 +455,19 @@ void Deferred::FinishNativeInputs()
 	FinalizeNativeInputs();
 	PublishOpaqueRasterInputs();
 
-	// Never enter the legacy composite when native publication is unavailable.
-	if (globals::features::dx12Control.WantsMaterialPreparation() && globals::game::graphicsState) {
+	// Native opaque stays on DX12. kMAIN becomes a forward-only raster layer.
+	// Alpha is remaining background transmittance: empty = (0,0,0,1).
+	if (globals::features::dx12Control.UsesExclusiveMaterials() && globals::state && globals::game::graphicsState) {
 		auto& main = globals::game::renderer->GetRuntimeData().renderTargets[forwardRenderTargets[0]];
-		const auto frame = globals::game::graphicsState->GetFrameCount();
-		auto& upscaling = globals::features::upscaling;
-		// Latch once per opaque boundary. The experimental route consumes the
-		// native texture directly; never apply it early and then capture it again.
-		const bool direct = globals::state && globals::state->IsDeveloperMode() &&
-			DX12Native::opaqueOnlyUpscaleDiagnostic.load(std::memory_order_relaxed) &&
-			upscaling.GetUpscaleMethod() == Upscaling::UpscaleMethod::kFSR && !upscaling.IsFrameGenerationActive();
-		upscaling.nativeOpaqueOnlyFrame = direct ? globals::state->frameCount : UINT32_MAX;
-		const bool applied = !direct && upscaling.nativeComposite.ApplyFullNativeOpaque(frame, Util::AsReal(main.UAV));
-		if (frame % 120u == 0u) logger::info("[D03] frame={} directOpaqueRequested={} earlyApply={}", frame, direct, applied);
-		if (frame % 120u == 0u) logger::info("[D01] frame={} opaque application returned={} targetIndex={}", frame, applied, uint32_t(forwardRenderTargets[0]));
+		auto* rtv = Util::AsReal(main.RTV);
+		if (rtv && forwardRenderTargets[0] == RE::RENDER_TARGET::kMAIN) {
+			const float transparent[4]{0,0,0,1};
+			globals::d3d::context->ClearRenderTargetView(rtv, transparent);
+			nativeForwardOverlayFrame = globals::state->frameCount;
+			nativeForwardOverlayTarget.copy_from(rtv);
+		}
+		if (globals::game::graphicsState->GetFrameCount() % 120u == 0u)
+			logger::info("[D04] forward layer opened={} earlyOpaqueApply=false", bool(nativeForwardOverlayTarget));
 	}
 }
 
@@ -629,6 +629,83 @@ void Deferred::DeferredPasses()
 	if (globals::features::effects11.loaded)
 		globals::features::effects11.DrawVolumetricRays();
 #endif
+}
+
+bool Deferred::HasNativeForwardOverlay(uint32_t frame) const
+{
+	return nativeForwardOverlayTarget && nativeForwardOverlayFrame == frame;
+}
+
+void Deferred::EndNativeForwardOverlay()
+{
+	if (nativeForwardOverlayTarget && globals::game::stateUpdateFlags)
+		globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_ALPHA_BLEND);
+	nativeForwardOverlayTarget = nullptr;
+	nativeForwardOverlayFrame = UINT32_MAX;
+}
+
+bool Deferred::PatchNativeForwardBlend(ID3D11DeviceContext* context, ID3D11BlendState*& state)
+{
+	if (!globals::state || !HasNativeForwardOverlay(globals::state->frameCount)) return false;
+	winrt::com_ptr<ID3D11RenderTargetView> target;
+	context->OMGetRenderTargets(1,target.put(),nullptr);
+	if (target.get() != nativeForwardOverlayTarget.get()) return false;
+	// Cache by original state; alpha tracks transmittance, not the shader's
+	// source opacity or engine RT0's original RGB-only write policy.
+	if (auto it = nativeForwardBlendCache.find(state); it != nativeForwardBlendCache.end()) {
+		if (it->second.patched) state = it->second.patched.get();
+		return true;
+	}
+	D3D11_BLEND_DESC desc{};
+	if (state) state->GetDesc(&desc);
+	else {
+		for (auto& rt : desc.RenderTarget) {
+			rt.SrcBlend=rt.SrcBlendAlpha=D3D11_BLEND_ONE;
+			rt.DestBlend=rt.DestBlendAlpha=D3D11_BLEND_ZERO;
+			rt.BlendOp=rt.BlendOpAlpha=D3D11_BLEND_OP_ADD;
+			rt.RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
+		}
+	}
+	if (!desc.IndependentBlendEnable) {
+		for (UINT i=1;i<8;++i) desc.RenderTarget[i]=desc.RenderTarget[0];
+		desc.IndependentBlendEnable=TRUE;
+	}
+	auto& entry = nativeForwardBlendCache[state];
+	if (state) entry.original.copy_from(state);
+	auto& rt=desc.RenderTarget[0];
+	const UINT rgbMask=D3D11_COLOR_WRITE_ENABLE_RED|D3D11_COLOR_WRITE_ENABLE_GREEN|D3D11_COLOR_WRITE_ENABLE_BLUE;
+	if (!(rt.RenderTargetWriteMask & rgbMask)) return true;
+	if (!rt.BlendEnable) {
+		rt.BlendEnable=TRUE;
+		rt.SrcBlend=D3D11_BLEND_ONE;
+		rt.DestBlend=D3D11_BLEND_ZERO;
+		rt.BlendOp=D3D11_BLEND_OP_ADD;
+	}
+	// Source factors depending on destination RGB cannot be represented by
+	// a single independent layer. Keep their original RGB behavior and
+	// report that this permutation needs a richer compositing contract.
+	const bool independentSource=rt.SrcBlend==D3D11_BLEND_ZERO || rt.SrcBlend==D3D11_BLEND_ONE ||
+		rt.SrcBlend==D3D11_BLEND_SRC_ALPHA || rt.SrcBlend==D3D11_BLEND_INV_SRC_ALPHA ||
+		rt.SrcBlend==D3D11_BLEND_SRC_COLOR || rt.SrcBlend==D3D11_BLEND_INV_SRC_COLOR;
+	const bool supported=independentSource && rt.BlendOp==D3D11_BLEND_OP_ADD &&
+		(rt.DestBlend==D3D11_BLEND_ZERO || rt.DestBlend==D3D11_BLEND_ONE ||
+		 rt.DestBlend==D3D11_BLEND_INV_SRC_ALPHA || rt.DestBlend==D3D11_BLEND_SRC_ALPHA);
+	if (supported && (rt.RenderTargetWriteMask & rgbMask)==rgbMask) {
+		rt.RenderTargetWriteMask |= D3D11_COLOR_WRITE_ENABLE_ALPHA;
+		rt.SrcBlendAlpha=D3D11_BLEND_ZERO;
+		rt.DestBlendAlpha=rt.DestBlend;
+		rt.BlendOpAlpha=D3D11_BLEND_OP_ADD;
+	} else {
+		rt.RenderTargetWriteMask &= ~D3D11_COLOR_WRITE_ENABLE_ALPHA;
+		logger::warn("[D04] forward blend needs explicit composition support: src={} dst={} op={} mask={:#x}",
+			uint32_t(rt.SrcBlend),uint32_t(rt.DestBlend),uint32_t(rt.BlendOp),uint32_t(rt.RenderTargetWriteMask));
+	}
+	if (FAILED(globals::d3d::device->CreateBlendState(&desc,entry.patched.put()))) {
+		logger::error("[D04] Failed to create forward transmittance blend state");
+		return true;
+	}
+	state=entry.patched.get();
+	return true;
 }
 
 void Deferred::EndDeferred()

@@ -12,6 +12,8 @@
 #include <memory>
 #include <vector>
 
+struct Upscaling;
+
 namespace DX12Native
 {
 	// Submission state, not a guarantee that presentation has consumed the frame.
@@ -25,8 +27,6 @@ namespace DX12Native
 	};
 	inline std::atomic<CompositeShadowResult> lastCompositeShadowResult{ CompositeShadowResult::NotCaptured };
 	inline std::atomic<bool> compositeShadowDebugView{ false };
-	// Session-only opaque isolation experiment, not a complete forward renderer.
-	inline std::atomic<bool> opaqueOnlyUpscaleDiagnostic{ false };
 
 	/** @brief Native Composite owns the final pre-upscale DX12 color, as in open-RT. */
 	class NativeComposite
@@ -49,9 +49,7 @@ namespace DX12Native
 			uint32_t frame = 0, width = 0, height = 0;
 			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 			bool valid = false;
-			bool opaqueOnly = false;
-			// Keep the originating pooled publication alive through all consumer fences.
-			std::shared_ptr<const FullNativeFinalColorFrame> nativeOpaqueOwner;
+			bool forwardComposited = false;
 		};
 
 		std::shared_ptr<const Frame> Capture(ID3D11Device5* device11,
@@ -59,8 +57,9 @@ namespace DX12Native
 			ID3D12CommandQueue* queue, ID3D11Texture2D* source,
 			uint32_t frame, uint32_t width, uint32_t height, Transfer transfer,
 			const std::shared_ptr<const ShadowMaskFrame>& shadow,
-			bool returnColorToDX11, bool publishReconstructedMask = false);
-		std::shared_ptr<const Frame> PublishNativeOpaque(uint32_t engineFrame, uint32_t pluginFrame, uint32_t width, uint32_t height, ID3D12Device* device);
+			bool returnColorToDX11, bool publishReconstructedMask = false,
+			std::shared_ptr<const FullNativeFinalColorFrame> opaque = {});
+		void PrepareFullNativeUpscale(Upscaling& upscaling, ID3D11Texture2D* forward, uint32_t engineFrame, uint32_t pluginFrame, uint32_t width, uint32_t height, bool overlayReady);
 		bool Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value);
 		void ReconstructFullNative(const GraphicsBackend& backend,
 			std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
@@ -109,6 +108,10 @@ namespace DX12Native
 			std::shared_ptr<const ShadowMaskFrame> shadowInput;
 			std::shared_ptr<const RasterFrame> rasterInput;
 			std::shared_ptr<const History> historyInput;
+			std::shared_ptr<const FullNativeFinalColorFrame> opaqueInput;
+			winrt::com_ptr<ID3D12DescriptorHeap> forwardDescriptors;
+			winrt::com_ptr<ID3D12RootSignature> forwardRoot;
+			winrt::com_ptr<ID3D12PipelineState> forwardPipeline;
 			std::shared_ptr<History> historyOutput;
 			bool rtDescriptors = false;
 			winrt::com_ptr<ID3D12Resource> reconstructedMask;
@@ -125,16 +128,11 @@ namespace DX12Native
 			ID3D12Device* device = nullptr;
 			ID3D11Device* device11 = nullptr;
 			D3D11_TEXTURE2D_DESC sourceDesc{};
-			bool supportsShadow = false, hasReturn = false, untracked = false;
+			bool supportsShadow = false, hasReturn = false, untracked = false, forwardComposite = false;
 			uint64_t frameBytes = 0;
 		};
 
 		std::array<std::unique_ptr<Slot>, 4> slots;
-		struct NativeOpaqueLease {
-			std::shared_ptr<Frame> frame;
-			std::vector<std::pair<winrt::com_ptr<ID3D12Fence>, uint64_t>> consumers;
-		};
-		std::array<std::unique_ptr<NativeOpaqueLease>, 4> nativeOpaqueLeases;
 		std::unique_ptr<FullNativeReconstruction> fullNativeReconstruction;
 		std::unique_ptr<FullNativeFinalColor> fullNativeFinalColor;
 		struct ShadowVariantState

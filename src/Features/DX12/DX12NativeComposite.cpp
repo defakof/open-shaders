@@ -6,6 +6,7 @@
 #include "Utils/TracyZones.h"
 
 #include "Features/DX12/DX12NativeScene.h"
+#include "Features/Upscaling.h"
 #include "Globals.h"
 #include "GpuPass.h"
 #include "PCH.h"
@@ -79,12 +80,6 @@ namespace DX12Native
 
 	void NativeComposite::RetireCompletedInputs()
 	{
-		for (auto& lease : nativeOpaqueLeases) {
-			if (!lease) continue;
-			std::erase_if(lease->consumers, [](const auto& c) { return GpuFenceRetired(c.first.get(), c.second); });
-			if (lease->frame.use_count() == 1 && lease->consumers.empty() &&
-				GpuFenceRetired(lease->frame->producerFence.get(), lease->frame->producerValue)) lease.reset();
-		}
 		for (auto& candidate : slots) {
 			if (!candidate || candidate->untracked || !candidate->frame || !candidate->frame->producerValue || !candidate->fence.fence12)
 				continue;
@@ -93,6 +88,7 @@ namespace DX12Native
 				candidate->shadowInput.reset();
 				candidate->rasterInput.reset();
 				candidate->historyInput.reset();
+				candidate->opaqueInput.reset();
 			}
 		}
 	}
@@ -102,8 +98,12 @@ namespace DX12Native
 		ID3D12Device* device12, ID3D12CommandQueue* queue, ID3D11Texture2D* source,
 		uint32_t frame, uint32_t width, uint32_t height, Transfer transfer,
 		const std::shared_ptr<const ShadowMaskFrame>& shadow,
-		bool returnColorToDX11, bool publishReconstructedMask)
+		bool returnColorToDX11, bool publishReconstructedMask, std::shared_ptr<const FullNativeFinalColorFrame> opaque)
 	{
+		const bool forwardComposite=bool(opaque);
+		if (forwardComposite && (!opaque->color || !opaque->color->resource || !opaque->readyFence ||
+			!MaterialFrameContract::ValidProducerSignal(opaque->readyValue,opaque->readyFence->GetCompletedValue()) ||
+			opaque->width!=width || opaque->height!=height || opaque->applied)) return {};
 		if (!device11 || !context11 || !device12 || !queue || !source || !width || !height ||
 			!GraphicsBackend::CheckNativeDeviceHealth(device12, device11))
 			return {};
@@ -128,12 +128,19 @@ namespace DX12Native
 		const bool supportsShadow = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
 		                            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) &&
 		                            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+		if (forwardComposite) {
+			winrt::com_ptr<ID3D12Device> opaqueDevice;
+			if (!supportsShadow || FAILED(opaque->color->resource->GetDevice(IID_PPV_ARGS(opaqueDevice.put()))) || opaqueDevice.get()!=device12) return {};
+			// kMAIN must actually store independent RGB and alpha.
+			if (desc.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT &&
+				desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM) return {};
+		}
 		const auto raster = shadow ? shadow->raster : nullptr;
 		const uint32_t quality = shadow ? shadow->quality : kShadowQualityOffloading;
 		const auto variant = ShadowVariant(quality);
 		// The native scene's frame counter is used when fetching the mask; the
 		// compositor frame number is the upscaler's existing frame counter.
-		const bool applyShadow = supportsShadow && transfer != Transfer::Unknown &&
+		const bool applyShadow = !forwardComposite && supportsShadow && transfer != Transfer::Unknown &&
 		                         shadow && shadow->mask && shadow->readyFence && shadow->readyValue &&
 		                         shadow->readyValue != UINT64_MAX &&
 		                         shadow->width == width && shadow->height == height &&
@@ -203,7 +210,8 @@ namespace DX12Native
 			                      slot->device11 != device11 || slot->sourceDesc.Width != desc.Width ||
 			                      slot->sourceDesc.Height != desc.Height || slot->sourceDesc.Format != desc.Format ||
 			                      slot->supportsShadow != supportsShadow ||
-			                      slot->hasReturn != returnColorToDX11 ||
+			                      slot->hasReturn != returnColorToDX11 || slot->forwardComposite != forwardComposite ||
+			                      (forwardComposite && (slot->frame->color->GetDesc().Width != width || slot->frame->color->GetDesc().Height != height)) ||
 			                      (publishReconstructedMask && (!slot->reconstructedMask || slot->maskWidth != width || slot->maskHeight != height));
 			if (recreate) {
 				// Reuse open-RT's two-image, four-slot DXGI budget and lifetime policy.
@@ -247,6 +255,7 @@ namespace DX12Native
 				replacement->sourceDesc = desc;
 				replacement->supportsShadow = supportsShadow;
 				replacement->hasReturn = returnColorToDX11;
+				replacement->forwardComposite = forwardComposite;
 				auto sharedDesc = desc;
 				sharedDesc.Usage = D3D11_USAGE_DEFAULT;
 				sharedDesc.BindFlags = 0;
@@ -262,7 +271,7 @@ namespace DX12Native
 				DX::ThrowIfFailed(replacement->commands->Close());
 				const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
 				const auto texture = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format,
-					desc.Width, desc.Height, 1, 1, 1, 0,
+					forwardComposite ? width : desc.Width, forwardComposite ? height : desc.Height, 1, 1, 1, 0,
 					supportsShadow ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
 				DX::ThrowIfFailed(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
 					&texture, D3D12_RESOURCE_STATE_COMMON, nullptr,
@@ -275,7 +284,25 @@ namespace DX12Native
 					replacement->maskWidth = width;
 					replacement->maskHeight = height;
 				}
-				if (supportsShadow) {
+				if (forwardComposite) {
+					const auto shader=Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath()/"NativeComposite"/"CompositeForwardLayer.dxil",kMaxShadowBytecodeBytes);
+					CD3DX12_DESCRIPTOR_RANGE ranges[2];
+					ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,0);
+					ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,0);
+					CD3DX12_ROOT_PARAMETER parameters[3];
+					parameters[0].InitAsDescriptorTable(1,&ranges[0]);
+					parameters[1].InitAsDescriptorTable(1,&ranges[1]);
+					parameters[2].InitAsConstants(3,0);
+					const CD3DX12_ROOT_SIGNATURE_DESC signature(3,parameters);
+					winrt::com_ptr<ID3DBlob> serialized,errors;
+					DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature,D3D_ROOT_SIGNATURE_VERSION_1,serialized.put(),errors.put()));
+					DX::ThrowIfFailed(device12->CreateRootSignature(0,serialized->GetBufferPointer(),serialized->GetBufferSize(),IID_PPV_ARGS(replacement->forwardRoot.put())));
+					D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+					pso.pRootSignature=replacement->forwardRoot.get(); pso.CS={shader.data(),shader.size()};
+					DX::ThrowIfFailed(device12->CreateComputePipelineState(&pso,IID_PPV_ARGS(replacement->forwardPipeline.put())));
+					const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,3,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+					DX::ThrowIfFailed(device12->CreateDescriptorHeap(&hd,IID_PPV_ARGS(replacement->forwardDescriptors.put())));
+				} else if (supportsShadow) {
 					D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
 					heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 					heapDesc.NumDescriptors = rtPath ? kRTDescriptors : kOffloadDescriptors;
@@ -343,6 +370,7 @@ namespace DX12Native
 			// Own the upstream inputs until this composite's GPU work retires.
 			// Strong references prevent the producer pools from recycling them
 			// without registering a fence that could be abandoned on failure.
+			slot->opaqueInput=opaque;
 			slot->shadowInput = applyShadow ? shadow : nullptr;
 			slot->rasterInput = applyShadow ? raster : nullptr;
 			slot->frame->valid = false;
@@ -356,20 +384,56 @@ namespace DX12Native
 			DX::ThrowIfFailed(queue->Wait(slot->fence.fence12.get(), inputValue));
 			DX::ThrowIfFailed(slot->allocator->Reset());
 			DX::ThrowIfFailed(slot->commands->Reset(slot->allocator.get(), nullptr));
-			const std::array barriers{
-				CD3DX12_RESOURCE_BARRIER::Transition(slot->shared->resource.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
-				CD3DX12_RESOURCE_BARRIER::Transition(slot->frame->color.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
-			};
-			slot->commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-			const auto dst = CD3DX12_TEXTURE_COPY_LOCATION(slot->frame->color.get(), 0);
-			const auto src = CD3DX12_TEXTURE_COPY_LOCATION(slot->shared->resource.get(), 0);
-			const D3D12_BOX box{ 0, 0, 0, width, height, 1 };
-			slot->commands->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
-			const std::array endCopy{
-				CD3DX12_RESOURCE_BARRIER::Transition(slot->shared->resource.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
-				CD3DX12_RESOURCE_BARRIER::Transition(slot->frame->color.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
-			};
-			slot->commands->ResourceBarrier(static_cast<UINT>(endCopy.size()), endCopy.data());
+			if (forwardComposite) {
+				auto* native=opaque->color->resource.get();
+				auto* overlay=slot->shared->resource.get();
+				auto* output=slot->frame->color.get();
+				const std::array barriers{
+					CD3DX12_RESOURCE_BARRIER::Transition(native,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+					CD3DX12_RESOURCE_BARRIER::Transition(overlay,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+					CD3DX12_RESOURCE_BARRIER::Transition(output,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+				slot->commands->ResourceBarrier(UINT(barriers.size()),barriers.data());
+				const UINT step=device12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				auto cpu=slot->forwardDescriptors->GetCPUDescriptorHandleForHeapStart();
+				D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+				srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; srv.Texture2D.MipLevels=1;
+				srv.Format=native->GetDesc().Format;
+				device12->CreateShaderResourceView(native,&srv,cpu); cpu.ptr+=step;
+				srv.Format=desc.Format;
+				device12->CreateShaderResourceView(overlay,&srv,cpu); cpu.ptr+=step;
+				D3D12_UNORDERED_ACCESS_VIEW_DESC uav{}; uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D; uav.Format=desc.Format;
+				device12->CreateUnorderedAccessView(output,nullptr,&uav,cpu);
+				ID3D12DescriptorHeap* heaps[]{slot->forwardDescriptors.get()};
+				slot->commands->SetDescriptorHeaps(1,heaps);
+				slot->commands->SetComputeRootSignature(slot->forwardRoot.get());
+				slot->commands->SetPipelineState(slot->forwardPipeline.get());
+				auto gpu=slot->forwardDescriptors->GetGPUDescriptorHandleForHeapStart();
+				slot->commands->SetComputeRootDescriptorTable(0,gpu); gpu.ptr+=2ull*step;
+				slot->commands->SetComputeRootDescriptorTable(1,gpu);
+				const uint32_t constants[]{width,height,transfer==Transfer::Linear ? 1u : 0u};
+				slot->commands->SetComputeRoot32BitConstants(2,3,constants,0);
+				slot->commands->Dispatch((width+7u)/8u,(height+7u)/8u,1);
+				const std::array finish{
+					CD3DX12_RESOURCE_BARRIER::Transition(native,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+					CD3DX12_RESOURCE_BARRIER::Transition(overlay,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON),
+					CD3DX12_RESOURCE_BARRIER::Transition(output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON)};
+				slot->commands->ResourceBarrier(UINT(finish.size()),finish.data());
+			} else {
+				const std::array barriers{
+					CD3DX12_RESOURCE_BARRIER::Transition(slot->shared->resource.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+					CD3DX12_RESOURCE_BARRIER::Transition(slot->frame->color.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
+				};
+				slot->commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+				const auto dst = CD3DX12_TEXTURE_COPY_LOCATION(slot->frame->color.get(), 0);
+				const auto src = CD3DX12_TEXTURE_COPY_LOCATION(slot->shared->resource.get(), 0);
+				const D3D12_BOX box{ 0, 0, 0, width, height, 1 };
+				slot->commands->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+				const std::array endCopy{
+					CD3DX12_RESOURCE_BARRIER::Transition(slot->shared->resource.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+					CD3DX12_RESOURCE_BARRIER::Transition(slot->frame->color.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+				};
+				slot->commands->ResourceBarrier(static_cast<UINT>(endCopy.size()), endCopy.data());
+			}
 
 			if (applyShadow) {
 				slot->shadowRoot = shadowVariants[variant].root;
@@ -495,6 +559,7 @@ namespace DX12Native
 				slot->commands->ResourceBarrier(UINT(finishReturn.size()), finishReturn.data());
 			}
 			DX::ThrowIfFailed(slot->commands->Close());
+			if (forwardComposite) DX::ThrowIfFailed(queue->Wait(opaque->readyFence.get(),opaque->readyValue));
 			if (applyShadow) {
 				DX::ThrowIfFailed(queue->Wait(shadow->readyFence.get(), shadow->readyValue));
 				if (!rtPath)
@@ -523,6 +588,7 @@ namespace DX12Native
 			output.width = width;
 			output.height = height;
 			output.format = desc.Format;
+			output.forwardComposited = forwardComposite;
 			if (publishReconstructedMask)
 				output.reconstructedShadowMask = slot->reconstructedMask;
 			output.valid = true;
@@ -564,7 +630,7 @@ namespace DX12Native
 				}
 			}
 			if (!std::exchange(captureFailureLogged, true)) {
-				logger::warn("[NativeComposite] Capture failed, the frame keeps its plain color: {}", Util::DescribeCurrentD3DException());
+				logger::warn("[NativeComposite] Capture failed (forwardComposite={}): {}", forwardComposite, Util::DescribeCurrentD3DException());
 			}
 			return {};
 		}
@@ -606,51 +672,30 @@ namespace DX12Native
 		return fullNativeFinalColor->Apply(frame, target);
 	}
 
-	std::shared_ptr<const NativeComposite::Frame> NativeComposite::PublishNativeOpaque(uint32_t engineFrame, uint32_t pluginFrame, uint32_t width, uint32_t height, ID3D12Device* device)
+	void NativeComposite::PrepareFullNativeUpscale(Upscaling& upscaling, ID3D11Texture2D* forward,
+		uint32_t engineFrame, uint32_t pluginFrame, uint32_t width, uint32_t height, bool overlayReady)
 	{
-		const auto opaque = GetFullNativeFinalColor(engineFrame);
-		if (!device || !opaque || !opaque->color || !opaque->color->resource || !opaque->readyFence ||
-			!MaterialFrameContract::ValidProducerSignal(opaque->readyValue, opaque->readyFence->GetCompletedValue()) ||
-			opaque->width != width || opaque->height != height || opaque->applied) return {};
-		const auto desc = opaque->color->resource->GetDesc();
-		winrt::com_ptr<ID3D12Device> actual;
-		if (FAILED(opaque->color->resource->GetDevice(IID_PPV_ARGS(actual.put()))) || actual.get() != device ||
-			desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != width || desc.Height != height ||
-			desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count != 1) return {};
-		RetireCompletedInputs();
-		for (auto& lease : nativeOpaqueLeases) {
-			if (lease && lease->frame->frame == pluginFrame && lease->frame->nativeOpaqueOwner == opaque) return lease->frame;
-			if (lease) continue;
-			auto frame = std::make_shared<Frame>();
-			frame->color = opaque->color->resource;
-			frame->producerFence = opaque->readyFence;
-			frame->producerValue = opaque->readyValue;
-			frame->frame = pluginFrame;
-			frame->width = width;
-			frame->height = height;
-			frame->format = desc.Format;
-			frame->opaqueOnly = true;
-			frame->nativeOpaqueOwner = opaque;
-			frame->valid = true;
-			lease = std::make_unique<NativeOpaqueLease>();
-			lease->frame = frame;
-			return frame;
+		CS_GPU_PASS("NativeComposite::PrepareUpscale");
+		upscaling.nativeCompositeFrame.reset();
+		auto opaque=GetFullNativeFinalColor(engineFrame);
+		if (overlayReady && opaque) {
+			auto& swap=upscaling.dx12SwapChain;
+			const auto transfer=globals::features::linearLighting.IsLinearLightingActive() ? Transfer::Linear : Transfer::LegacyScene;
+			upscaling.nativeCompositeFrame=Capture(swap.d3d11Device.get(),swap.d3d11Context.get(),
+				swap.d3d12Device.get(),swap.commandQueue.get(),forward,pluginFrame,width,height,transfer,{},false,false,std::move(opaque));
 		}
-		return {};
+		// All provider inputs are prepared at this boundary, not during dispatch.
+		upscaling.PublishNativeFrameParameters(width,height);
+		upscaling.EncodeUpscalerInputs();
+		if (engineFrame%120u==0u) logger::info("[D04] frame={} overlayReady={} composite={} guides={} noFallback=true",
+			engineFrame,overlayReady,bool(upscaling.nativeCompositeFrame),
+			upscaling.nativePreparedFrame && upscaling.nativePreparedFrame->encoderProduced);
 	}
 
 	bool NativeComposite::Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value)
 	{
 		if (!frame || !fence || !value)
 			return false;
-		for (auto& lease : nativeOpaqueLeases) {
-			if (lease && lease->frame == frame) {
-				winrt::com_ptr<ID3D12Fence> keep;
-				keep.copy_from(fence);
-				lease->consumers.emplace_back(std::move(keep), value);
-				return true;
-			}
-		}
 		for (auto& slot : slots) {
 			if (slot && slot->frame == frame) {
 				winrt::com_ptr<ID3D12Fence> keep;
@@ -664,14 +709,6 @@ namespace DX12Native
 
 	NativeComposite::~NativeComposite()
 	{
-		for (auto& lease : nativeOpaqueLeases) {
-			if (!lease) continue;
-			std::vector<FenceDependency> dependencies{FencePoint(lease->frame->producerFence.get(), lease->frame->producerValue)};
-			for (const auto& consumer : lease->consumers) dependencies.push_back({consumer.first, consumer.second});
-			winrt::com_ptr<ID3D12Device> device;
-			(void)lease->frame->color->GetDevice(IID_PPV_ARGS(device.put()));
-			RetireAfterFences(std::move(lease), std::move(device), std::move(dependencies));
-		}
 		for (auto& slot : slots) {
 			if (!slot)
 				continue;

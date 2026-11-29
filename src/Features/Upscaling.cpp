@@ -1709,9 +1709,10 @@ Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 	// coerced off DLSS so an out-of-range config can't re-select an unresolved DLSS path.
 	if (!streamline.featureDLSS) {
 		const auto noDlss = static_cast<UpscaleMethod>(settings.upscaleMethodNoDLSS);
-		return noDlss == UpscaleMethod::kDLSS ? UpscaleMethod::kFSR : noDlss;
+		return noDlss == UpscaleMethod::kDLSS || (globals::features::dx12Control.UsesExclusiveMaterials() && (noDlss==UpscaleMethod::kNONE || noDlss==UpscaleMethod::kTAA)) ? UpscaleMethod::kFSR : noDlss;
 	}
-	return static_cast<UpscaleMethod>(settings.upscaleMethod);
+	const auto selected=static_cast<UpscaleMethod>(settings.upscaleMethod);
+	return globals::features::dx12Control.UsesExclusiveMaterials() && (selected==UpscaleMethod::kNONE || selected==UpscaleMethod::kTAA) ? UpscaleMethod::kFSR : selected;
 }
 
 bool Upscaling::PerfModePrerequisitesMet() const
@@ -3176,9 +3177,7 @@ void Upscaling::PublishNativeFrameParameters(uint32_t width, uint32_t height)
 	publication->generationFrameTimeMs = RE::GetSecondsSinceLastFrame() * 1000.f;
 	publication->lightingQuality = globals::features::dx12NativeScene.GetFullNativeQuality(
 		globals::game::graphicsState ? globals::game::graphicsState->GetFrameCount() : UINT32_MAX);
-	const bool opaqueOnly = publication->color && publication->color->opaqueOnly;
-	const bool changed = lastNativeLightingQuality != publication->lightingQuality || lastNativeOpaqueOnly != opaqueOnly;
-	lastNativeOpaqueOnly = opaqueOnly;
+	const bool changed = lastNativeLightingQuality != publication->lightingQuality;
 	const bool sameFrameReset = nativePreparedFrame && nativePreparedFrame->frame == publication->frame && nativePreparedFrame->resetHistory;
 	lastNativeLightingQuality = publication->lightingQuality;
 	const std::array<uint32_t, 4> extent{width, height, publication->displayWidth, publication->displayHeight};
@@ -3301,6 +3300,108 @@ void Upscaling::PublishNativeUpscalerInputs(UpscaleMethod method, uint32_t width
 	nativePreparedFrame = std::move(publication);
 }
 
+void Upscaling::EncodeUpscalerInputs()
+{
+	auto upscaleMethod = GetUpscaleMethod();
+	auto context = globals::d3d::context;
+	auto renderer = globals::game::renderer;
+	context->OMSetRenderTargets(0,nullptr,nullptr);
+	auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
+	if (globals::state->isMainMenuOpen && !globals::state->isLoadingMenuOpen && !globals::state->worldRenderedThisFrame)
+		FillMenuCameraMotionVectors();
+	else menuCameraMVsValid=false;
+	CS_GPU_PASS("Upscaling::EncodeTextures");
+
+	// VR: ensure per-eye intermediate textures exist before the dispatch writes into them
+	if (globals::game::isVR)
+		EnsureVRIntermediateTextures();
+
+	auto renderSize = Util::ConvertToDynamic(globals::state->screenSize);
+	if (globals::features::dx12Control.UsesExclusiveMaterials())
+		renderSize = GetNativeRenderSize(globals::state->frameCount, renderSize);
+	uint32_t numEyes = Util::EyeCount();
+	uint32_t eyeRenderWidth = NR::EyeRenderWidth((uint32_t)renderSize.x, numEyes);
+	uint32_t eyeRenderHeight = (uint32_t)renderSize.y;
+
+	// Sources are the same combined stereo buffers for both VR and non-VR.
+	// The shader applies EyeOffsetX to sample the correct half.
+	EncodeInputViews views{};
+	const char* missingInput = nullptr;
+	ID3D11ComputeShader* encodeCS = nullptr;
+	bool nativeEncoded = false;
+	if (GetEncodeInputs(views, missingInput)) {
+		context->CSSetShaderResources(0, (uint)views.size(), views.data());
+		encodeCS = GetEncodeTexturesCS();
+	} else {
+		static std::once_flag loggedMissingInputs;
+		std::call_once(loggedMissingInputs, [missingInput] {
+			logger::error("[Upscaling] Missing encoder input SRV ({}); skipping EncodeTextures dispatch", missingInput);
+		});
+	}
+
+	if (encodeCS) {
+		context->CSSetShader(encodeCS, nullptr, 0);
+
+		for (uint32_t i = 0; i < numEyes; ++i) {
+			uint32_t offsetX = i * eyeRenderWidth;
+
+			UpscalingDataCB upscalingData;
+			upscalingData.trueSamplingDim = float2((float)eyeRenderWidth, (float)eyeRenderHeight);
+			upscalingData.eyeOffsetX = offsetX;
+			upscalingDataCB->Update(upscalingData);
+			auto upscalingBuffer = upscalingDataCB->CB();
+			context->CSSetConstantBuffers(0, 1, &upscalingBuffer);
+
+			// u2 is DLSS-only; u3 provides typed depth for VR FSR, flat runtime FSR, DX12 DLSS and VR DLSS.
+			ID3D11UnorderedAccessView* depthOutput = nullptr;
+			if (NeedsTypedDepth(upscaleMethod)) {
+				if (!globals::game::isVR) {
+					depthOutput = typedDepthTexture->uav.get();
+				} else if (upscaleMethod == UpscaleMethod::kFSR) {
+					depthOutput = vrIntermediateLinearDepth[i]->uav.get();
+				} else if (upscaleMethod == UpscaleMethod::kDLSS) {
+					depthOutput = (i == 1) ? vrIntermediateLinearDepth[i]->uav.get() : nullptr;
+				}
+			}
+			ID3D11UnorderedAccessView* uavs[4] = {
+				globals::game::isVR ? vrIntermediateReactiveMask[i]->uav.get() : reactiveMaskTexture->uav.get(),
+				globals::game::isVR ? vrIntermediateTransparencyMask[i]->uav.get() : transparencyCompositionMaskTexture->uav.get(),
+				(upscaleMethod == UpscaleMethod::kDLSS || (globals::features::dx12Control.UsesExclusiveMaterials() && motionVectorCopyTexture)) ? (globals::game::isVR ? vrIntermediateMotionVectors[i]->uav.get() : motionVectorCopyTexture->uav.get()) : nullptr,
+				depthOutput
+			};
+			context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
+			if (globals::features::dx12Control.UsesExclusiveMaterials() && !globals::game::isVR) {
+				ID3D11ShaderResourceView* actualInputs[4]{};
+				ID3D11UnorderedAccessView* actualOutputs[4]{};
+				context->CSGetShaderResources(0,4,actualInputs);
+				context->CSGetUnorderedAccessViews(0,4,actualOutputs);
+				nativeEncoded = eyeRenderWidth && eyeRenderHeight;
+				for (size_t j=0;j<4;++j) {
+					nativeEncoded = nativeEncoded && actualInputs[j] && actualInputs[j]==views[j] && actualOutputs[j] && actualOutputs[j]==uavs[j];
+					if (actualInputs[j]) actualInputs[j]->Release();
+					if (actualOutputs[j]) actualOutputs[j]->Release();
+				}
+			}
+
+			context->Dispatch((eyeRenderWidth + 7) / 8, (eyeRenderHeight + 7) / 8, 1);
+		}
+	}
+
+	ID3D11ShaderResourceView* nullViews[4] = { nullptr, nullptr, nullptr, nullptr };
+	context->CSSetShaderResources(0, ARRAYSIZE(nullViews), nullViews);
+
+	ID3D11UnorderedAccessView* nullUAVs[4] = { nullptr, nullptr, nullptr, nullptr };
+	context->CSSetUnorderedAccessViews(0, ARRAYSIZE(nullUAVs), nullUAVs, nullptr);
+
+	ID3D11Buffer* nullBuffer = nullptr;
+	context->CSSetConstantBuffers(0, 1, &nullBuffer);
+
+	ID3D11ComputeShader* shader = nullptr;
+	context->CSSetShader(shader, nullptr, 0);
+	if (encodeCS && !globals::game::isVR && nativeEncoded)
+		PublishNativeUpscalerInputs(upscaleMethod, eyeRenderWidth, eyeRenderHeight, Util::AsReal(motionVector.texture));
+}
+
 void Upscaling::Upscale()
 {
 	ZoneScoped;
@@ -3323,104 +3424,13 @@ void Upscaling::Upscale()
 		menuCameraMVsValid = false;
 
 	// The foveated route encodes its own masks, so the standard encode only runs when it is skipped or fails.
-	const bool foveatedRouteCandidate = FoveatedRenderImpl::Bridge::IsRouteActive() && globals::game::isVR &&
+	const bool foveatedRouteCandidate = !globals::features::dx12Control.UsesExclusiveMaterials() && FoveatedRenderImpl::Bridge::IsRouteActive() && globals::game::isVR &&
 	                                    !(globals::state && globals::state->IsMainOrLoadingMenuOpen());
 
-	auto encodeTextures = [&]() {
-		CS_GPU_PASS("Upscaling::EncodeTextures");
 
-		// VR: ensure per-eye intermediate textures exist before the dispatch writes into them
-		if (globals::game::isVR)
-			EnsureVRIntermediateTextures();
 
-		auto renderSize = Util::ConvertToDynamic(globals::state->screenSize);
-		if (globals::features::dx12Control.UsesExclusiveMaterials())
-			renderSize = GetNativeRenderSize(globals::state->frameCount, renderSize);
-		uint32_t numEyes = Util::EyeCount();
-		uint32_t eyeRenderWidth = NR::EyeRenderWidth((uint32_t)renderSize.x, numEyes);
-		uint32_t eyeRenderHeight = (uint32_t)renderSize.y;
-
-		// Sources are the same combined stereo buffers for both VR and non-VR.
-		// The shader applies EyeOffsetX to sample the correct half.
-		EncodeInputViews views{};
-		const char* missingInput = nullptr;
-		ID3D11ComputeShader* encodeCS = nullptr;
-		bool nativeEncoded = false;
-		if (GetEncodeInputs(views, missingInput)) {
-			context->CSSetShaderResources(0, (uint)views.size(), views.data());
-			encodeCS = GetEncodeTexturesCS();
-		} else {
-			static std::once_flag loggedMissingInputs;
-			std::call_once(loggedMissingInputs, [missingInput] {
-				logger::error("[Upscaling] Missing encoder input SRV ({}); skipping EncodeTextures dispatch", missingInput);
-			});
-		}
-
-		if (encodeCS) {
-			context->CSSetShader(encodeCS, nullptr, 0);
-
-			for (uint32_t i = 0; i < numEyes; ++i) {
-				uint32_t offsetX = i * eyeRenderWidth;
-
-				UpscalingDataCB upscalingData;
-				upscalingData.trueSamplingDim = float2((float)eyeRenderWidth, (float)eyeRenderHeight);
-				upscalingData.eyeOffsetX = offsetX;
-				upscalingDataCB->Update(upscalingData);
-				auto upscalingBuffer = upscalingDataCB->CB();
-				context->CSSetConstantBuffers(0, 1, &upscalingBuffer);
-
-				// u2 is DLSS-only; u3 provides typed depth for VR FSR, flat runtime FSR, DX12 DLSS and VR DLSS.
-				ID3D11UnorderedAccessView* depthOutput = nullptr;
-				if (NeedsTypedDepth(upscaleMethod)) {
-					if (!globals::game::isVR) {
-						depthOutput = typedDepthTexture->uav.get();
-					} else if (upscaleMethod == UpscaleMethod::kFSR) {
-						depthOutput = vrIntermediateLinearDepth[i]->uav.get();
-					} else if (upscaleMethod == UpscaleMethod::kDLSS) {
-						depthOutput = (i == 1) ? vrIntermediateLinearDepth[i]->uav.get() : nullptr;
-					}
-				}
-				ID3D11UnorderedAccessView* uavs[4] = {
-					globals::game::isVR ? vrIntermediateReactiveMask[i]->uav.get() : reactiveMaskTexture->uav.get(),
-					globals::game::isVR ? vrIntermediateTransparencyMask[i]->uav.get() : transparencyCompositionMaskTexture->uav.get(),
-					(upscaleMethod == UpscaleMethod::kDLSS || (globals::features::dx12Control.UsesExclusiveMaterials() && motionVectorCopyTexture)) ? (globals::game::isVR ? vrIntermediateMotionVectors[i]->uav.get() : motionVectorCopyTexture->uav.get()) : nullptr,
-					depthOutput
-				};
-				context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
-				if (globals::features::dx12Control.UsesExclusiveMaterials() && !globals::game::isVR) {
-					ID3D11ShaderResourceView* actualInputs[4]{};
-					ID3D11UnorderedAccessView* actualOutputs[4]{};
-					context->CSGetShaderResources(0,4,actualInputs);
-					context->CSGetUnorderedAccessViews(0,4,actualOutputs);
-					nativeEncoded = eyeRenderWidth && eyeRenderHeight;
-					for (size_t j=0;j<4;++j) {
-						nativeEncoded = nativeEncoded && actualInputs[j] && actualInputs[j]==views[j] && actualOutputs[j] && actualOutputs[j]==uavs[j];
-						if (actualInputs[j]) actualInputs[j]->Release();
-						if (actualOutputs[j]) actualOutputs[j]->Release();
-					}
-				}
-
-				context->Dispatch((eyeRenderWidth + 7) / 8, (eyeRenderHeight + 7) / 8, 1);
-			}
-		}
-
-		ID3D11ShaderResourceView* nullViews[4] = { nullptr, nullptr, nullptr, nullptr };
-		context->CSSetShaderResources(0, ARRAYSIZE(nullViews), nullViews);
-
-		ID3D11UnorderedAccessView* nullUAVs[4] = { nullptr, nullptr, nullptr, nullptr };
-		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(nullUAVs), nullUAVs, nullptr);
-
-		ID3D11Buffer* nullBuffer = nullptr;
-		context->CSSetConstantBuffers(0, 1, &nullBuffer);
-
-		ID3D11ComputeShader* shader = nullptr;
-		context->CSSetShader(shader, nullptr, 0);
-		if (encodeCS && !globals::game::isVR && nativeEncoded)
-			PublishNativeUpscalerInputs(upscaleMethod, eyeRenderWidth, eyeRenderHeight, Util::AsReal(motionVector.texture));
-	};
-
-	if (!foveatedRouteCandidate)
-		encodeTextures();
+	if (!foveatedRouteCandidate && !globals::features::dx12Control.UsesExclusiveMaterials())
+		EncodeUpscalerInputs();
 
 	{
 		CS_GPU_PASS("Upscaling::Upscale");
@@ -3434,7 +3444,7 @@ void Upscaling::Upscale()
 			if (!foveatedRouteCandidate)
 				return false;
 			if (!FoveatedRenderImpl::Preprocess::EncodeUpscalingTextures(*this)) {
-				encodeTextures();
+				EncodeUpscalerInputs();
 				return false;
 			}
 			const bool routeHandled = FoveatedRenderImpl::Core::ExecuteFoveatedRoute(streamline,
@@ -3444,7 +3454,7 @@ void Upscaling::Upscale()
 				motionVectorCopyTexture->resource.get());
 			if (!routeHandled) {
 				logger::warn("[FOVEATED] route preflight failed — falling through to standard {} path", a_methodLabel);
-				encodeTextures();
+				EncodeUpscalerInputs();
 			}
 			return routeHandled;
 		};
@@ -3927,13 +3937,12 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		const bool dx12Reads = (globals::features::dx12Control.RequiresNativeUpscaler() &&
 			(upscaleMethod == UpscaleMethod::kFSR || upscaleMethod == UpscaleMethod::kDLSS)) ||
 			runtimeFSRReads || (upscaleMethod == UpscaleMethod::kDLSS && upscaling.nativeDLSS.GetFailure().empty());
-		const bool directOpaque = globals::features::dx12Control.UsesExclusiveMaterials() &&
-			upscaling.nativeOpaqueOnlyFrame == globals::state->frameCount;
-		if (directOpaque) {
-			const auto engineFrame = globals::game::graphicsState->GetFrameCount();
-			upscaling.nativeCompositeFrame = upscaling.nativeComposite.PublishNativeOpaque(engineFrame, globals::state->frameCount,
-				uint32_t(renderSize.x), uint32_t(renderSize.y), upscaling.dx12SwapChain.d3d12Device.get());
-			if (engineFrame % 120u == 0u) logger::info("[D03] frame={} directNativeColor={} forwardColorExcluded=true", engineFrame, bool(upscaling.nativeCompositeFrame));
+		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+			const auto engineFrame=globals::game::graphicsState->GetFrameCount();
+			const bool overlayReady=globals::deferred->HasNativeForwardOverlay(globals::state->frameCount);
+			globals::deferred->EndNativeForwardOverlay();
+			upscaling.nativeComposite.PrepareFullNativeUpscale(upscaling,scene,engineFrame,globals::state->frameCount,
+				uint32_t(renderSize.x),uint32_t(renderSize.y),overlayReady);
 		} else if (dx12Reads || shadow)
 			upscaling.nativeCompositeFrame = upscaling.nativeComposite.Capture(
 				upscaling.dx12SwapChain.d3d11Device.get(),
@@ -3942,17 +3951,19 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 				upscaling.dx12SwapChain.commandQueue.get(), scene, globals::state->frameCount,
 				static_cast<uint32_t>(renderSize.x), static_cast<uint32_t>(renderSize.y),
 				transfer, shadow, !runtimeFSRReads);
-		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
-			const auto engineFrame = globals::game::graphicsState->GetFrameCount();
-			if (engineFrame % 120u == 0u) {
-				const auto opaque = upscaling.nativeComposite.GetFullNativeFinalColor(engineFrame);
-				logger::info("[D01] frame={} pluginFrame={} late color captured={} opaque published={} opaque application submitted={}", engineFrame, globals::state->frameCount, bool(upscaling.nativeCompositeFrame), bool(opaque), opaque && opaque->applied);
-			}
-		}
+
 	}
 
-	if (globals::features::dx12Control.UsesExclusiveMaterials())
-		upscaling.PublishNativeFrameParameters(uint32_t(nrRenderSize.x), uint32_t(nrRenderSize.y));
+	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+		// The DX11 target is a consumed layer, never an alternative frame.
+		// Clear it after the ordered capture/guide encoding so a failed native
+		// dispatch cannot expose a detached render-resolution raster image.
+		globals::deferred->EndNativeForwardOverlay();
+		globals::d3d::context->OMSetRenderTargets(0,nullptr,nullptr);
+		auto& main=globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		const float empty[4]{0,0,0,0};
+		if (main.RTV) globals::d3d::context->ClearRenderTargetView(Util::AsReal(main.RTV),empty);
+	}
 	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA) {
 		upscaling.PerformUpscaling();
 	} else if (globals::game::isVR) {
