@@ -694,7 +694,7 @@ std::shared_ptr<const DX12Native::NativeWorldFrame> DX12NativeScene::GetWorldFra
 void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 {
 	using namespace DX12Native;
-	const auto* state = globals::state;
+	auto* state = globals::state;
 	if (!globals::features::dx12Control.UsesExclusiveMaterials() || globals::game::isVR ||
 		!state || !globals::game::graphicsState || !state->inWorld || state->nativeFirstPersonDepth ||
 		(state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))

@@ -1421,7 +1421,7 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 	}
 
 	const auto preparedFrame = globals::features::upscaling.nativePreparedFrame;
-	const auto* currentState = globals::state;
+	auto* currentState = globals::state;
 	const bool fullNativeWorld = globals::features::dx12Control.UsesExclusiveMaterials() &&
 		currentState && !globals::game::isVR;
 	const bool coherentWorld = fullNativeWorld && preparedFrame &&

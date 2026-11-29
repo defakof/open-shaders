@@ -97,9 +97,9 @@ void NativeCubemaps::Producer::OnOpaqueRasterReady()
     const auto grid=globals::features::dx12Resources.GetGrid();
     const uint32_t frame=globals::game::graphicsState->GetFrameCount();
     if(!backend || !GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(),backend->d3d11Device.get())) return;
-    const auto gates=DiagnosticGates::FrameMask(frame,globals::state->IsDeveloperMode());
+    const auto gates=DX12Native::DiagnosticGates::FrameMask(frame,globals::state->IsDeveloperMode());
     uint32_t scope=grid && !grid->requested.empty() ? grid->requested.front().scope : 0u;
-    if(DiagnosticGates::Enabled(gates,DiagnosticGates::CubemapGrid)) {
+    if(DX12Native::DiagnosticGates::Enabled(gates,DX12Native::DiagnosticGates::CubemapGrid)) {
         const auto location=Util::GetPlayerSpatialLocation();
         if(location && location->cell && location->cell->IsAttached() &&
             (!location->cell->IsExteriorCell() || location->worldspace))
