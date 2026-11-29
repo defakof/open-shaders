@@ -214,9 +214,18 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         ((raw.pixelDescriptor>>24u)&63u)==8u && snowMask!=0u;
     NativeSnowSurface terrainSnow=(NativeSnowSurface)0;
     bool terrainSnowReady=false;
-    if(proceduralTerrain)
-        terrainSnowReady=NativeEvaluateSnowSurface(1.0,worldPosition,raw.normal,
+    if(proceduralTerrain) {
+        // The prepared layer mask is authoritative. Only interpolate its
+        // authored visible weights; don't run procedural noise on zero coverage.
+        float snowWeight=0.0;
+        [unroll] for(uint layer=0u;layer<8u;++layer) {
+            float contribution=weights[layer]/total;
+            if((snowMask&(1u<<layer))!=0u && contribution>1e-6)
+                snowWeight+=contribution;
+        }
+        terrainSnowReady=NativeEvaluateSnowSurface(saturate(snowWeight),worldPosition,raw.normal,
             NativeProceduralFootprint(worldDx,worldDy),1.0.xxx,!ShadowPerformanceSampling(QualityMode),terrainSnow);
+    }
     const bool disableVertexColors=RasterLandscapeRows.Load(address+40u)!=0u;
     const uint variation=RasterLandscapeRows.Load(address+44u);
     const float3 terrainTint=disableVertexColors ? 1.0.xxx : SrgbToLinear(raw.color.rgb);
@@ -1117,7 +1126,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         float3 dx=0.0,dy=0.0;
         bool needsMaterialFootprint=visible.auxiliaryKind==2u;
         bool needsWarp=false;
-        if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u) &&
+        if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u || visible.auxiliaryKind==2u) &&
            visible.materialOrdinal!=0u && visible.materialOrdinal<=RasterSourceCount) {
             uint prepared=RasterMaterialLookup.Load((visible.materialOrdinal-1u)*4u);
             if(prepared<RasterPreparedSourceCount) {
@@ -1144,8 +1153,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     if(binding.materialIndex<RasterRecordCount) {
                         uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
                         uint controls=RasterMaterialRecords[binding.materialIndex].controls.y;
-                        needsMaterialFootprint=NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured &&
-                            (controls&(1u<<28u))!=0u;
+                        needsMaterialFootprint=needsMaterialFootprint || (NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured &&
+                            (controls&(1u<<28u))!=0u);
                         needsWarp=ParallaxEnabled!=0u && ParallaxWarpFixEnabled!=0u &&
                             (binding.flags&SurfaceParallaxReadyBinding)!=0u && (binding.flags&512u)==0u &&
                             RasterMaterialRecords[binding.materialIndex].textures[2].x<NativeTextureIndexLimit;
@@ -1180,7 +1189,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         bool snowProjector=visible.auxiliaryKind==2u &&
             (visible.pixelDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
             (visible.pixelDescriptor&(1u<<1u))==0u && (lightingTechnique==0u || lightingTechnique==12u || lightingTechnique==15u);
-        if(snowProjector) {
+        if(CollectStats!=0u && snowProjector) {
             uint row=0xffffffffu;
             if(ProjectionRowCount && visible.drawIdentity.x!=0u && visible.drawIdentity.x<=(HasRawInput&0x7fffffffu))
                 row=RasterProjectionLookup.Load((visible.drawIdentity.x-1u)*4u);
