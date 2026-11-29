@@ -1,4 +1,5 @@
 #include "NativeCubemaps.h"
+#include "Features/DX12/DX12NativeDiagnosticGates.h"
 #include "NativeCubemapPolicy.h"
 #include "Features/DX12/DX12FullNativeReconstruction.h"
 #include "Features/DX12/DX12NativeScene.h"
@@ -95,10 +96,18 @@ void NativeCubemaps::Producer::OnOpaqueRasterReady()
     const auto* backend=globals::features::dx12NativeScene.GetNativeBackend();
     const auto grid=globals::features::dx12Resources.GetGrid();
     const uint32_t frame=globals::game::graphicsState->GetFrameCount();
-    if(!backend || !grid || grid->requested.empty() ||
-        !GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(),backend->d3d11Device.get())) return;
+    if(!backend || !GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(),backend->d3d11Device.get())) return;
+    const auto gates=DiagnosticGates::FrameMask(frame,globals::state->IsDeveloperMode());
+    uint32_t scope=grid && !grid->requested.empty() ? grid->requested.front().scope : 0u;
+    if(DiagnosticGates::Enabled(gates,DiagnosticGates::CubemapGrid)) {
+        const auto location=Util::GetPlayerSpatialLocation();
+        if(location && location->cell && location->cell->IsAttached() &&
+            (!location->cell->IsExteriorCell() || location->worldspace))
+            scope=location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
+    }
+    if(!scope) return;
     bool changed=false;
-    Prepare(grid->requested.front().scope,frame,changed);
+    Prepare(scope,frame,changed);
     if(changed) globals::features::nativeIBL.InvalidateGeneration();
     Capture(*backend,nullptr,frame,globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame));
     BeginForward();

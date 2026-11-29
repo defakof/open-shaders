@@ -34,7 +34,7 @@ namespace NativePBR
 	{
 		return RasterDrawCountForConsumer(uint32_t(drawRecords.size()),
 			AllowsRasterEvaluation() && stamp.scope && MatchesRasterPublication(stamp,requested),
-			evidence && evidence->winnerCertified && MatchesRayGeneration(requested));
+			evidence && evidence->winnerCertified && !(diagnosticGates & DX12Native::DiagnosticGates::PixelMask) && MatchesRayGeneration(requested));
 	}
 
 	RawInputCapture::~RawInputCapture()
@@ -142,7 +142,7 @@ namespace NativePBR
 
 	void RawInputCapture::Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 		const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
-		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass)
+		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass, uint32_t diagnosticGates)
 	{
 		published.reset();
 		failure.clear();
@@ -165,6 +165,7 @@ namespace NativePBR
 			}
 			if (!Prepare(backend, stamp, renderWidth, renderHeight)) { if (failure.empty()) failure = "Raw input slot preparation rejected"; return; }
 			active->diagnosticBypass = diagnosticBypass && !allWritersKnown;
+			active->diagnosticGates = diagnosticGates;
 			active->draws = draws;
 			active->drawRecords.assign(drawRecords.begin(), drawRecords.end());
 			active->materialSources.resize(materials.size());

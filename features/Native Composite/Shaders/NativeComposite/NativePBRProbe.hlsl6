@@ -59,6 +59,7 @@ cbuffer ProbeCamera : register(b1)
     uint HasRasterRayMapping;
     uint RasterPreparedSourceCount;
     uint DiagnosticRayProbe;
+    uint DiagnosticGates;
 };
 RWByteAddressBuffer ProbeCounts : register(u1);
 RWByteAddressBuffer ScreenOutput : register(u2);
@@ -989,7 +990,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     // when the raster sidecar corroborates a concrete triangle and depth.
     const bool traced = NativeIsSampled(pixel, ViewSize, QualityMode, ProjectionFrame);
     uint2 rasterMapped;
-    RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection);
+    RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection,DiagnosticGates);
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
         if (visible.auxiliaryKind==2u) {

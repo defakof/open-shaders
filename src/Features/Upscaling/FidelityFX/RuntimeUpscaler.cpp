@@ -18,6 +18,7 @@
 #include "../../../GpuPass.h"
 #include "../../../State.h"
 #include "../../DX12/DX12Control.h"
+#include "../../DX12/DX12NativeDiagnosticGates.h"
 #include "../../DX12/DX12GpuRetirement.h"
 #include "../../ReverseZ.h"
 #include "../../Upscaling.h"
@@ -1497,6 +1498,18 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 
 		if (tryRuntimeUpscaler(requestedRuntimeVersion, fullRenderWidth, fullRenderHeight))
 			return true;
+
+		// Diagnostic retry overrides failure latching only, never input/output
+		// validity or a genuine provider quarantine/device-loss decision.
+		if (fullNativeWorld && globals::game::graphicsState && !runtimeUpscalerQuarantined &&
+			!GraphicsBackend::NativeDeviceLost() &&
+			DX12Native::DiagnosticGates::Enabled(DX12Native::DiagnosticGates::FrameMask(
+				globals::game::graphicsState->GetFrameCount(), currentState->IsDeveloperMode()),
+				DX12Native::DiagnosticGates::ProviderRetry)) {
+			runtimeNativeHistoryDiscontinuous = true;
+			runtimeFallbackResetDispatchesRemaining = std::max(runtimeFallbackResetDispatchesRemaining, runtimeContextCount);
+			return false;
+		}
 
 		if (runtimeCommandContextBusy) {
 			// A busy pool is not a provider fault. Keep the provider armed and reset

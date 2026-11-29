@@ -57,6 +57,7 @@ cbuffer ReconstructionConstants : register(b0)
     float JitterDeltaY;
     uint HasIndirectHistory;
     uint SameEnvironmentRevision;
+    uint DiagnosticGates;
 };
 
 bool ValidRayIdentity(uint2 identity)
@@ -84,9 +85,9 @@ bool ReadVisibleRaster(uint2 p, out uint2 encoded, out uint2 sceneIdentity)
     if (!DecodeRasterDraw(RasterDrawTable,HasRasterInput,encoded,drawAddress,sceneIdentity)) return false;
     const float rawDepth = asfloat(RasterRawDepth.Load(int3(p,0)).w);
     const float finalDepth = Depth.Load(int3(p,0));
-    return RasterParticipation.Load(int3(p,0)).z == 1.0 &&
+    return (RasterParticipation.Load(int3(p,0)).z == 1.0 || (DiagnosticGates & (1u << 6)) != 0u) &&
         isfinite(rawDepth) && isfinite(finalDepth) && finalDepth > 0.0 && finalDepth < 1.0 &&
-        abs(rawDepth-finalDepth) <= 1e-6;
+        (abs(rawDepth-finalDepth) <= 1e-6 || (DiagnosticGates & (1u << 5)) != 0u);
 }
 
 float4 Unpack(uint2 v)

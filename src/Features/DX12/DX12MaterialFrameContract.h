@@ -1,4 +1,5 @@
 #pragma once
+#include "DX12NativeDiagnosticGates.h"
 
 #include <array>
 #include <cmath>
@@ -333,20 +334,21 @@ namespace DX12Native::MaterialFrameContract
 		bool reset = true;
 		uint64_t environmentEpoch = 0;
 		bool screenSpaceReflections = false;
-		constexpr bool CanReuse(const StationaryHistoryIdentity& previous) const
+		constexpr bool CanReuse(const StationaryHistoryIdentity& previous, uint32_t gates = 0u) const
 		{
 			return !reset && frame - previous.frame == 1u && pluginFrame - previous.pluginFrame == 1u &&
 				width && height && width == previous.width && height == previous.height &&
 				scope && scope == previous.scope && (available & previous.available) != 0u &&
-				geometryRevision == previous.geometryRevision && materialRevision == previous.materialRevision;
+				((gates & DiagnosticGates::GeometryRevisionHistory) || geometryRevision == previous.geometryRevision) &&
+				((gates & DiagnosticGates::SceneMaterialHistory) || materialRevision == previous.materialRevision);
 		}
-		constexpr bool CanReuseIndirect(const StationaryHistoryIdentity& previous) const
+		constexpr bool CanReuseIndirect(const StationaryHistoryIdentity& previous, uint32_t gates = 0u) const
 		{
-			return CanReuse(previous) && environmentEpoch && environmentEpoch == previous.environmentEpoch;
+			return CanReuse(previous, gates) && environmentEpoch && environmentEpoch == previous.environmentEpoch;
 		}
-		constexpr bool SameEnvironmentContent(const StationaryHistoryIdentity& previous) const
+		constexpr bool SameEnvironmentContent(const StationaryHistoryIdentity& previous, uint32_t gates = 0u) const
 		{
-			return CanReuseIndirect(previous) && environmentRevision && environmentRevision == previous.environmentRevision && screenSpaceReflections == previous.screenSpaceReflections;
+			return CanReuseIndirect(previous, gates) && environmentRevision && environmentRevision == previous.environmentRevision && screenSpaceReflections == previous.screenSpaceReflections;
 		}
 	};
 

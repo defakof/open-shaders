@@ -87,7 +87,7 @@ namespace DX12Native
 		parameters[2].InitAsShaderResourceView(2);
 		parameters[3].InitAsDescriptorTable(6, depthRanges);
 		parameters[4].InitAsUnorderedAccessView(0);
-		parameters[5].InitAsConstants(22, 0);
+		parameters[5].InitAsConstants(23, 0);
 		parameters[6].InitAsShaderResourceView(4);
 		parameters[7].InitAsShaderResourceView(5);
 		parameters[8].InitAsShaderResourceView(7);
@@ -153,13 +153,18 @@ namespace DX12Native
 				std::memcmp(&a.CameraViewInverse, &b.CameraViewInverse, sizeof(a.CameraViewInverse)) == 0 &&
 				std::memcmp(&a.CameraPosAdjust, &b.CameraPosAdjust, sizeof(a.CameraPosAdjust)) == 0;
 		};
-		if (!history || !history->material || !history->readyFence || history->quality != quality || !stamp.CanReuse(history->historyIdentity) ||
-			(material->rawRasterEvidence && material->rawRasterEvidence->diagnosticBypass) ||
-			(history && history->material && history->material->rawRasterEvidence && history->material->rawRasterEvidence->diagnosticBypass) ||
+		const auto gates = material->rawRasterEvidence ? material->rawRasterEvidence->diagnosticGates : 0u;
+		const auto oldEvidence = history && history->material ? history->material->rawRasterEvidence : nullptr;
+		const auto oldGates = oldEvidence ? oldEvidence->diagnosticGates : 0u;
+		const bool experimentalHistory = (material->rawRasterEvidence && material->rawRasterEvidence->diagnosticBypass) ||
+			(oldEvidence && oldEvidence->diagnosticBypass) || ((gates | oldGates) & DiagnosticGates::PixelMask);
+		if (!history || !history->material || !history->readyFence || history->quality != quality ||
+			gates != oldGates || !stamp.CanReuse(history->historyIdentity, gates) ||
+			(experimentalHistory && !DiagnosticGates::Enabled(gates, DiagnosticGates::DiagnosticHistory)) ||
 			!ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) ||
 			!history->material->IsCoherent(history->frame, history->width, history->height) ||
-			history->material->scene != material->scene ||
-			history->material->rasterMaterialRevision != material->rasterMaterialRevision ||
+			(!DiagnosticGates::Enabled(gates, DiagnosticGates::ScenePointerHistory) && history->material->scene != material->scene) ||
+			(!DiagnosticGates::Enabled(gates, DiagnosticGates::RasterMaterialHistory) && history->material->rasterMaterialRevision != material->rasterMaterialRevision) ||
 			!material->raster->jitter.valid || !history->material->raster->jitter.valid ||
 			(!material->raster->motionValid && !sameCamera(history->material->raster->camera, material->raster->camera)))
 			history.reset();
@@ -314,9 +319,9 @@ namespace DX12Native
 				(evidence && evidence->AllowsRasterEvaluation()) ? 1u : 0u, slot->completeLightingCoverage ? 1u : 0u,
 				slot->direct ? DirectLightingFrame::available : 0u, slot->indirect ? slot->indirect->available : 0u, quality, slot->frame,
 				motion ? 1u : 0u, std::bit_cast<uint32_t>(jitterDelta.x), std::bit_cast<uint32_t>(jitterDelta.y),
-				previous && stamp.CanReuseIndirect(previous->historyIdentity) ? 1u : 0u,
-				previous && stamp.SameEnvironmentContent(previous->historyIdentity) ? 1u : 0u };
-			cmd->SetComputeRoot32BitConstants(5, 22, constants, 0);
+				previous && stamp.CanReuseIndirect(previous->historyIdentity, gates) ? 1u : 0u,
+				previous && stamp.SameEnvironmentContent(previous->historyIdentity, gates) ? 1u : 0u, gates };
+			cmd->SetComputeRoot32BitConstants(5, 23, constants, 0);
 			const D3D12_RESOURCE_BARRIER begin[]{
 				CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
 				CD3DX12_RESOURCE_BARRIER::Transition(slot->samples.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),

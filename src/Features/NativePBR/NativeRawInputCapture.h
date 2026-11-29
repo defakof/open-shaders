@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Features/DX12/DX12FullNativeRasterEvidence.h"
+#include "Features/DX12/DX12NativeDiagnosticGates.h"
 #include "NativeInputOnlyPolicy.h"
 #include "Features/DX12/DX12Resources.h"
 #include "Features/DX12/DX12TextureRevision.h"
@@ -53,6 +54,7 @@ namespace NativePBR
 		uint32_t width = 0, height = 0, draws = 0;
 		// D01: immutable per-publication experimental admission, never actual certification.
 		bool diagnosticBypass = false;
+		uint32_t diagnosticGates = 0;
 		bool AllowsRasterEvaluation() const { return evidence && (evidence->winnerCertified || diagnosticBypass); }
 		// Primary raster identity is frame/scope local. Geometry and scene material
 		// revisions certify only the optional sceneInstance/materialIndex fields.
@@ -74,7 +76,7 @@ namespace NativePBR
 		void Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 			const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
 			DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,
-			std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass = false);
+			std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass = false, uint32_t diagnosticGates = 0);
 		std::shared_ptr<const RawInputFrame> GetForFrame(uint32_t frame) const;
 		std::shared_ptr<const RawInputFrame> Get(DX12Native::MaterialFrameContract::RasterIdentityStamp stamp) const;
 		void Reset();

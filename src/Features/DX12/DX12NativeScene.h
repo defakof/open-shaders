@@ -213,6 +213,8 @@ private:
 		uint32_t knownWriters = 0, unknownWriters = 0;
 		// D02: independent predicate counts; a draw can fail multiple tests.
 		bool diagnosticSample = false, diagnosticRT0Bypass = false, rt0Blend = false, rt0AlphaToCoverage = false;
+		bool nativeDepthBound = false;
+		uint32_t diagnosticGates = 0, diagnosticTargetsRecovered = 0, diagnosticGeometryRecovered = 0;
 		uint32_t rt0WriteMask = 0, diagnosticDraws = 0, diagnosticAdmitted = 0, diagnosticBypassed = 0;
 		uint32_t rejectWriter = 0, rejectIdentityTargets = 0, rejectTargets = 0, rejectReplacement = 0, rejectDepth = 0;
 		uint32_t rejectOpaque = 0, rejectRT0Blend = 0, rejectRT0Mask = 0, rejectGeometry = 0, rejectTopology = 0, rejectRange = 0, rejectBounds = 0, admittedMissingMaterial = 0;

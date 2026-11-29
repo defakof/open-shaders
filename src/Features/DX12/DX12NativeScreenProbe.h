@@ -39,7 +39,7 @@ namespace DX12Native
 			uint32_t width, height, gridWidth, gridHeight, collectStats, parallaxEnabled, parallaxWarpFixEnabled, parallaxShadowEnabled;
 			float mipBias;
 			uint32_t projectionRows, projectionFrame, hasRawInput, quality, transformCount, rasterBindingCount, rasterRecordCount, sceneRecordCount, rasterSourceCount, hasSecondaryScene, hasRasterRayMapping, rasterPreparedSourceCount;
-			uint32_t diagnosticRayProbe;
+			uint32_t diagnosticRayProbe, diagnosticGates;
 		};
 		static_assert(sizeof(Camera) <= 256);
 		struct OutputAllocation
@@ -557,7 +557,7 @@ namespace DX12Native
 				const auto seed=scene ? scene->materialEvaluation : nullptr;
 				const Eval emptyEvaluation{};
 				const auto& evaluation=seed ? *seed : emptyEvaluation;
-				const bool mappedScene=scene && rawInputs && !rawInputs->diagnosticBypass && rawInputs->MatchesRayGeneration(
+				const bool mappedScene=scene && rawInputs && !rawInputs->diagnosticBypass && !(rawInputs->diagnosticGates & DiagnosticGates::PixelMask) && rawInputs->MatchesRayGeneration(
 					{frame,scene->scope,scene->geometryRevision,evaluation.revision});
 				const uint32_t gridWidth=fullResolution?width:kWidth, gridHeight=fullResolution?height:kHeight;
 				const uint64_t count=uint64_t(gridWidth)*gridHeight;
@@ -710,7 +710,7 @@ namespace DX12Native
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
 					slot->scene ? 1u : 0u, mappedScene ? 1u : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->rasterSourceCount : 0u,
-					fullResolution ? 0u : 0x44585031u};
+					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u};
 				void* mapped=nullptr; const D3D12_RANGE noRead{};
 				Eval::Check(slot->camera->Map(0,&noRead,&mapped));
 				std::memcpy(mapped,&constants,sizeof(constants)); slot->camera->Unmap(0,nullptr);
