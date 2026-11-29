@@ -1768,13 +1768,18 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 		return entry->snapshot;
 	}
 	if (entry && !(textures && textures->oversized)) {
+		// The texture observation cache can evict and recreate an exact
+		// immutable value. Pointer churn alone is not a material revision.
+		const bool unchanged=entry->snapshot && entry->property==identity &&
+			entry->material==materialIdentity && *entry->snapshot==*result;
 		entry->property = identity;
 		entry->material = materialIdentity;
 		entry->scalars = std::move(scalars);
 		entry->textures = std::move(textures);
-		entry->snapshot = result;
+		if (!unchanged) entry->snapshot = result;
 		entry->ordinaryCatalog = ordinaryEligible ? classificationCatalog : nullptr;
 		entry->ordinaryEligible = ordinaryEligible;
+		return entry->snapshot;
 	}
 	return result;
 }

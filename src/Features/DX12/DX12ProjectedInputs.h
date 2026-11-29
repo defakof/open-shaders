@@ -264,7 +264,7 @@ namespace DX12Native
 		void CacheSubmitted(const ProjectedInputFrame& frame)
 		{
 			for (const auto& texture : frame.textures) {
-				if ((!texture.immutable && !texture.contentRevision) ||
+				if (!texture.source || (!texture.immutable && !texture.contentRevision) ||
 					(!texture.uploaded && texture.bridge) || !texture.resource || texture.nativeBytes > kCacheBudget)
 					continue;
 				if (std::ranges::any_of(immutableCache, [&](const auto& item) {
@@ -732,7 +732,15 @@ namespace DX12Native
 						const auto index=records[i].textures[role];
 						if (index==UINT32_MAX) continue;
 						auto& texture=pending->textures[index];
-						texture.persistentPinned=true;
+						// Cache hits can share the resource with an older transfer
+						// slot that still owns a mutable decode bridge. Pin every
+						// alias, not only the current descriptor-table entry.
+						auto* resource=texture.resource.get();
+						for (const auto& frameSlot:slots) if (frameSlot)
+							for (auto& alias:frameSlot->textures)
+								if (alias.resource.get()==resource) alias.persistentPinned=true;
+						for (auto& alias:immutableCache)
+							if (alias.texture.resource.get()==resource) alias.texture.persistentPinned=true;
 						snow->textures[role]=texture;
 						auto& native=snow->textures[role];
 						native.source=nullptr; native.bridge.reset(); native.uploaded=false; native.bytes=native.nativeBytes;
