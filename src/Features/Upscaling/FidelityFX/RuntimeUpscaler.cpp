@@ -1508,7 +1508,7 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 			// Try the runtime FSR3 provider in the upscaler DLL before falling back to the host SDK.
 			// CanUseRuntimeUpscalerPath() re-check: the upgrade attempt above may have just quarantined
 			// the provider, which must stop this fallback from dispatching into it too.
-			if (runtimeUpgradeRequested && ShouldUseRuntimeUpscalerForFSR() && CanUseRuntimeUpscalerPath()) {
+			if (!nativeOnly && runtimeUpgradeRequested && ShouldUseRuntimeUpscalerForFSR() && CanUseRuntimeUpscalerPath()) {
 				LatchRuntimeUpgradeFailure();
 				runtimeFallbackResetDispatchesRemaining = std::max(runtimeFallbackResetDispatchesRemaining, runtimeContextCount);
 				const uint32_t fallbackRenderWidth = splitPerEyeContexts ? fullRenderWidth : a_renderWidth;

@@ -3307,9 +3307,11 @@ void Upscaling::EncodeUpscalerInputs()
 	auto renderer = globals::game::renderer;
 	context->OMSetRenderTargets(0,nullptr,nullptr);
 	auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
-	if (globals::state->isMainMenuOpen && !globals::state->isLoadingMenuOpen && !globals::state->worldRenderedThisFrame)
-		FillMenuCameraMotionVectors();
-	else menuCameraMVsValid=false;
+	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+		if (globals::state->isMainMenuOpen && !globals::state->isLoadingMenuOpen && !globals::state->worldRenderedThisFrame)
+			FillMenuCameraMotionVectors();
+		else menuCameraMVsValid=false;
+	}
 	CS_GPU_PASS("Upscaling::EncodeTextures");
 
 	// VR: ensure per-eye intermediate textures exist before the dispatch writes into them
@@ -3418,10 +3420,11 @@ void Upscaling::Upscale()
 	// Camera-only synthesized MVs are only valid for a static flat menu background.
 	// Loading screens and any real scene rendered behind a menu (VR Playroom) have
 	// their own motion the camera-derived MVs can't represent, so keep the reset.
-	if (globals::state->isMainMenuOpen && !globals::state->isLoadingMenuOpen && !globals::state->worldRenderedThisFrame)
-		FillMenuCameraMotionVectors();
-	else
-		menuCameraMVsValid = false;
+	if (!globals::features::dx12Control.UsesExclusiveMaterials()) {
+		if (globals::state->isMainMenuOpen && !globals::state->isLoadingMenuOpen && !globals::state->worldRenderedThisFrame)
+			FillMenuCameraMotionVectors();
+		else menuCameraMVsValid = false;
+	}
 
 	// The foveated route encodes its own masks, so the standard encode only runs when it is skipped or fails.
 	const bool foveatedRouteCandidate = !globals::features::dx12Control.UsesExclusiveMaterials() && FoveatedRenderImpl::Bridge::IsRouteActive() && globals::game::isVR &&
@@ -3920,9 +3923,16 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		upscaling.nativeCompositeFrame.reset();
 		DX12Native::lastCompositeShadowResult.store(DX12Native::CompositeShadowResult::NotCaptured, std::memory_order_relaxed);
 	}
-	if (nativeActive && upscaling.loaded && !globals::game::isVR &&
-		(globals::features::dx12Control.UsesExclusiveMaterials() ||
-			globals::features::dx12NativeScene.GetFrameNativeMode() != DX12::SCMNativeMode::Disabled) &&
+	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+		auto* renderer=globals::game::renderer;
+		auto* scene=renderer ? Util::AsReal(renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture) : nullptr;
+		const auto engineFrame=globals::game::graphicsState ? globals::game::graphicsState->GetFrameCount() : UINT32_MAX;
+		const bool overlayReady=globals::deferred->HasNativeForwardOverlay(globals::state->frameCount);
+		globals::deferred->EndNativeForwardOverlay();
+		upscaling.nativeComposite.PrepareFullNativeUpscale(upscaling,scene,engineFrame,globals::state->frameCount,
+			uint32_t(nrRenderSize.x),uint32_t(nrRenderSize.y),overlayReady);
+	} else if (nativeActive && upscaling.loaded && !globals::game::isVR &&
+		globals::features::dx12NativeScene.GetFrameNativeMode() != DX12::SCMNativeMode::Disabled &&
 		globals::game::graphicsState &&
 		upscaling.dx12SwapChain.EnsureSharedDevice()) {
 		auto* renderer = globals::game::renderer;
@@ -3937,13 +3947,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		const bool dx12Reads = (globals::features::dx12Control.RequiresNativeUpscaler() &&
 			(upscaleMethod == UpscaleMethod::kFSR || upscaleMethod == UpscaleMethod::kDLSS)) ||
 			runtimeFSRReads || (upscaleMethod == UpscaleMethod::kDLSS && upscaling.nativeDLSS.GetFailure().empty());
-		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
-			const auto engineFrame=globals::game::graphicsState->GetFrameCount();
-			const bool overlayReady=globals::deferred->HasNativeForwardOverlay(globals::state->frameCount);
-			globals::deferred->EndNativeForwardOverlay();
-			upscaling.nativeComposite.PrepareFullNativeUpscale(upscaling,scene,engineFrame,globals::state->frameCount,
-				uint32_t(renderSize.x),uint32_t(renderSize.y),overlayReady);
-		} else if (dx12Reads || shadow)
+		if (dx12Reads || shadow)
 			upscaling.nativeCompositeFrame = upscaling.nativeComposite.Capture(
 				upscaling.dx12SwapChain.d3d11Device.get(),
 				upscaling.dx12SwapChain.d3d11Context.get(),

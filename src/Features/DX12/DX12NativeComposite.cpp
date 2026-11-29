@@ -101,6 +101,7 @@ namespace DX12Native
 		bool returnColorToDX11, bool publishReconstructedMask, std::shared_ptr<const FullNativeFinalColorFrame> opaque)
 	{
 		const bool forwardComposite=bool(opaque);
+		if (globals::features::dx12Control.UsesExclusiveMaterials() && !forwardComposite) return {};
 		if (forwardComposite && (!opaque->color || !opaque->color->resource || !opaque->readyFence ||
 			!MaterialFrameContract::ValidProducerSignal(opaque->readyValue,opaque->readyFence->GetCompletedValue()) ||
 			opaque->width!=width || opaque->height!=height || opaque->applied)) return {};
@@ -125,12 +126,13 @@ namespace DX12Native
 		if (FAILED(device12->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
 			!(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE))
 			return {};
-		const bool supportsShadow = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
-		                            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) &&
+		const bool supportsStore = (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
 		                            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+		const bool supportsShadow = supportsStore && (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD);
+		const bool outputUAV = forwardComposite ? supportsStore : supportsShadow;
 		if (forwardComposite) {
 			winrt::com_ptr<ID3D12Device> opaqueDevice;
-			if (!supportsShadow || FAILED(opaque->color->resource->GetDevice(IID_PPV_ARGS(opaqueDevice.put()))) || opaqueDevice.get()!=device12) return {};
+			if (!supportsStore || FAILED(opaque->color->resource->GetDevice(IID_PPV_ARGS(opaqueDevice.put()))) || opaqueDevice.get()!=device12) return {};
 			// kMAIN must actually store independent RGB and alpha.
 			if (desc.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT && desc.Format!=DXGI_FORMAT_R32G32B32A32_FLOAT &&
 				desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM && desc.Format!=DXGI_FORMAT_R10G10B10A2_UNORM) return {};
@@ -216,8 +218,8 @@ namespace DX12Native
 			if (recreate) {
 				// Reuse open-RT's two-image, four-slot DXGI budget and lifetime policy.
 				const auto allocationDesc = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format,
-					desc.Width, desc.Height, 1, 1, 1, 0,
-					supportsShadow ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+					forwardComposite ? width : desc.Width, forwardComposite ? height : desc.Height, 1, 1, 1, 0,
+					outputUAV ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
 				const auto allocation = device12->GetResourceAllocationInfo(0, 1, &allocationDesc).SizeInBytes;
 				const uint64_t imageCount = returnColorToDX11 ? 3ull : 2ull;
 				if (allocation == UINT64_MAX || allocation > (UINT64_MAX - kSlotOverheadBytes) / imageCount)
@@ -257,8 +259,9 @@ namespace DX12Native
 				replacement->hasReturn = returnColorToDX11;
 				replacement->forwardComposite = forwardComposite;
 				auto sharedDesc = desc;
+				if (forwardComposite) { sharedDesc.Width=width; sharedDesc.Height=height; }
 				sharedDesc.Usage = D3D11_USAGE_DEFAULT;
-				sharedDesc.BindFlags = 0;
+				sharedDesc.BindFlags = forwardComposite ? D3D11_BIND_SHADER_RESOURCE : 0;
 				sharedDesc.CPUAccessFlags = 0;
 				sharedDesc.MiscFlags = 0;
 				replacement->shared = std::make_unique<WrappedResource>(sharedDesc, device11, device12, "NativeComposite::RasterInput");
@@ -272,7 +275,7 @@ namespace DX12Native
 				const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
 				const auto texture = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format,
 					forwardComposite ? width : desc.Width, forwardComposite ? height : desc.Height, 1, 1, 1, 0,
-					supportsShadow ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+					outputUAV ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
 				DX::ThrowIfFailed(device12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
 					&texture, D3D12_RESOURCE_STATE_COMMON, nullptr,
 					IID_PPV_ARGS(replacement->frame->color.put())));
@@ -378,7 +381,10 @@ namespace DX12Native
 			slot->frame->producerFence = nullptr;
 			slot->frame->producerValue = 0;
 			producerSignalled = true;
-			context11->CopyResource(slot->shared->resource11, source);
+			if (forwardComposite) {
+				const D3D11_BOX region{0,0,0,width,height,1};
+				context11->CopySubresourceRegion(slot->shared->resource11,0,0,0,0,source,0,&region);
+			} else context11->CopyResource(slot->shared->resource11, source);
 			const uint64_t inputValue = slot->fence.Next();
 			DX::ThrowIfFailed(context11->Signal(slot->fence.fence11.get(), inputValue));
 			DX::ThrowIfFailed(queue->Wait(slot->fence.fence12.get(), inputValue));
@@ -677,15 +683,17 @@ namespace DX12Native
 	{
 		CS_GPU_PASS("NativeComposite::PrepareUpscale");
 		upscaling.nativeCompositeFrame.reset();
+		upscaling.nativePreparedFrame.reset();
+		if (!upscaling.loaded || globals::game::isVR || !globals::d3d::context) return;
+		globals::d3d::context->OMSetRenderTargets(0,nullptr,nullptr);
 		auto opaque=GetFullNativeFinalColor(engineFrame);
-		if (overlayReady && opaque) {
-			auto& swap=upscaling.dx12SwapChain;
+		auto& swap=upscaling.dx12SwapChain;
+		if (overlayReady && opaque && swap.EnsureSharedDevice()) {
 			const auto transfer=globals::features::linearLighting.IsLinearLightingActive() ? Transfer::Linear : Transfer::LegacyScene;
 			upscaling.nativeCompositeFrame=Capture(swap.d3d11Device.get(),swap.d3d11Context.get(),
 				swap.d3d12Device.get(),swap.commandQueue.get(),forward,pluginFrame,width,height,transfer,{},false,false,std::move(opaque));
 		}
 		// All provider inputs are prepared at this boundary, not during dispatch.
-		upscaling.PublishNativeFrameParameters(width,height);
 		upscaling.EncodeUpscalerInputs();
 		if (engineFrame%120u==0u) logger::info("[D04] frame={} overlayReady={} composite={} guides={} noFallback=true",
 			engineFrame,overlayReady,bool(upscaling.nativeCompositeFrame),
