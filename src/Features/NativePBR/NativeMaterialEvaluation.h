@@ -52,6 +52,7 @@ namespace DX12Native
 		std::vector<std::shared_ptr<const RasterRecipeSource>> rasterRecipes;
 		uint32_t compiledRasterSources = 0, reusedRasterSources = 0;
 
+		std::shared_ptr<void> preparationMemory;
 		TextureCache textures;
 		std::vector<std::shared_ptr<const Texture>> poolTextures;
 		winrt::com_ptr<ID3D12Resource> records, bindings, rasterLandscapeRows;

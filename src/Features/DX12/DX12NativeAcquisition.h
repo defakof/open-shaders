@@ -25,6 +25,7 @@ namespace DX12Native::Acquisition
 		uint64_t scope = 0, identity = 0, revision = 0;
 		Dependency dependency{};
 		uint32_t property = 0;
+		uint64_t generation = 0;
 		bool operator==(const Key&) const = default;
 	};
 	struct KeyHash
@@ -33,7 +34,7 @@ namespace DX12Native::Acquisition
 		{
 			size_t h = std::hash<uint64_t>{}(key.scope);
 			const auto add = [&h](uint64_t v) { h ^= std::hash<uint64_t>{}(v) + 0x9e3779b9u + (h << 6u) + (h >> 2u); };
-			add(key.identity); add(key.revision); add(static_cast<uint8_t>(key.dependency)); add(key.property);
+			add(key.identity); add(key.revision); add(static_cast<uint8_t>(key.dependency)); add(key.property); add(key.generation);
 			return h;
 		}
 	};
@@ -115,7 +116,7 @@ namespace DX12Native::Acquisition
 		{
 			auto lock = AcquireLock();
 			if (!request.key.scope || !request.key.identity || !request.key.revision || !request.consumers ||
-				(scopeRequired && request.key.scope != activeScope))
+				(scopeRequired && (request.key.scope != activeScope || request.key.generation != Generation())))
 				return {};
 			if (auto cached = retained.find(request.key); cached != retained.end()) {
 				auto& e = cached->second;
@@ -195,6 +196,7 @@ namespace DX12Native::Acquisition
 		}
 
 		uint64_t AdmissionGeneration() const { return admissionGeneration.load(std::memory_order_acquire); }
+		uint64_t Generation() const { return lifecycleGeneration.load(std::memory_order_acquire); }
 		uint64_t EventGeneration() const { return eventGeneration.load(std::memory_order_acquire); }
 		// Drain only on a scheduler notification, not a frame poll. The latest
 		// permission per stable subscription supersedes older undelivered events.
@@ -398,6 +400,8 @@ namespace DX12Native::Acquisition
 			e->state = State::Cancelled;
 			++e->permission; ++counters.permissions;
 			Emit(ticket.key, *e);
+			auto displaced = std::move(e->data);
+			lock.unlock();
 			return true;
 		}
 
@@ -482,6 +486,7 @@ namespace DX12Native::Acquisition
 		void Reset(uint64_t scope = 0)
 		{
 			auto lock = AcquireLock();
+			lifecycleGeneration.fetch_add(1, std::memory_order_release);
 			// A future draw executor must quiesce before reset; none is installed.
 			for (auto& [key, e] : entries) {
 				Disarm(key, e);
@@ -616,6 +621,7 @@ namespace DX12Native::Acquisition
 		std::unordered_map<uint64_t, Event> notifications;
 		std::array<std::atomic<uint32_t>, kArmedBuckets> armedIndex{};
 		std::atomic<uint64_t> eventGeneration{1}, admissionGeneration{1};
+		std::atomic<uint64_t> lifecycleGeneration{1};
 		uint64_t nextSerial = 0;
 		Counters counters{};
 		DrawPolicy drawPolicy{};

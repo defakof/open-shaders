@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <utility>
+#include <unordered_map>
 
 namespace Util
 {
@@ -16,6 +17,7 @@ namespace Util
 	// Separate admission quotas prevent a burst of new rigid meshes from
 	// using the slots needed by the other preparation producers.
 	inline constexpr std::array<uint32_t, kRuntimePreparationLaneCount> kRuntimePreparationLaneLimits{ 3, 2, 2, 4, 3, 2 };
+	inline constexpr std::array<uint32_t, kRuntimePreparationLaneCount> kRuntimePreparationRunningLimits{ 1, 1, 1, 1, 2, 1 };
 	constexpr bool ValidRuntimePreparationLane(RuntimePreparationLane lane)
 	{
 		return static_cast<std::size_t>(lane) < kRuntimePreparationLaneCount;
@@ -31,6 +33,7 @@ namespace Util
 		uint64_t id = 0;
 		RuntimeReservationStatus status = RuntimeReservationStatus::Unavailable;
 		uint64_t capacityGeneration = 0;
+		std::shared_ptr<void> snapshotOwnership;
 	};
 
 	/** @brief Lifetime-safe access to the existing runtime task dispatcher.
@@ -59,27 +62,51 @@ namespace Util
 		// The retained atomic may be read safely after dispatcher shutdown.
 		uint64_t CapacityGeneration() const
 		{
-			return capacityGeneration ? capacityGeneration->load(std::memory_order_acquire) : 0;
+			return (capacityGeneration ? capacityGeneration->load(std::memory_order_acquire) : 0) +
+				memoryGeneration->load(std::memory_order_acquire);
 		}
 
 		// A placeholder counts against admission quotas but is not dispatchable.
 		// Acquisition occurs outside all scheduler locks. Complete with an empty
 		// task to cancel, including on exception or a rejected engine snapshot.
-		RuntimeReservationResult TryReserveDetailed(RuntimePreparationLane lane)
+		RuntimeReservationResult TryReserveDetailed(RuntimePreparationLane lane, uint64_t bytes = 0)
 		{
 			std::scoped_lock lock(mutex);
 			if (!submitter) return {0, RuntimeReservationStatus::Closed, CapacityGeneration()};
 			if (!ValidRuntimePreparationLane(lane)) return {0, RuntimeReservationStatus::Unavailable, CapacityGeneration()};
-			if (detailedReserver) return detailedReserver(lane);
-			if (!reserver) return {0, RuntimeReservationStatus::Unavailable, CapacityGeneration()};
-			const auto id = reserver(lane);
-			return {id, id ? RuntimeReservationStatus::Admitted : RuntimeReservationStatus::Failed, CapacityGeneration()};
+			if (bytes > kSnapshotByteLimit) return {0, RuntimeReservationStatus::Unavailable, CapacityGeneration()};
+			const auto used = liveSnapshotBytes->load(std::memory_order_acquire);
+			if (bytes > kSnapshotByteLimit - used) return {0, RuntimeReservationStatus::AwaitingCapacity, CapacityGeneration()};
+			RuntimeReservationResult result;
+			if (detailedReserver) result = detailedReserver(lane);
+			else if (reserver) {
+				result.id = reserver(lane);
+				result.status = result.id ? RuntimeReservationStatus::Admitted : RuntimeReservationStatus::Failed;
+			}
+			result.capacityGeneration = CapacityGeneration();
+			if (result.id && bytes) {
+				try {
+					auto lease = std::make_shared<SnapshotLease>(liveSnapshotBytes, memoryGeneration, bytes);
+					snapshotReservations.emplace(result.id, lease);
+					result.snapshotOwnership = std::move(lease);
+				}
+				catch (...) { if (completer) (void)completer(result.id, {}); throw; }
+			}
+			return result;
 		}
 		uint64_t TryReserve(RuntimePreparationLane lane) { return TryReserveDetailed(lane).id; }
 		bool CompleteReservation(uint64_t id, Task task = {})
 		{
 			std::scoped_lock lock(mutex);
-			return id && completer && completer(id, std::move(task));
+			if (!id || !completer) return false;
+			auto found = snapshotReservations.find(id);
+			if (found == snapshotReservations.end()) return completer(id, std::move(task));
+			const bool cancelled = !task;
+			auto lease = found->second;
+			if (task) task = [lease, work = std::move(task)] { work(); };
+			const bool accepted = completer(id, std::move(task));
+			if (accepted || cancelled) snapshotReservations.erase(found);
+			return accepted;
 		}
 
 		bool TrySubmit(Task task) { return TrySubmit(RuntimePreparationLane::General, std::move(task)); }
@@ -96,9 +123,24 @@ namespace Util
 			reserver = {};
 			completer = {};
 			detailedReserver = {};
+			snapshotReservations.clear();
 		}
+		/** @brief Bytes held by admitted snapshots, including cancelled running tasks. */
+		uint64_t SnapshotBytes() const { return liveSnapshotBytes->load(std::memory_order_acquire); }
 
 	private:
+		static constexpr uint64_t kSnapshotByteLimit = 256ull * 1024ull * 1024ull;
+		struct SnapshotLease
+		{
+			std::shared_ptr<std::atomic<uint64_t>> counter, generation;
+			uint64_t bytes;
+			SnapshotLease(std::shared_ptr<std::atomic<uint64_t>> count, std::shared_ptr<std::atomic<uint64_t>> version, uint64_t size) :
+				counter(std::move(count)), generation(std::move(version)), bytes(size) { counter->fetch_add(bytes, std::memory_order_release); }
+			~SnapshotLease() { counter->fetch_sub(bytes, std::memory_order_release); generation->fetch_add(1, std::memory_order_release); }
+		};
+		const std::shared_ptr<std::atomic<uint64_t>> liveSnapshotBytes = std::make_shared<std::atomic<uint64_t>>(0);
+		const std::shared_ptr<std::atomic<uint64_t>> memoryGeneration = std::make_shared<std::atomic<uint64_t>>(0);
+		std::unordered_map<uint64_t, std::shared_ptr<SnapshotLease>> snapshotReservations;
 		std::mutex mutex;
 		TaggedSubmitter submitter;
 		Reserver reserver;

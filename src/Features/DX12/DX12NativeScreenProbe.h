@@ -65,6 +65,8 @@ namespace DX12Native
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs;
 			std::shared_ptr<const Eval> rasterEvaluation;
 			std::vector<Eval::Upload> rasterUploads;
+			winrt::com_ptr<ID3D12CommandAllocator> rasterUploadAllocator;
+			winrt::com_ptr<ID3D12GraphicsCommandList> rasterUploadCommands;
 			winrt::com_ptr<ID3D12Resource> projectionLookup, transforms, emptyTable, rasterMaterialLookup, rasterProjectionLookup;
 			std::shared_ptr<OutputAllocation> output;
 			winrt::com_ptr<ID3D12Resource> readback, camera, counters, counterInit;
@@ -99,19 +101,23 @@ namespace DX12Native
 		{
 			uint32_t scope = 0, queuedFrame = 0, budgetRejected = 0;
 			uint64_t revision = 0;
-			std::vector<Source> sources;
+			std::vector<Source> sources, requestedSources;
 			std::shared_ptr<const Eval> seed, previous;
 			std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalog;
 			std::shared_ptr<const Eval> result;
 			std::vector<Eval::Upload> uploads;
+			winrt::com_ptr<ID3D12CommandAllocator> uploadAllocator;
+			winrt::com_ptr<ID3D12GraphicsCommandList> uploadCommands;
 			std::string failure;
 			std::shared_ptr<Acquisition::Coordinator> authority;
 			Acquisition::Ticket ticket;
 			Acquisition::Status completion;
 			uint64_t subscription = 0;
+			std::shared_ptr<void> snapshotMemory;
 			~RasterPreparation() { if (authority && ticket) (void)authority->Cancel(ticket); }
 		};
 		static constexpr uint64_t kRasterConsumer = 1ull << 0;
+		static constexpr uint32_t kRasterMaterialProperty = 0x52415354u;
 		static constexpr uint32_t kCpuPrepared = 1u, kGpuResident = 2u, kCompleteTextures = 4u;
 		std::shared_ptr<Acquisition::Coordinator> rasterAuthority;
 		uint64_t rasterEventGeneration = 0;
@@ -188,13 +194,25 @@ namespace DX12Native
 			if (!gate || !rasterAuthority || rasterJob) return;
 			if (failedRasterPreparation && failedRasterPreparation->scope == scope &&
 				failedRasterPreparation->catalog == catalog && failedRasterPreparation->seed == seed && !rasterRetryPermission.admitted) {
-				const auto mapped = MapRasterSources(sources, failedRasterPreparation->sources);
+				const auto mapped = MapRasterSources(sources, failedRasterPreparation->requestedSources);
 				if (std::ranges::none_of(mapped, [](uint32_t row) { return row == UINT32_MAX; })) return;
 			}
 			// A saturated scheduler is not a missing material revision. Wait for
 			// its coalesced capacity permission before rebuilding the input batch.
 			if (blockedRasterGate.lock()==gate && blockedRasterGeneration==gate->CapacityGeneration()) return;
-			const auto admission=gate->TryReserveDetailed(Util::RuntimePreparationLane::Material);
+			uint64_t snapshotBytes = 0;
+			std::unordered_set<const DX12::PreparedMaterialSource*> accountedSources;
+			const auto account = [&](std::span<const Source> values) {
+				for (const auto& source : values) if (source && accountedSources.insert(source.get()).second) {
+					const uint64_t recipes = source->rasterLandscapeLayers == 6u ? 8u : 1u;
+					snapshotBytes += source->ByteSize() + sizeof(Eval::RasterRecipeSource) +
+						recipes * (sizeof(NativePBR::Recipe) + sizeof(NativePBR::GpuMaterialRecord)) + source->ByteSize() * 2u;
+				}
+			};
+			account(sources);
+			if (rasterCacheScope == scope) account(rasterSources);
+			const auto admission=gate->TryReserveDetailed(Util::RuntimePreparationLane::Material, snapshotBytes);
+			TracyPlot("NativePBR::AdmittedSnapshotBytes", int64_t(gate->SnapshotBytes()));
 			if (!admission.id) {
 				blockedRasterGate=gate;
 				blockedRasterGeneration=admission.capacityGeneration;
@@ -207,6 +225,8 @@ namespace DX12Native
 				if (reservation) (void)gate->CompleteReservation(reservation);
 			});
 			auto job=std::make_shared<RasterPreparation>();
+			job->snapshotMemory = admission.snapshotOwnership;
+			job->requestedSources.assign(sources.begin(), sources.end());
 			job->scope=scope; job->queuedFrame=frame; job->revision=++nextRasterRevision; job->catalog=std::move(catalog);
 			job->seed=std::move(seed); job->previous=rasterCache;
 			uint64_t bytes=0;
@@ -245,7 +265,8 @@ namespace DX12Native
 			const auto retryMapping = MapRasterSources(job->sources, retrySources);
 			const bool sameDependencies = job->sources.size() == retrySources.size() &&
 				std::ranges::none_of(retryMapping, [](uint32_t row) { return row == UINT32_MAX; });
-			if (rasterRetryPermission.admitted && rasterRetryPermission.ticket.key.scope == scope && sameDependencies) {
+			if (rasterRetryPermission.admitted && rasterRetryPermission.ticket.key.scope == scope &&
+				rasterRetryPermission.ticket.key.generation == rasterAuthority->Generation() && sameDependencies) {
 				request = rasterRetryPermission;
 				rasterRetryPermission = {};
 			} else {
@@ -253,7 +274,7 @@ namespace DX12Native
 				if (rasterRetryPermission.ticket) (void)job->authority->Cancel(rasterRetryPermission.ticket);
 				rasterResidencyTicket = {}; rasterRetryPermission = {};
 				request = job->authority->Submit({
-					{scope, nextBatchIdentity.fetch_add(1, std::memory_order_relaxed), 1u, Acquisition::Dependency::Material, 0x52415354u},
+					{scope, nextBatchIdentity.fetch_add(1, std::memory_order_relaxed), 1u, Acquisition::Dependency::Material, kRasterMaterialProperty, job->authority->Generation()},
 					kRasterConsumer, 0u, kCpuPrepared | kGpuResident | kCompleteTextures});
 			}
 			if (!request.admitted) return;
@@ -270,8 +291,20 @@ namespace DX12Native
 					const Eval::TextureCache empty;
 					const auto& previous=retained->previous ? retained->previous->textures :
 						(retained->seed ? retained->seed->textures : empty);
-					retained->result=Eval::PrepareRasterBindings(device.get(),retained->sources,retained->revision,
+					auto result=Eval::PrepareRasterBindings(device.get(),retained->sources,retained->revision,
 						retained->catalog,retained->seed.get(),previous,retained->uploads,retained->previous.get());
+					if (result && !retained->uploads.empty()) {
+						ZoneScopedN("NativePBR::RecordPreparedUploads");
+						Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(retained->uploadAllocator.put())));
+						retained->uploadAllocator->SetName(L"NativePBR::PreparedUploadAllocator");
+						Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, retained->uploadAllocator.get(), nullptr,
+							IID_PPV_ARGS(retained->uploadCommands.put())));
+						retained->uploadCommands->SetName(L"NativePBR::PreparedUploadCommands");
+						Eval::RecordUploads(retained->uploadCommands.get(), retained->uploads);
+						Eval::Check(retained->uploadCommands->Close());
+					}
+					if (result) result->preparationMemory = retained->snapshotMemory;
+					retained->result = std::move(result);
 					if (!retained->result) retained->failure="Raster residency budget or recipe preparation unavailable";
 				} catch (const std::exception& e) { retained->failure=e.what(); }
 				catch (...) { retained->failure="Raster material preparation failed"; }
@@ -664,6 +697,12 @@ namespace DX12Native
 							if (rasterRetryPermission.admitted) rasterJob->ticket = {};
 							else (void)rasterJob->authority->Cancel(rasterJob->ticket);
 							failedRasterPreparation = std::move(rasterJob); lastRasterFailure=frame;
+							failedRasterPreparation->snapshotMemory.reset();
+							failedRasterPreparation->uploads.clear();
+							failedRasterPreparation->uploadCommands = nullptr;
+							failedRasterPreparation->uploadAllocator = nullptr;
+							failedRasterPreparation->previous.reset();
+							logger::warn("NativePBR material preparation failed: {}", failure);
 						} else preparedJob=rasterJob;
 					}
 					if (preparedJob && rasterCache && rasterCacheScope==scope && rasterCatalog==catalog) {
@@ -697,7 +736,14 @@ namespace DX12Native
 							if (trace) logger::info("[D14] frame={} rejected material generation={} retained={} lostVisibleRows={} age={}",frame,
 								preparedJob->revision,rasterCache->revision,lost,frame-preparedJob->queuedFrame);
 							preparedJob.reset();
-							CancelRasterPreparation();
+							(void)rasterJob->authority->Cancel(rasterJob->ticket);
+							failedRasterPreparation = std::move(rasterJob);
+							failedRasterPreparation->result.reset();
+							failedRasterPreparation->uploads.clear();
+							failedRasterPreparation->uploadCommands = nullptr;
+							failedRasterPreparation->uploadAllocator = nullptr;
+							failedRasterPreparation->snapshotMemory.reset();
+							failedRasterPreparation->previous.reset();
 							lastRasterFailure=frame;
 						}
 					}
@@ -849,7 +895,11 @@ namespace DX12Native
 					slot->projection=std::move(projection);
 				if (fullResolution) slot->rawInputs=std::move(rawInputs);
 				slot->rasterEvaluation=selectedRaster;
-				if (preparedJob) slot->rasterUploads=preparedJob->uploads;
+				if (preparedJob) {
+					slot->rasterUploads=preparedJob->uploads;
+					slot->rasterUploadAllocator=preparedJob->uploadAllocator;
+					slot->rasterUploadCommands=preparedJob->uploadCommands;
+				}
 				if (rasterRemap.empty()) rasterRemap.push_back(UINT32_MAX);
 				slot->rasterMaterialLookup=Eval::Table(device,rasterRemap);
 				// Valid backing for disabled buffer root SRVs; all corresponding
@@ -981,7 +1031,6 @@ namespace DX12Native
 				slot->specializedTileMode=fullResolution && specializedTileMode && slot->output->specializedCapacity!=0u;
 				const uint32_t specializedConstants[]{slot->output->specializedCapacity,slot->output->specializedEnabled?1u:0u,slot->specializedTileMode?1u:0u};
 				command->SetComputeRoot32BitConstants(24,3,specializedConstants,0);
-				Eval::RecordUploads(command, slot->rasterUploads);
 				{
 					command->CopyBufferRegion(slot->counters.get(),0,slot->counterInit.get(),0,kCounterBytes);
 					const auto counterBarrier=CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1046,7 +1095,12 @@ namespace DX12Native
 					Eval::Check(backend.commandQueue->Wait(slot->rawInputs->evidence->readyFence.get(),slot->rawInputs->evidence->readyValue));
 				}
 				pending=std::move(slot);
-				ID3D12CommandList* lists[]{command}; backend.commandQueue->ExecuteCommandLists(1,lists);
+				std::array<ID3D12CommandList*, 2> lists{};
+				UINT listCount=0;
+				if (pending->rasterUploadCommands) lists[listCount++]=pending->rasterUploadCommands.get();
+				lists[listCount++]=command;
+				backend.commandQueue->ExecuteCommandLists(listCount,lists.data());
+				TracyPlot("NativePBR::SubmittedCommandLists", int64_t(listCount));
 				submitted=true;
 				lastFrame=frame;
 				pending->output->shaderReadable=true;
@@ -1071,7 +1125,10 @@ namespace DX12Native
 							if (GpuFenceRetired(completionFence.get(), value))
 								(void)authority->Publish(ticket, kCpuPrepared | kGpuResident | (texturesComplete ? kCompleteTextures : 0u), 0u, result);
 							else (void)authority->Cancel(ticket);
-						})) (void)authority->Cancel(ticket);
+						})) {
+							(void)authority->Cancel(ticket);
+							logger::warn("NativePBR GPU residency completion registration failed");
+						}
 					}
 					preparedJob->ticket = {};
 					rasterCache=pending->rasterEvaluation;

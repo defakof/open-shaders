@@ -5876,7 +5876,8 @@ namespace SIE
 		auto shaderCache = globals::shaderCache;
 		const auto nextRuntime = [&] {
 			return std::ranges::find_if(pendingRuntimePreparation, [&](const auto& task) {
-				return task.work && runtimePreparationRunningByLane[static_cast<size_t>(task.lane)] == 0;
+				return task.work && runtimePreparationRunningByLane[static_cast<size_t>(task.lane)] <
+					Util::kRuntimePreparationRunningLimits[static_cast<size_t>(task.lane)];
 			});
 		};
 		const auto canDispatchRuntime = [&] {

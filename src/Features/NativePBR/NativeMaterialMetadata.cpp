@@ -371,10 +371,10 @@ namespace NativePBR
 			entry.signature.capacity() + entry.editorId.capacity() + entry.plugin.capacity();
 		textureSourceBytes += entry.accountedBytes;
 		while (textureSources.size() > kMaxTextureSources || textureSourceBytes > kMaxTextureSourceBytes) {
+			retired.emplace_back();
 			const auto oldest = textureSources.find(textureRetirementOrder.front());
 			oldest->second.observationRevision->fetch_add(1, std::memory_order_release);
 			textureSourceBytes -= oldest->second.accountedBytes;
-			retired.emplace_back();
 			retired.back() = textureSources.extract(oldest);
 			textureRetirementOrder.pop_front();
 			++retiredTextureSources;
