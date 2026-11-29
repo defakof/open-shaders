@@ -9,6 +9,7 @@
 #include "Features/NativeIBL/NativeIBL.h"
 #include "Features/NativePBR/NativePBRFrameProducer.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/ProceduralAppearancePolicy.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/B/BSLightingShaderMaterialLandscape.h"
 #include "RE/B/BSEffectShaderMaterial.h"
@@ -101,6 +102,13 @@ void DX12NativeScene::DrawDevSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.UsesExclusiveMaterials()) {
 		DrawLightConsolidationSettings();
+		// Session-only comparison. Every submitted projection row captures its
+		// own appearance choice, so toggles cannot reinterpret in-flight SRVs.
+		int snowMode = int(NativePBR::projectedSnowAppearance.load(std::memory_order_relaxed)) - 1;
+		const char* snowModes[]{ "Original native projected textures", "Procedural snow (retain textures)", "Procedural snow (retire appearance textures)" };
+		if (ImGui::Combo("Experimental ordinary projected snow", &snowMode, snowModes, 3))
+			NativePBR::projectedSnowAppearance.store(uint32_t(snowMode + 1), std::memory_order_relaxed);
+		ImGui::TextUnformatted("Projected snow only; terrain and ice policies are independent.");
 		using namespace DX12Native::DiagnosticGates;
 		const auto gate = [](const char* label, Gate bit) {
 			bool enabled = Enabled(requested.load(std::memory_order_relaxed), bit);
@@ -1284,6 +1292,13 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 			materialIdentity = reinterpret_cast<uintptr_t>(material);
 			scalars.alpha = material->materialAlpha;
 			scalars.clampMode = material->textureClampMode;
+			// The original deferred draw still owns depth, coverage and opacity.
+			// Restrict retirement to ordinary or legacy multilayer opaque shapes.
+			const auto feature = material->GetFeature();
+			scalars.rasterOpaqueIceCandidate = !runtime.alphaProperty && !runtime.skinInstance &&
+				geometry.AsTriShape() && !geometry.AsDynamicTriShape() &&
+				(feature == RE::BSShaderMaterial::Feature::kDefault ||
+				 feature == RE::BSShaderMaterial::Feature::kMultilayerParallax);
 			scalars.uvTransform = { material->texCoordOffset[0].x, material->texCoordOffset[0].y,
 				material->texCoordScale[0].x, material->texCoordScale[0].y };
 			// The vanilla landscape material has a base diffuse/normal pair
@@ -2037,6 +2052,8 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		std::array<std::vector<size_t>,MaterialFrameContract::kTransferClassCount> classes;
 		const bool secondaryScene=draws.scene && draws.scene==acceleration.GetScene() &&
 			draws.stamp.geometryRevision && draws.stamp.materialRevision;
+		const auto snowAppearance = static_cast<NativePBR::ProjectedSnowAppearance>(
+			NativePBR::projectedSnowAppearance.load(std::memory_order_relaxed));
 		for (const auto& projectionDraw:draws.rasterProjectionTextures) {
 			const auto& observation=projectionDraw.texture;
 			if (!projectionDraw.rasterDraw || projectionDraw.rasterDraw>draws.drawRecords.size() ||
@@ -2062,6 +2079,19 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			inputs.push_back({instance,observation.descriptor,observation.samplerModes,
 				{observation.constantOffsets[0]==UINT32_MAX ? nullptr : slot.views[0].get(),needsPixelConstants?slot.views[1].get():nullptr},observation.constantOffsets,observation.views,projectionDraw.rasterDraw});
 			inputs.back().extraSamplerModes=observation.extraData;
+			// Retire only the three appearance roles of the same ordinary
+			// snow projector whose coverage consumer is procedural. Keep
+			// authored mask, constants and all engine-owned views.
+			if (!terrain && NativePBR::IsOrdinarySnowProjector(observation.descriptor)) {
+				auto& input = inputs.back();
+				input.samplerModes = NativePBR::PackProjectedSnowPolicy(input.samplerModes, snowAppearance);
+				if (snowAppearance == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
+					for (size_t role = 0; role < 3u; ++role) {
+						if (input.views[role]) ++input.retiredAppearanceRoles;
+						input.views[role] = nullptr;
+					}
+				}
+			}
 			const auto& source=draws.drawSourceViews[projectionDraw.rasterDraw-1u];
 			const std::array<uint32_t,4> slots=terrain ? std::array<uint32_t,4>{13u,15u,UINT32_MAX,UINT32_MAX} : std::array<uint32_t,4>{3u,8u,10u,11u};
 			for (size_t role=0;role<slots.size();++role) {

@@ -57,6 +57,7 @@ namespace NativePBR
 	inline constexpr uint32_t kGpuResolvedParameters = 1u << 23u;
 	// Existing reserved controls.y bits; no record layout or stride change.
 	inline constexpr uint32_t kGpuIceProfileShift = 24u;
+	inline constexpr uint32_t kGpuOpaqueIceReplacement = 1u << 27u;
 	inline constexpr uint32_t kRayMaterialOptionParallax = 1u << 0;
 	inline constexpr uint32_t kRayMaterialOptionComplex = 1u << 1;
 	inline constexpr uint32_t kRayMaterialOptionSnowParallaxUV = 1u << 2;
@@ -81,6 +82,7 @@ namespace NativePBR
 	/** @brief Texture roles required by the current base surface evaluation. */
 	inline uint32_t GpuBaseRequestedTextureRoles(const Recipe& recipe)
 	{
+		if (recipe.parameters.nativeOpaqueIceReplacement) return 0u;
 		return (recipe.parameters.legacyMaterial && !recipe.parameters.legacyComplexMask ? 0x03u : kGpuRequiredTextureRoles) |
 			(recipe.textures[static_cast<size_t>(TextureRole::Emission)].canonicalPath.empty() ? 0u : TextureRoleBit(TextureRole::Emission));
 	}
@@ -124,6 +126,7 @@ namespace NativePBR
 	 */
 	inline uint32_t GpuIndependentSpecializedTextureRoles(const Recipe& recipe)
 	{
+		if (recipe.parameters.nativeOpaqueIceReplacement) return 0u;
 		const auto authored = recipe.parameters.pbrFlags;
 		uint32_t result = GpuSpecializedTextureRoles(recipe);
 		const auto roles = GpuAuthoredTextureRoles(recipe);
@@ -251,7 +254,8 @@ namespace NativePBR
 			(source.legacyHeightAlpha ? kGpuLegacyHeightAlpha : 0u) |
 			((GpuAuthoredTextureRoles(a_recipe) << kGpuAuthoredRoleShift) & kGpuAuthoredRoleMask) |
 			(source.textureSetParametersResolved ? kGpuResolvedParameters : 0u) |
-			((source.nativeIceProfile <= 5u ? source.nativeIceProfile : 0u) << kGpuIceProfileShift),
+			((source.nativeIceProfile <= 5u ? source.nativeIceProfile : 0u) << kGpuIceProfileShift) |
+			(source.nativeOpaqueIceReplacement ? kGpuOpaqueIceReplacement : 0u),
 			uint32_t(source.kind), ActiveOpaquePbrFlags(a_recipe) };
 		return result;
 	}

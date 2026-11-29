@@ -76,6 +76,8 @@ namespace DX12
 		std::array<std::string, 8> texturePaths;
 		std::optional<RasterEffectSource> rasterEffect;
 		bool rasterPbrGrass=false;
+		// Render-thread geometry/material witness. Never set for scene-only recipes.
+		bool rasterOpaqueIceCandidate = false;
 		// Raster-only vanilla terrain inputs; never retain engine texture pointers.
 		uint32_t rasterLandscapeLayers = 0;
 		bool rasterLandscapeDisableVertexColors=false;

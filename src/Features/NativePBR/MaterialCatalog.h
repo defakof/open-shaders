@@ -8,7 +8,13 @@ namespace NativePBR
 	{
 		std::unordered_map<std::string, PBRRecords::TextureSetData> textureSets;
 		std::unordered_map<std::string, PBRRecords::MaterialObjectData> materialObjects;
-		std::unordered_map<std::string, uint32_t> iceProfiles;
+		struct IceMapping
+		{
+			uint32_t profile = 0;
+			bool retireOpaqueAppearance = false;
+			bool operator==(const IceMapping&) const = default;
+		};
+		std::unordered_map<std::string, IceMapping> iceProfiles;
 		size_t rejectedTextureSets = 0;
 		size_t rejectedMaterialObjects = 0;
 
@@ -18,6 +24,7 @@ namespace NativePBR
 		const PBRRecords::TextureSetData* FindTextureSet(const RE::TESForm* a_form) const;
 		/** @brief Explicit native-only classification, 0 when no exact TXST mapping exists. */
 		uint32_t FindIceProfile(std::string_view a_editorId) const;
+		bool RetiresOpaqueIceAppearance(std::string_view a_editorId) const;
 		/** @brief Return a MATO recipe while the caller retains this immutable snapshot. */
 		const PBRRecords::MaterialObjectData* FindMaterialObject(std::string_view a_editorId) const;
 		/** @brief Resolve a Skyrim MATO using the shared form editor-ID hooks. */

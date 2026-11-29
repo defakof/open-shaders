@@ -950,6 +950,7 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
         coat=(NativeCoatSample)0; shadow=(NativeParallaxShadowSample)0; return result;
     }
     if (HasEvaluatedNativeBase(result.color.a)) {
+        if ((material.controls.y&(1u<<27u))!=0u) return result;
         // Legacy model-space materials use a separate live gloss texture.
         // Do not overwrite authored PBR or complex-environment reflectance.
         if (raw.auxiliaryKind==9u && (material.controls.y&(1u<<9u))!=0u &&
@@ -1066,7 +1067,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     Binding binding=RasterMaterialBindings[prepared];
                     if(binding.materialIndex<RasterRecordCount) {
                         uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
-                        needsMaterialFootprint=profile>=NativeIceClear && profile<=NativeIceFractured;
+                        needsMaterialFootprint=profile>=NativeIceClear && profile<=NativeIceFractured &&
+                            (RasterMaterialRecords[binding.materialIndex].controls.y&(1u<<27u))==0u;
                     }
                 }
             }

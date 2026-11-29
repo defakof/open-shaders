@@ -44,6 +44,7 @@ namespace DX12Native
 		uint32_t extraSamplerModes=0;
 		std::array<TextureRevision::ViewStamp,kProjectedTextureRoles> revisions{};
 		std::array<TextureRevision::ViewStamp,2> extraRevisions{};
+		uint32_t retiredAppearanceRoles = 0;
 	};
 	struct ProjectedInputFrame
 	{
@@ -64,7 +65,7 @@ namespace DX12Native
 		std::vector<uint32_t> instances, rasterDraws;
 		std::vector<uint32_t> residentRoleMasks; // transfer availability, not pixel evaluation
 		std::vector<std::pair<uint32_t, uint32_t>> rasterAliases; // draw ordinal, transfer row
-		uint32_t rowCount = 0, missingTextures = 0;
+		uint32_t rowCount = 0, missingTextures = 0, retiredAppearanceRoles = 0;
 		uint32_t transferredTextures = 0, newTextures = 0, cacheHits = 0, suppressedTextures = 0, deferredTextures = 0;
 		uint64_t immutableCacheBytes = 0;
 		uint64_t allocationBytes = 0, recordBytes = 0, readyValue = 0;
@@ -559,7 +560,7 @@ namespace DX12Native
 				pending->rasterAliases.clear();
 				pending->residentRoleMasks.clear();
 				pending->residentRoleMasks.reserve(draws.size());
-				pending->stamp = stamp; pending->rowCount = 0; pending->missingTextures = 0;
+				pending->stamp = stamp; pending->rowCount = 0; pending->missingTextures = 0; pending->retiredAppearanceRoles = 0;
 				pending->cacheHits = pending->suppressedTextures = pending->deferredTextures = 0;
 				pending->transferredTextures = pending->newTextures = 0;
 				pending->readyFence = producer.fence12; pending->readyValue = UINT64_MAX;
@@ -574,6 +575,7 @@ namespace DX12Native
 					pending->instances.push_back(draw.instance);
 				pending->rasterDraws.push_back(draw.rasterDraw);
 					constants.metadata = { draw.instance, draw.descriptor, static_cast<uint32_t>(records.size()), draw.samplerModes };
+					pending->retiredAppearanceRoles += draw.retiredAppearanceRoles;
 					for (const auto alias : draw.rasterAliases)
 						pending->rasterAliases.emplace_back(alias, constants.metadata[2]);
 					for (size_t i = 0; i < draw.views.size(); ++i) {

@@ -312,17 +312,21 @@ namespace NativePBR
 			}
 			texture.observedResourceName = material.textureResourceNames[index];
 			texture.resource = material.textureResources[index];
-			texture.required = index <= static_cast<size_t>(TextureRole::Normal) ||
-				(texture.role == TextureRole::Rmaos && (!material.legacyMaterial || material.legacyComplexMask));
+			texture.required = !material.nativeOpaqueIceReplacement &&
+				(index <= static_cast<size_t>(TextureRole::Normal) ||
+				(texture.role == TextureRole::Rmaos && (!material.legacyMaterial || material.legacyComplexMask)));
 		}
 		if (!result.identity || !result.revision || !IsFinite(material) || material.clampMode > 3 ||
 			(material.kind != MaterialKind::Mesh && material.kind != MaterialKind::Landscape))
 			result.issues |= InvalidSnapshot;
 		if (material.kind == MaterialKind::Landscape)
 			result.issues |= UnsupportedLandscape;
-		else if (!material.texturePathsComplete || material.texturePaths[0].empty() ||
-				 material.texturePaths[1].empty() || ((!material.legacyMaterial || material.legacyComplexMask) && material.texturePaths[2].empty()))
+		else if (!material.nativeOpaqueIceReplacement && (!material.texturePathsComplete || material.texturePaths[0].empty() ||
+				 material.texturePaths[1].empty() || ((!material.legacyMaterial || material.legacyComplexMask) && material.texturePaths[2].empty())))
 			result.issues |= MissingRequiredTextures;
+		if (material.nativeOpaqueIceReplacement && (material.nativeIceProfile < 2u || material.nativeIceProfile > 5u ||
+			!material.legacyMaterial || material.materialAlpha != 1.0f || material.kind != MaterialKind::Mesh))
+			result.issues |= InvalidSnapshot;
 		if (material.pbrFlags)
 			result.issues |= UnsupportedPbrFeatures;
 		if (material.glint.enabled || material.projectedGlint.enabled)

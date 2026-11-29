@@ -30,7 +30,13 @@ const PBRRecords::MaterialObjectData* NativePBR::MaterialCatalogSnapshot::FindMa
 uint32_t NativePBR::MaterialCatalogSnapshot::FindIceProfile(std::string_view a_editorId) const
 {
 	auto it = iceProfiles.find(Util::ToLowerAscii(a_editorId));
-	return it == iceProfiles.end() ? 0u : it->second;
+	return it == iceProfiles.end() ? 0u : it->second.profile;
+}
+
+bool NativePBR::MaterialCatalogSnapshot::RetiresOpaqueIceAppearance(std::string_view a_editorId) const
+{
+	auto it = iceProfiles.find(Util::ToLowerAscii(a_editorId));
+	return it != iceProfiles.end() && it->second.profile >= 2u && it->second.retireOpaqueAppearance;
 }
 
 void NativePBR::MaterialCatalog::Load(bool a_verbose)
@@ -73,10 +79,12 @@ void NativePBR::MaterialCatalog::Load(bool a_verbose)
 				logger::warn("[NativePBR] invalid explicit ice classification {}", a_editorId);
 				return false;
 			}
-			const auto [it, inserted] = catalog->iceProfiles.try_emplace(Util::ToLowerAscii(a_editorId), value);
+			const MaterialCatalogSnapshot::IceMapping mapping{ value,
+				value >= 2u && a_config.value("retireOpaqueAppearance", false) };
+			const auto [it, inserted] = catalog->iceProfiles.try_emplace(Util::ToLowerAscii(a_editorId), mapping);
 			// Conflicts are unknown, not last-writer wins.
-			if (!inserted && it->second != value) {
-				it->second = 0u;
+			if (!inserted && it->second != mapping) {
+				it->second = {};
 				logger::warn("[NativePBR] conflicting ice classifications for {}", a_editorId);
 				return false;
 			}

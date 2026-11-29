@@ -50,6 +50,7 @@ namespace DX12Native
 		uint32_t recordCount = 0;
 		uint32_t instanceCount = 0, residentRecipes = 0, failedTextures = 0, reusedTextures = 0, archiveTextures = 0;
 		uint32_t baseOnlyBindings = 0;
+		uint32_t opaqueIceRecipes = 0, opaqueIceOmittedRoleReferences = 0;
 		// CPU admission mirror, immutable with the uploaded draw-binding table.
 		std::vector<uint8_t> exactBaseCandidates;
 		std::vector<uint32_t> rasterMaterialIndices;
@@ -453,6 +454,11 @@ namespace DX12Native
 					!(recipe.issues & (NativePBR::InvalidSnapshot | NativePBR::InvalidTexturePath | NativePBR::MissingRequiredTextures))) {
 					ready.emplace(recipe.identity, index);
 					++result->residentRecipes;
+					if (recipe.parameters.nativeOpaqueIceReplacement) {
+						++result->opaqueIceRecipes;
+						for (const auto& texture : recipe.textures)
+							if (!texture.canonicalPath.empty()) ++result->opaqueIceOmittedRoleReferences;
+					}
 				} else if (!(recipe.issues & (NativePBR::InvalidSnapshot | NativePBR::InvalidTexturePath))) {
 					missingBaseTextures.insert(recipe.identity);
 				}
@@ -478,6 +484,13 @@ namespace DX12Native
 				const bool authoredProjectedUv = (flags & static_cast<uint64_t>(F::kProjectedUV)) != 0;
 				const bool projectedUv = authoredProjectedUv || (source.observedFlags & static_cast<uint64_t>(F::kProjectedUV)) != 0;
 				const bool projectionKnown = projectedUv || !source.hasMaterialObject;
+				if (recipe.parameters.nativeOpaqueIceReplacement) {
+					// CPU and shader consume the same immutable recipe policy.
+					// Do not advertise this raster-only binding to secondary rays.
+					NativePBR::ScreenSurfaceCapability capability{};
+					result->surfaceCapabilities.Observe(recipe, capability, false);
+					continue;
+				}
 				auto capability = NativePBR::ClassifyScreenSurface(recipe, projectedUv, true, projectionKnown);
 				if (source.rasterTechniqueLimited) capability.issues |= NativePBR::ScreenUnknownMetadata;
 				constexpr uint32_t coat = uint32_t(PBRFlags::TwoLayer);

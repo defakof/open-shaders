@@ -81,9 +81,20 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
     // with different legacy projection equations until parity is established.
     uint descriptor=useRasterDirection?rasterDescriptor:metadata.y;
     uint technique=(descriptor>>24u)&63u;
-    bool snowProjector=NATIVE_PROCEDURAL_SNOW!=0 &&
-        (descriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
+    bool snowClassified=(descriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
         (descriptor&(1u<<1u))==0u && (technique==0u || technique==1u || technique==2u);
+    // Per-row CPU policy is authoritative for appearance residency. A row
+    // whose textures were retired must never enter the texture path even
+    // when another shader permutation uses a compile-time comparison switch.
+    uint snowPolicy=metadata.w>>30u;
+    if(snowPolicy!=0u) {
+        uint rowDescriptor=metadata.y;
+        bool rowSnow=((rowDescriptor>>24u)&63u)==0u &&
+            (rowDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
+            (rowDescriptor&(1u<<1u))==0u;
+        if(!rowSnow || !snowClassified) return false;
+    }
+    bool snowProjector=snowClassified && (snowPolicy!=0u?snowPolicy>=2u:NATIVE_PROCEDURAL_SNOW!=0);
     float weight=scales.w<=0.5 ? (coverage>0.0?1.0:0.0) : smoothstep(0.0,1.0,5.0*(0.1+coverage));
     if (snowProjector) {
         // Coverage was computed with the original mapped base normal and

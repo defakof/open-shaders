@@ -69,7 +69,21 @@ namespace DX12Native
 		const bool legacyEnvironment = !pbr && (flags & kEnvironmentMapping) != 0;
 		const bool legacyParallax = !pbr && (flags & kParallax) != 0;
 		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax && iceProfile < 2u) return {};
-		if (!pbr && HasFlag(flags, F::kMultiLayerParallax)) return {};
+		const bool multilayer = !pbr && HasFlag(flags, F::kMultiLayerParallax);
+		const uint64_t liveFlags = flags | source.observedShaderFlags;
+		// Only an explicitly opted-in raster recipe with a captured opaque
+		// geometry witness may omit appearance resources. Preserve alpha,
+		// projection, real displacement and unsupported technique exclusions.
+		const bool earlyIce = rasterLocal && !pbr && iceProfile >= 2u &&
+			catalog && catalog->RetiresOpaqueIceAppearance(source.textureSetEditorId) &&
+			source.rasterOpaqueIceCandidate && source.alpha == 1.0f &&
+			!source.rasterPbrGrass && materialObject.empty() &&
+			!HasFlag(liveFlags, F::kProjectedUV) && !HasFlag(liveFlags, F::kVertexAlpha) &&
+			!HasFlag(liveFlags, F::kFace) && !HasFlag(liveFlags, F::kHairTint) &&
+			!HasFlag(liveFlags, F::kTreeAnim) && !HasFlag(liveFlags, F::kGlowMap) &&
+			!(liveFlags & ((1ull << 12u) | kParallax)) &&
+			(!legacyEnvironment || multilayer);
+		if (multilayer && !earlyIce) return {};
 		if (HasFlag(flags, F::kLODLandscape) || HasFlag(flags, F::kMultiTextureLandscape) ||
 			HasFlag(flags, F::kRefraction) || HasFlag(flags, F::kTempRefraction) ||
 			HasFlag(flags, F::kGrayscaleToPaletteAlpha) || source.clampMode < 0 || source.clampMode > 3 ||
@@ -78,6 +92,7 @@ namespace DX12Native
 		constexpr std::array<size_t, 7> slots{ 0, 1, 5, 2, 3, 7, 6 };
 		NativePBR::MaterialData material;
 		material.nativeIceProfile = iceProfile;
+		material.nativeOpaqueIceReplacement = earlyIce;
 		material.materialAlpha = source.alpha;
 		material.clampMode = uint32_t(source.clampMode);
 		material.uvOffsetScale[0] = source.uvTransform;

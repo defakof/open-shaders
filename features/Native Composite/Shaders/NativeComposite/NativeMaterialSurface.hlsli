@@ -187,6 +187,35 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     Sample result = (Sample)0;
     if (binding.materialIndex == 0xffffffffu ||
         any(material.identity.xy != binding.identity) || any(material.identity.zw != binding.revision)) return result;
+    // Immutable opaque raster replacement recipes deliberately have no
+    // appearance descriptors. Original raster visibility already established
+    // geometry and opacity; never use this route for secondary or ray alpha.
+    if ((material.controls.y&(1u<<27u))!=0u) {
+        uint profile=(material.controls.y>>24u)&7u;
+        uint technique=(raw.pixelDescriptor>>24u)&63u;
+        if(!triData.rasterLocal || !raw.valid || !raw.covered || raw.auxiliaryKind!=0u ||
+           projectionRow!=0xffffffffu || (raw.pixelDescriptor&(1u<<15u))!=0u ||
+           (technique!=0u && technique!=11u)) {
+            // No valid base is published for a mismatched retirement recipe.
+            result.color.a=SurfaceInvalidReceiver;
+            return result;
+        }
+        NativeIceSurface ice;
+        // No persistent object-local coordinates in the raster ABI yet.
+        // Use a stable profile response rather than sliding world noise.
+        if(!NativeEvaluateIceSurface(profile,0.0.xxx,raw.normal,0.0,ice)) return result;
+        float3 tint=(binding.flags&1u)!=0u?SrgbToLinear(raw.color.rgb):1.0.xxx;
+        if(!all(isfinite(tint))) return result;
+        result.color=float4(ice.diffuseReflectance*tint,SurfaceEvaluatedBase);
+        result.normal=float4(ice.normal,ice.roughness);
+        result.f0=float4(NativeSnowF0.xxx,0.0);
+        result.emission=float4(0,0,0,1);
+        rawUsed=true;
+#ifdef NATIVE_SPECIALIZED_V2_PRODUCER
+        NativeSpecializedKnownMissing(specialized,NativeSpecializedKnownBits);
+#endif
+        return result;
+    }
     // Validate all seven role descriptors before any height, coat or base texture
     // sampling. Optional roles may be absent, but never out of range.
     if (material.textures[0].x >= NativeTextureIndexLimit || material.textures[0].z >= NativeTextureIndexLimit)
@@ -703,7 +732,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
         // Known scalar weights are restored below only when the authored
         // property was valid before projection.
-        const uint unsupported=SpecializedInterlayer|SpecializedThin|SpecializedFront|SpecializedBack|
+        const uint unsupported=SpecializedSSS|SpecializedInterlayer|SpecializedThin|SpecializedFront|SpecializedBack|
             SpecializedTransmission|SpecializedSpecularControls|SpecializedAnisotropy|SpecializedTangent|
             SpecializedGlint|SpecializedEyeNormal;
         if((specialized.present&unsupported)!=0u) result.color.a=SurfaceFeatureLimited;
@@ -717,10 +746,8 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             float2 v=NativeSpecializedUnpackHalf2(specialized.payload.fuzz.y);
             specialized.payload.fuzz.y=NativeSpecializedPackHalf2(float2(v.x,v.y*uncovered));
         }
-        if((specialized.valid&SpecializedSSS)!=0u) {
-            float2 v=NativeSpecializedUnpackHalf2(specialized.payload.subsurface.y);
-            specialized.payload.subsurface.y=NativeSpecializedPackHalf2(float2(v.x,lerp(v.y,1.0,snowCoverage)));
-        }
+        // SSS opacity/thickness is not an independent area weight.
+        // Keep authored presence, but do not claim the mixture is evaluated.
 #endif
     }
     return result;
