@@ -752,3 +752,67 @@ TEST_CASE("Cancellation invalidates an outstanding draw reservation", "[dx12][ac
 	CHECK_FALSE(coordinator.FinishAdditionalDraw(first.ticket));
 	CHECK_FALSE(coordinator.Complete(first.ticket, State::Ready).ticket);
 }
+
+TEST_CASE("Immutable prepared classification hits avoid expensive acquisition", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	ImmutableSourceCache<int, uint32_t, uint32_t, 4> cache;
+	auto revision = std::make_shared<const int>(1);
+	int calls = 0;
+	bool hit = false;
+	const auto evaluate = [&](const int* source, uint32_t key) {
+		++calls;
+		return uint32_t(*source) * key;
+	};
+	for (int frame = 0; frame < 600; ++frame) {
+		CHECK(cache.Get(revision, 7, evaluate, hit) == 7);
+		CHECK(hit == (frame != 0));
+	}
+	CHECK(calls == 1);
+	revision = std::make_shared<const int>(2);
+	CHECK(cache.Get(revision, 7, evaluate, hit) == 14);
+	CHECK_FALSE(hit);
+	CHECK(calls == 2);
+}
+
+TEST_CASE("Abandoned scoped draw lease releases reservation and notifies", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator(true);
+	Request request{{1, 2, 3, Dependency::Placement, 4}, 1, 0, 1};
+	CHECK_FALSE(coordinator.Submit(request).admitted);
+	coordinator.Reset(1);
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	ExhaustAcquisitionRoutes(coordinator, first.ticket, true);
+	REQUIRE(coordinator.Await(first.ticket, Route::AdditionalDraw));
+	REQUIRE(coordinator.ConfigureDrawPolicy({1, 1, 2, 1, false, true}));
+	{
+		auto lease = coordinator.ReserveAdditionalDraw(first.ticket, 1, true);
+		REQUIRE(bool(lease));
+		CHECK(coordinator.GetCounters().outstandingDraws == 1);
+	}
+	CHECK(coordinator.GetCounters().outstandingDraws == 0);
+	CHECK(coordinator.GetCounters().abandonedDraws == 1);
+	const auto events = coordinator.Drain(1, 4);
+	REQUIRE(events.size() == 1);
+	CHECK(events.front().status.state == State::Cancelled);
+	coordinator.Reset(2);
+	CHECK_FALSE(coordinator.Submit(request).admitted);
+}
+
+TEST_CASE("Mixed supported and unsupported properties are not certified ready", "[dx12][acquisition]")
+{
+	using namespace DX12Native::Acquisition;
+	Coordinator coordinator;
+	Request request{{1, 2, 3, Dependency::Material, 4}, 1, 0, 3};
+	const auto first = coordinator.Submit(request);
+	REQUIRE(coordinator.Begin(first.ticket));
+	const auto mixed = coordinator.Publish(first.ticket, 1, 2, std::make_shared<const int>(1));
+	CHECK(mixed.state == State::Updated);
+	CHECK(mixed.acquired == 1);
+	CHECK(mixed.unsupported == 2);
+	CHECK(mixed.Pending() == 0);
+	CHECK(coordinator.Drain(1, 4).size() == 1);
+	CHECK(coordinator.Retire(first.ticket, true));
+}

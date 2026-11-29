@@ -1236,7 +1236,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 		draws.stamp.scope = location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
 	if (terrainSnapshotScope!=draws.stamp.scope) {
 		proceduralPlacementWitnesses.clear();
-		acquisition.Reset();
+		acquisition.Reset(draws.stamp.scope);
 		terrainSnapshotScope=draws.stamp.scope;
 		terrainSnapshotStart=0;
 	}
@@ -1555,8 +1555,17 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	bool classifiedIce=false;
 	if(!iceId.empty() && !scalars.rasterPbrGrass) {
 		const auto catalog=NativePBR::MaterialCatalog::Shared().GetSnapshot();
-		classifiedIce=catalog && catalog->FindIceProfile(iceId)>=2u;
-		scalars.rasterOpaqueIceCandidate=intrinsicOpaque && classifiedIce && catalog->RetiresOpaqueIceAppearance(iceId);
+		bool hit = false;
+		const auto classification = iceClassification.Get(catalog, iceId,
+			[](const NativePBR::MaterialCatalogSnapshot* source, const std::string& id) -> uint8_t {
+				CS_DRAW_ZONE("DX12::Acquisition::IceClassification");
+				if (!source || source->FindIceProfile(id) < 2u) return 0u;
+				return source->RetiresOpaqueIceAppearance(id) ? 3u : 1u;
+			}, hit);
+		if (hit) ++fullNativeRasterDraws.iceClassificationHits;
+		else ++fullNativeRasterDraws.iceClassificationMisses;
+		classifiedIce = (classification & 1u) != 0u;
+		scalars.rasterOpaqueIceCandidate = intrinsicOpaque && (classification & 2u) != 0u;
 	} else scalars.rasterOpaqueIceCandidate=false;
 	// Explicitly part of snapshot equality, even when all acquired metadata
 	// is empty, so toggling discovery reacquires already observed materials.
@@ -2652,6 +2661,8 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 	if (!loadingResetPending.exchange(false, std::memory_order_acq_rel))
 		return;
 	acquisition.Reset();
+	terrainSnapshotScope = 0;
+	iceClassification.Reset();
 	frameNativeModeID.store(UINT32_MAX, std::memory_order_release);
 	frameNativeMode.store(DX12::SCMNativeMode::Disabled, std::memory_order_release);
 	if (nativeSessionStarted) {
@@ -2686,6 +2697,8 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 void DX12NativeScene::OnRuntimeDisabled()
 {
 	acquisition.Reset();
+	terrainSnapshotScope = 0;
+	iceClassification.Reset();
 	rawInputCapture.Reset();
 	projectedConstantPool = {};
 	projectedConstantDevice = nullptr;
@@ -2787,7 +2800,8 @@ json DX12NativeScene::GetStatus() const
 			{ "outstandingDraws", acquired.outstandingDraws }, { "defaultGameplayDrawBudget", 0u },
 			{ "pendingEvents", acquired.pendingEvents }, { "activeRequests", acquired.activeRequests },
 			{ "maxPendingAgeMs", acquired.maxPendingAgeMs }, { "retired", acquired.retired },
-			{ "stalePublications", acquired.stalePublications }, { "coordinatorExecutedDraws", 0u }, { "defaultLoadingDrawBudget", 0u } };
+			{ "stalePublications", acquired.stalePublications }, { "coordinatorExecutedDraws", 0u }, { "defaultLoadingDrawBudget", 0u },
+			{ "contendedLocks", acquired.contendedLocks }, { "lockWaitNs", acquired.lockWaitNs }, { "abandonedDraws", acquired.abandonedDraws } };
 		const auto world = worldFrame.load(std::memory_order_acquire);
 		status["worldCamera"] = { { "engineFrame", world ? world->engineFrame : 0u },
 			{ "pluginFrame", world ? world->pluginFrame : 0u }, { "identity", world ? world->cameraIdentity : 0u },
@@ -2874,6 +2888,7 @@ json DX12NativeScene::GetStatus() const
 			{ "materialSnapshotHits", draws.materialSnapshotHits }, { "materialSnapshotMisses", draws.materialSnapshotMisses },
 			{ "observedOriginalDrawCalls", draws.originalDrawCalls }, { "expensiveMaterialObservations", draws.expensiveMaterialObservations },
 			{ "ownerQueries", draws.ownerQueries }, { "suppressedOwnerQueries", draws.ownerReuses },
+			{ "iceClassificationPreparedHits", draws.iceClassificationHits }, { "iceClassificationMisses", draws.iceClassificationMisses },
 			{ "staticOwnerBypasses", draws.staticOwnerBypasses },
 			{ "integerIdentity", true }, { "rasterDrawRecords", draws.drawRecords.size() },
 			{ "rawInputPublished", bool(rawInputCapture.GetForFrame(draws.stamp.frame)) },

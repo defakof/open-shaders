@@ -113,3 +113,16 @@ capture/transfer/scene files; NativeCubemaps invokes a native water SSR Draw.
 This limited search does not certify all transitive engine calls or detours.
 Original draw count is scoped to StampFullNativeIndexedDraw, not global Skyrim.
 No ABI, gates, FG or snow changes. New tests added, execution pending.
+
+Follow-up: the coordinator is scope-bound in NativeScene, and the RAII draw
+reservation helper releases outstanding capacity and emits cancellation when
+abandoned. Existing nonzero authorizations are policy-test-only. Mixed
+positive/negative outcomes remain Updated rather than certifying all properties
+Ready; terminal retirement is allowed after all bits are resolved and delivery
+is complete. Contended lock acquisition counts and cumulative wait nanoseconds
+are reported. The live raster material path also reuses pure ice classification
+(including negative results) keyed by the exact TXST editor ID and retained,
+immutable catalog snapshot. This does not prove freshness of mutable engine
+properties, and does not bypass the rest of ObserveRasterMaterial. Cache limit:
+1024 exact IDs; a miss at capacity performs the existing pure lookup without
+retaining a new entry. This is distinct from the 8192-entry coordinator limit.

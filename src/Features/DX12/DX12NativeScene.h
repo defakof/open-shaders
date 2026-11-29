@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace NativePBR { struct MaterialCatalogSnapshot; }
+
 /** @brief Independent early opaque raster capture for native DX12. */
 struct DX12NativeScene final : OverlayFeature
 {
@@ -154,7 +156,7 @@ private:
 	bool nativeSessionStarted = false;  // Render/main-thread lifecycle.
 	std::atomic<bool> loadingResetPending{ false };
 	void ApplyPendingLoadingReset();
-	DX12Native::Acquisition::Coordinator acquisition;
+	DX12Native::Acquisition::Coordinator acquisition{true};
 	std::optional<GraphicsBackend> backend;
 	DX12Native::RasterCapture raster;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
@@ -221,6 +223,7 @@ private:
 		std::unordered_map<uint32_t,uint32_t> incompatibleIceRows;
 		uint32_t materialSnapshotHits = 0, materialSnapshotMisses = 0;
 		uint32_t originalDrawCalls = 0, expensiveMaterialObservations = 0, ownerQueries = 0, ownerReuses = 0;
+		uint32_t iceClassificationHits = 0, iceClassificationMisses = 0;
 		uint32_t staticOwnerBypasses = 0;
 		uint32_t activeGeometry = 0, activeMaterial = 0, nextRasterDraw = 0;
 		uint32_t activeSceneInstance = 0, activePrimitiveCount = 0;
@@ -264,6 +267,8 @@ private:
 		std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
 	};
 	std::vector<RasterMaterialCacheEntry> rasterMaterialCache;
+	// Pure catalog classification only; no cached engine identity or mutable fields.
+	DX12Native::Acquisition::ImmutableSourceCache<NativePBR::MaterialCatalogSnapshot, std::string, uint8_t, 1024> iceClassification;
 	// Render-thread-only, bounded placement witness. Compare to first
 	// observed transform (not just last frame) to detect gradual movement.
 	struct ProceduralPlacementWitness {

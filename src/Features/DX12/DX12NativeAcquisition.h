@@ -6,6 +6,7 @@
 #include <chrono>
 #include <memory>
 #include <vector>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -73,6 +74,30 @@ namespace DX12Native::Acquisition
 		uint64_t drawAuthorizations = 0, drawDenied = 0, retries = 0;
 		size_t entries = 0, outstandingDraws = 0, pendingEvents = 0, activeRequests = 0;
 		uint64_t retired = 0, stalePublications = 0, maxPendingAgeMs = 0;
+		uint64_t contendedLocks = 0, lockWaitNs = 0, abandonedDraws = 0;
+	};
+
+	// Single-owner immutable source cache. Revision object is retained, so
+	// pointer equality is backed by ownership and immutable content, not a
+	// recycled live engine address. Evaluate only after exact value-key miss.
+	template<class Revision, class KeyType, class Value, size_t Capacity>
+	class ImmutableSourceCache
+	{
+	public:
+		template<class Evaluate>
+		Value Get(std::shared_ptr<const Revision> current, const KeyType& key, Evaluate evaluate, bool& hit)
+		{
+			if (revision != current) { values.clear(); revision = std::move(current); }
+			if (const auto found = values.find(key); found != values.end()) { hit = true; return found->second; }
+			hit = false;
+			const auto value = evaluate(revision.get(), key);
+			if (revision && values.size() < Capacity) values.emplace(key, value);
+			return value;
+		}
+		void Reset() { values.clear(); revision.reset(); }
+	private:
+		std::shared_ptr<const Revision> revision;
+		std::unordered_map<KeyType, Value> values;
 	};
 
 	// No engine objects, callbacks, GPU resources or worker execution under
@@ -83,11 +108,13 @@ namespace DX12Native::Acquisition
 	public:
 		static constexpr size_t kCapacity = 8192;
 		static constexpr uint32_t kRetries = 2;
+		explicit Coordinator(bool requireScope = false) : scopeRequired(requireScope) {}
 
 		Status Submit(const Request& request)
 		{
-			std::scoped_lock lock(mutex);
-			if (!request.key.scope || !request.key.identity || !request.key.revision || !request.consumers)
+			auto lock = AcquireLock();
+			if (!request.key.scope || !request.key.identity || !request.key.revision || !request.consumers ||
+				(scopeRequired && request.key.scope != activeScope))
 				return {};
 			if (auto it = entries.find(request.key); it != entries.end()) {
 				auto& e = it->second;
@@ -131,7 +158,7 @@ namespace DX12Native::Acquisition
 
 		Status Read(const Ticket& ticket) const
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			const auto* e = Find(ticket);
 			return e ? View(ticket.key, *e, false) : Status{ticket, State::Invalidated};
 		}
@@ -139,7 +166,7 @@ namespace DX12Native::Acquisition
 		// Claim scheduled work once; producers may run independently.
 		bool Begin(const Ticket& ticket)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->state != State::Queued) return false;
 			e->state = State::Preparing;
@@ -154,7 +181,7 @@ namespace DX12Native::Acquisition
 		{
 			std::vector<Event> result;
 			if (!consumer || (consumer & (consumer - 1)) || !limit) return result;
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			result.reserve(std::min(limit, notifications.size()));
 			for (auto it = notifications.begin(); it != notifications.end() && result.size() < limit;) {
 				if (it->second.recipients & consumer) {
@@ -172,9 +199,10 @@ namespace DX12Native::Acquisition
 		// installation and notification delivery. Cancellation needs no cache.
 		bool Retire(const Ticket& ticket, bool durableResult)
 		{
-			std::unique_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
-			if (!e || !Terminal(e->state) || e->drawOutstanding || notifications.contains(e->subscription) ||
+			if (!e || (!Terminal(e->state) && !(e->state == State::Updated && e->requirements && !(e->requirements & ~(e->acquired | e->unsupported)))) ||
+				e->drawOutstanding || notifications.contains(e->subscription) ||
 				(e->state != State::Cancelled && !durableResult)) return false;
 			auto data = std::move(e->data);
 			entries.erase(ticket.key);
@@ -185,7 +213,7 @@ namespace DX12Native::Acquisition
 		}
 		bool Exhaust(const Ticket& ticket, Route route)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			const auto index = static_cast<uint8_t>(route);
 			if (!e || e->state != State::Preparing || e->drawOutstanding || index >= 4 || e->exhausted != index) return false;
@@ -197,7 +225,7 @@ namespace DX12Native::Acquisition
 		// exhausting an earlier route. AdditionalDraw never executes here.
 		bool Await(const Ticket& ticket, Route route)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->state != State::Preparing || e->drawOutstanding || route < e->route) return false;
 			if (route != Route::NaturalDraw && route != Route::AdditionalDraw) return false;
@@ -213,7 +241,7 @@ namespace DX12Native::Acquisition
 
 		bool ClaimNaturalDraw(const Ticket& ticket)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->state != State::AwaitingNaturalDrawObservation) return false;
 			Disarm(ticket.key, *e);
@@ -225,7 +253,7 @@ namespace DX12Native::Acquisition
 		Ticket ClaimNaturalDraw(const Key& key)
 		{
 			if (!armedIndex[Bucket(key)].load(std::memory_order_acquire)) return {};
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto it = entries.find(key);
 			if (it == entries.end() || it->second.state != State::AwaitingNaturalDrawObservation) return {};
 			auto& e = it->second;
@@ -236,7 +264,7 @@ namespace DX12Native::Acquisition
 
 		bool AwaitResource(const Ticket& ticket)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->state != State::Preparing || e->drawOutstanding) return false;
 			e->state = State::AwaitingResourceCompletion;
@@ -249,7 +277,7 @@ namespace DX12Native::Acquisition
 		Status Publish(const Ticket& ticket, uint32_t acquired, uint32_t unsupported, std::shared_ptr<const void> data)
 		{
 			std::shared_ptr<const void> displaced;
-			std::unique_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->drawOutstanding || (e->state != State::Preparing && e->state != State::AwaitingResourceCompletion) ||
 				(acquired & unsupported) || ((acquired | unsupported) & ~e->requirements) ||
@@ -262,7 +290,7 @@ namespace DX12Native::Acquisition
 			e->acquired = acquired;
 			e->unsupported = unsupported;
 			const auto pending = e->requirements & ~(acquired | unsupported);
-			e->state = pending ? State::Updated : (unsupported && !acquired) ? State::Unsupported : State::Ready;
+			e->state = pending || (acquired && unsupported) ? State::Updated : unsupported ? State::Unsupported : State::Ready;
 			if (unsupported) ++counters.failures;
 			++counters.permissions; ++e->permission;
 			Emit(ticket.key, *e);
@@ -270,7 +298,7 @@ namespace DX12Native::Acquisition
 		}
 		Publication ReadPublication(const Ticket& ticket) const
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			const auto* e = Find(ticket);
 			if (!e || e->state == State::Cancelled || e->state == State::Invalidated) return {};
 			return {View(ticket.key, *e, false), e->data};
@@ -278,7 +306,7 @@ namespace DX12Native::Acquisition
 		// Legacy status-only completion is restricted to zero-property requests.
 		Status Complete(const Ticket& ticket, State result)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->requirements || e->drawOutstanding || (e->state != State::Preparing && e->state != State::AwaitingResourceCompletion) ||
 				(result != State::Updated && result != State::Ready && result != State::Unsupported)) return {};
@@ -293,7 +321,7 @@ namespace DX12Native::Acquisition
 		// Issue a fresh serial so an old asynchronous completion cannot win.
 		Status Retry(const Ticket& ticket)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || (e->state != State::Updated && e->state != State::Unsupported) || e->retries >= kRetries) return {};
 			++e->retries;
@@ -314,7 +342,7 @@ namespace DX12Native::Acquisition
 		// old tickets are rejected even if the same key is subsequently admitted.
 		bool Invalidate(const Ticket& ticket)
 		{
-			std::unique_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e) return false;
 			Disarm(ticket.key, *e);
@@ -331,7 +359,7 @@ namespace DX12Native::Acquisition
 
 		bool Cancel(const Ticket& ticket)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || e->state == State::Cancelled) return false;
 			Disarm(ticket.key, *e);
@@ -347,7 +375,7 @@ namespace DX12Native::Acquisition
 		// Policy changes require a scope/session reset, preventing budget resets.
 		bool ConfigureDrawPolicy(DrawPolicy policy)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			if (!policy.scope || drawPolicy.scope || outstandingDraws) return false;
 			drawPolicy = policy;
 			return true;
@@ -355,7 +383,7 @@ namespace DX12Native::Acquisition
 
 		bool ClaimAdditionalDraw(const Ticket& ticket, uint32_t frame, bool loading)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (e && e->state == State::AwaitingAuthorizedAcquisitionDraw && ticket.key.scope == drawPolicy.scope &&
 				(loading ? drawPolicy.allowLoading : drawPolicy.allowGameplay) &&
@@ -372,9 +400,47 @@ namespace DX12Native::Acquisition
 			return false;
 		}
 
+		// Test/future-executor RAII lease. Dropping it without completing the
+		// reservation cancels the attempt; budget is not refunded within scope.
+		class DrawReservation
+		{
+		public:
+			DrawReservation() = default;
+			DrawReservation(const DrawReservation&) = delete;
+			DrawReservation& operator=(const DrawReservation&) = delete;
+			DrawReservation(DrawReservation&& other) noexcept : owner(std::exchange(other.owner, nullptr)), ticket(other.ticket) {}
+			~DrawReservation() { if (owner) owner->AbandonAdditionalDraw(ticket); }
+			explicit operator bool() const { return owner != nullptr; }
+			bool Finish()
+			{
+				if (!owner) return false;
+				auto* coordinator = std::exchange(owner, nullptr);
+				return coordinator->FinishAdditionalDraw(ticket);
+			}
+		private:
+			friend class Coordinator;
+			DrawReservation(Coordinator* value, Ticket attempt) : owner(value), ticket(attempt) {}
+			Coordinator* owner = nullptr;  // Lease must not outlive its coordinator.
+			Ticket ticket{};
+		};
+		DrawReservation ReserveAdditionalDraw(const Ticket& ticket, uint32_t frame, bool loading)
+		{
+			return ClaimAdditionalDraw(ticket, frame, loading) ? DrawReservation(this, ticket) : DrawReservation{};
+		}
+		bool AbandonAdditionalDraw(const Ticket& ticket)
+		{
+			auto lock = AcquireLock();
+			auto* e = Find(ticket);
+			if (!e || !e->drawOutstanding) return false;
+			ReleaseDraw(*e);
+			e->state = State::Cancelled;
+			++e->permission; ++counters.permissions; ++counters.abandonedDraws;
+			Emit(ticket.key, *e);
+			return true;
+		}
 		bool FinishAdditionalDraw(const Ticket& ticket)
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto* e = Find(ticket);
 			if (!e || !e->drawOutstanding) return false;
 			e->drawOutstanding = false;
@@ -382,9 +448,9 @@ namespace DX12Native::Acquisition
 			return true;
 		}
 
-		void Reset()
+		void Reset(uint64_t scope = 0)
 		{
-			std::unique_lock lock(mutex);
+			auto lock = AcquireLock();
 			// A future draw executor must quiesce before reset; none is installed.
 			for (auto& [key, e] : entries) {
 				Disarm(key, e);
@@ -396,6 +462,7 @@ namespace DX12Native::Acquisition
 			displaced.swap(entries);
 			admissionGeneration.fetch_add(1, std::memory_order_release);
 			drawPolicy = {};
+			activeScope = scope;
 			haveDrawFrame = false;
 			frameDraws = scopeDraws = 0;
 			outstandingDraws = 0;
@@ -404,11 +471,13 @@ namespace DX12Native::Acquisition
 
 		Counters GetCounters() const
 		{
-			std::scoped_lock lock(mutex);
+			auto lock = AcquireLock();
 			auto result = counters;
 			result.entries = entries.size();
 			result.outstandingDraws = outstandingDraws;
 			result.pendingEvents = notifications.size();
+			result.contendedLocks = contendedLocks.load(std::memory_order_relaxed);
+			result.lockWaitNs = lockWaitNs.load(std::memory_order_relaxed);
 			const auto now = Clock::now();
 			// Explicit diagnostics only; no frame-boundary scheduling scan.
 			for (const auto& [key, e] : entries) {
@@ -468,6 +537,20 @@ namespace DX12Native::Acquisition
 		{
 			if (e.drawOutstanding) { e.drawOutstanding = false; --outstandingDraws; }
 		}
+		std::unique_lock<std::mutex> AcquireLock() const
+		{
+			std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
+			if (!lock.try_lock()) {
+				const auto start = Clock::now();
+				lock.lock();
+				contendedLocks.fetch_add(1, std::memory_order_relaxed);
+				lockWaitNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()), std::memory_order_relaxed);
+			}
+			return lock;
+		}
+		mutable std::atomic<uint64_t> contendedLocks{0}, lockWaitNs{0};
+		const bool scopeRequired;
+		uint64_t activeScope = 0;
 		mutable std::mutex mutex;
 		std::unordered_map<Key, Entry, KeyHash> entries;
 		std::unordered_map<uint64_t, Event> notifications;
