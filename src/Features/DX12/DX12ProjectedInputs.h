@@ -12,6 +12,7 @@
 #include <array>
 #include <memory>
 #include <map>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -144,6 +145,7 @@ namespace DX12Native
 		};
 		std::vector<CachedTexture> immutableCache;
 		std::map<ID3D11ShaderResourceView*, uint32_t> frameImports;
+		std::set<ID3D11ShaderResourceView*> requestedViews;
 		uint32_t transferred = 0, allocated = 0;
 		uint64_t cacheBytes = 0, newBytes = 0, transferredBytes = 0;
 		struct MipTransfer {
@@ -219,8 +221,17 @@ namespace DX12Native
 			ctx->CSSetConstantBuffers(0, 1, &constants);
 			ctx->CSSetShader(priorShader.get(), nullptr, 0);
 		}
-		void TrimCache(uint32_t frame)
+		void TrimCache(uint32_t frame, std::span<const ProjectedInputDraw> draws)
 		{
+			requestedViews.clear();
+			for (const auto& draw:draws) {
+				for (const auto& view:draw.views) if (view) requestedViews.insert(view.get());
+				for (const auto& view:draw.extraViews) if (view) requestedViews.insert(view.get());
+			}
+			// Pin requested views before eviction, not only after successful import.
+			// ImportTexture still checks the actual revision before publishing.
+			for (auto& entry:immutableCache)
+				if (requestedViews.contains(entry.texture.source.get())) entry.lastFrame=frame;
 			std::erase_if(immutableCache, [&](const CachedTexture& entry) {
 				if (frame - entry.lastFrame <= 120u) return false;
 				cacheBytes -= entry.texture.nativeBytes;
@@ -230,12 +241,25 @@ namespace DX12Native
 		void CacheSubmitted(const ProjectedInputFrame& frame)
 		{
 			for (const auto& texture : frame.textures) {
-				if ((!texture.immutable && !texture.contentRevision) || !texture.uploaded ||
-					immutableCache.size() >= kMaxCachedTextures || texture.nativeBytes > kCacheBudget - cacheBytes)
+				if ((!texture.immutable && !texture.contentRevision) ||
+					(!texture.uploaded && texture.bridge) || !texture.resource || texture.nativeBytes > kCacheBudget)
 					continue;
 				if (std::ranges::any_of(immutableCache, [&](const auto& item) {
 					return item.texture.source.get() == texture.source.get();
 				})) continue;
+				// Make room only by retiring views absent from the current request.
+				// In-flight publications own independent resource references.
+				while (immutableCache.size() >= kMaxCachedTextures || texture.nativeBytes > kCacheBudget-cacheBytes) {
+					auto victim=immutableCache.end();
+					for (auto it=immutableCache.begin();it!=immutableCache.end();++it) {
+						if (requestedViews.contains(it->texture.source.get())) continue;
+						if (victim==immutableCache.end() || frame.stamp.frame-it->lastFrame>frame.stamp.frame-victim->lastFrame) victim=it;
+					}
+					if (victim==immutableCache.end()) break;
+					cacheBytes-=victim->texture.nativeBytes;
+					immutableCache.erase(victim);
+				}
+				if (immutableCache.size()>=kMaxCachedTextures || texture.nativeBytes>kCacheBudget-cacheBytes) continue;
 				auto copy = texture;
 				copy.bridge.reset(); copy.bytes = copy.nativeBytes; copy.uploaded = false;
 				immutableCache.push_back({ std::move(copy), frame.stamp.frame });
@@ -436,7 +460,7 @@ namespace DX12Native
 				RetireAfterFences(std::move(slot), owner.d3d12Device, { std::move(dependency) });
 			}
 		}
-		void Reset() { current.reset(); failureLogged = false; immutableCache.clear(); cacheBytes = 0; frameImports.clear(); }
+		void Reset() { current.reset(); failureLogged = false; immutableCache.clear(); cacheBytes = 0; frameImports.clear(); requestedViews.clear(); }
 		std::shared_ptr<const ProjectedInputFrame> Get(const MaterialFrameContract::RasterIdentityStamp& stamp) const
 		{
 			return current && current->Ready(stamp) ? current : nullptr;
@@ -510,7 +534,7 @@ namespace DX12Native
 					*free = std::move(replacement);
 				}
 				pending = *free;
-				TrimCache(stamp.frame);
+				TrimCache(stamp.frame,draws);
 				std::erase_if(failedDescriptors, [&](const auto& entry) {
 					return MaterialFrameContract::ProjectionRetryDue(stamp.frame, entry.second, kFailureCooldown);
 				});
