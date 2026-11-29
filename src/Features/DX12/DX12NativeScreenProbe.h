@@ -1113,20 +1113,20 @@ namespace DX12Native
 					if(trace) logger::info("[D14] frame={} material generation replaced old={} new={} rows={} recipes={} age={}",frame,
 						rasterCache?rasterCache->revision:0u,pending->rasterEvaluation->revision,preparedJob->sources.size(),
 						pending->rasterEvaluation->residentRecipes,frame-preparedJob->queuedFrame);
-					const auto authority = preparedJob->authority;
+					const auto residencyAuthority = preparedJob->authority;
 					const auto ticket = preparedJob->ticket;
 					const auto result = pending->rasterEvaluation;
 					const auto completionFence = pending->fence;
 					rasterResidencyTicket = ticket;
-					const bool texturesComplete = std::ranges::none_of(result->bindingNeedsTextureRetry, [](uint8_t value) { return value != 0; });
-					if (authority->AwaitResource(ticket)) {
-						if (!NotifyOnFence(FencePoint(completionFence.get(), value), [authority, ticket, result, completionFence, value, texturesComplete] {
+					const bool texturesComplete = std::ranges::none_of(result->bindingNeedsTextureRetry, [](uint8_t needsRetry) { return needsRetry != 0; });
+					if (residencyAuthority->AwaitResource(ticket)) {
+						if (!NotifyOnFence(FencePoint(completionFence.get(), value), [residencyAuthority, ticket, result, completionFence, value, texturesComplete] {
 							ZoneScopedN("NativePBR::RasterResidencyCompletion");
 							if (GpuFenceRetired(completionFence.get(), value))
-								(void)authority->Publish(ticket, kCpuPrepared | kGpuResident | (texturesComplete ? kCompleteTextures : 0u), 0u, result);
-							else (void)authority->Cancel(ticket);
+								(void)residencyAuthority->Publish(ticket, kCpuPrepared | kGpuResident | (texturesComplete ? kCompleteTextures : 0u), 0u, result);
+							else (void)residencyAuthority->Cancel(ticket);
 						})) {
-							(void)authority->Cancel(ticket);
+							(void)residencyAuthority->Cancel(ticket);
 							logger::warn("NativePBR GPU residency completion registration failed");
 						}
 					}
