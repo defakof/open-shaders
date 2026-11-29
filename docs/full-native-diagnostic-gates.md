@@ -1,6 +1,6 @@
 # D13 — Native visibility and material stability diagnostics
 
-On the D02 composition checkpoint. DX12 > Dev retains D01, D02 and D11a, all ON by default in developer mode. Other experimental overrides have been removed from runtime and menu. No new admission changes. D11a permits CPU-side diagnostic history, not an override of shader-level correspondence.
+On the D02 composition checkpoint. DX12 > Dev retains D01 and D02, both ON by default in developer mode. D14 suspends D11a: diagnostic raster evidence cannot admit reconstruction radiance history, regardless of a requested legacy D11a bit. The temporal validity comparison remains diagnostic-only. Other experimental overrides remain removed.
 
 D13 is a display selector, not a validity override:
 - Normal rendering: ordinary D02 output.
