@@ -2904,6 +2904,9 @@ json DX12NativeScene::GetStatus() const
 		{ "frameNativeMode", magic_enum::enum_name(GetFrameNativeMode()) },
 		{ "perLightVisibility", false } };
 	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+		const auto provenance = NativePBR::GetTextureProvenanceUsage();
+		status["textureProvenance"] = {{"retainedReferences", provenance.retainedReferences},
+			{"accountedBytes", provenance.accountedBytes}, {"retired", provenance.retired}};
 		const auto acquired = acquisition->GetCounters();
 		status["nativeAcquisition"] = { { "entries", acquired.entries }, { "admitted", acquired.admitted },
 			{ "deduplicated", acquired.deduplicated }, { "suppressed", acquired.suppressed },

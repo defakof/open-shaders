@@ -16,6 +16,13 @@ namespace NativePBR
 	/** @brief Bounded TXST conversion provenance, verified against current texture paths. */
 	void RememberTextureSet(RE::BGSTextureSet* record, RE::BSTextureSet* converted);
 	std::string ResolveTextureSet(RE::BSTextureSet* textures);
+	struct TextureProvenanceUsage
+	{
+		size_t retainedReferences = 0;
+		uint64_t accountedBytes = 0, retired = 0;
+	};
+	/** @brief Reports owned metadata and retained conversion object storage. */
+	TextureProvenanceUsage GetTextureProvenanceUsage();
 	// Engine-thread acquisition; returned data is immutable and contains no
 	// engine pointers. Exact live paths and TXST provenance revision are checked
 	// before reuse, including in-place texture-set changes.

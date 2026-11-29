@@ -31,10 +31,11 @@ namespace NativePBR
 		constexpr auto kAuthoredFlags = "OS.NativePBR.OriginalFlags.v1";
 		constexpr auto kGrassMaterialSource="OS.NativePBR.GrassSource.v1";
 		constexpr size_t kMaxTextureSources = 32768;
+		constexpr uint64_t kMaxTextureSourceBytes = 32ull * 1024ull * 1024ull;
 
 		// Engine form IDs are needed even when the legacy TruePBR feature is
 		// not installed. Intern strings so GetFormEditorID returns stable memory.
-		std::atomic<uint64_t> textureMetadataRevision{ 1 };
+		std::atomic<uint64_t> textureMetadataRevision{ 1 }, textureConversionGeneration{ 1 };
 		std::mutex editorMutex;
 		std::list<std::string> editorStrings;
 		std::unordered_map<uint32_t, const char*> editorIDs;
@@ -141,6 +142,8 @@ namespace NativePBR
 			// Retain the actual ref-counted conversion object, not its address.
 			RE::NiPointer<RE::BSTextureSet> owner;
 			uint64_t identity = 0, revision = 0;
+			std::shared_ptr<std::atomic<uint64_t>> observationRevision = std::make_shared<std::atomic<uint64_t>>(1);
+			uint64_t accountedBytes = 0;
 			std::string signature, editorId;
 			uint32_t formID = 0, localFormID = 0;
 			std::string plugin;
@@ -153,6 +156,7 @@ namespace NativePBR
 		TextureRetirementOrder textureRetirementOrder;
 		std::unordered_map<const RE::BSTextureSet*, TextureSource> textureSources;
 		uint64_t nextTextureIdentity = 0; // Protected by textureMutex, never reset.
+		uint64_t textureSourceBytes = 0, retiredTextureSources = 0;
 
 		std::string TextureSignature(const std::array<std::string_view, 8>& paths)
 		{
@@ -325,7 +329,7 @@ namespace NativePBR
 		if (signature.empty())
 			return;
 		// Release evicted references outside the mutex; destruction can enter engine code.
-		decltype(textureSources)::node_type retired;
+		std::vector<decltype(textureSources)::node_type> retired;
 		std::scoped_lock lock(textureMutex);
 		auto [it, inserted] = textureSources.try_emplace(converted);
 		auto& entry = it->second;
@@ -341,10 +345,7 @@ namespace NativePBR
 			entry.retirementPosition = std::prev(textureRetirementOrder.end());
 			entry.owner = RE::NiPointer<RE::BSTextureSet>{converted};
 			entry.identity = ++nextTextureIdentity;
-			if (textureSources.size() > kMaxTextureSources) {
-				retired = textureSources.extract(textureRetirementOrder.front());
-				textureRetirementOrder.pop_front();
-			}
+			textureConversionGeneration.fetch_add(1, std::memory_order_release);
 		} else {
 			textureRetirementOrder.splice(textureRetirementOrder.end(), textureRetirementOrder, entry.retirementPosition);
 		}
@@ -363,8 +364,27 @@ namespace NativePBR
 		}
 		if (changed) {
 			++entry.revision;
-			textureMetadataRevision.fetch_add(1, std::memory_order_release);
+			entry.observationRevision->fetch_add(1, std::memory_order_release);
 		}
+		textureSourceBytes -= entry.accountedBytes;
+		entry.accountedBytes = sizeof(TextureSource) + sizeof(RE::BSShaderTextureSet) +
+			entry.signature.capacity() + entry.editorId.capacity() + entry.plugin.capacity();
+		textureSourceBytes += entry.accountedBytes;
+		while (textureSources.size() > kMaxTextureSources || textureSourceBytes > kMaxTextureSourceBytes) {
+			const auto oldest = textureSources.find(textureRetirementOrder.front());
+			oldest->second.observationRevision->fetch_add(1, std::memory_order_release);
+			textureSourceBytes -= oldest->second.accountedBytes;
+			retired.emplace_back();
+			retired.back() = textureSources.extract(oldest);
+			textureRetirementOrder.pop_front();
+			++retiredTextureSources;
+		}
+	}
+
+	TextureProvenanceUsage GetTextureProvenanceUsage()
+	{
+		std::scoped_lock lock(textureMutex);
+		return {textureSources.size(), textureSourceBytes, retiredTextureSources};
 	}
 
 	std::string ResolveTextureSet(RE::BSTextureSet* textures)
@@ -390,7 +410,8 @@ namespace NativePBR
 		struct Entry
 		{
 			uintptr_t identity = 0;
-			uint64_t revision = 0;
+			uint64_t revision = 0, observedProvenanceRevision = 0, conversionGeneration = 0;
+			std::shared_ptr<const std::atomic<uint64_t>> provenanceRevision;
 			std::shared_ptr<const TextureSetSnapshot> snapshot;
 		};
 		// Thread-local engine acquisition cache. Only opaque identity values
@@ -407,9 +428,13 @@ namespace NativePBR
 			oversized |= paths[i].size() > 260;
 		}
 		if (!oversized && entry.identity == identity && entry.revision == revision && entry.snapshot &&
+			(entry.provenanceRevision ? entry.provenanceRevision->load(std::memory_order_acquire) == entry.observedProvenanceRevision :
+				entry.conversionGeneration == textureConversionGeneration.load(std::memory_order_acquire)) &&
 			std::ranges::equal(paths, entry.snapshot->paths, [](std::string_view left, const std::string& right) { return left == std::string_view(right); }) &&
 			textureMetadataRevision.load(std::memory_order_acquire) == revision)
 			return entry.snapshot;
+		std::shared_ptr<const std::atomic<uint64_t>> provenanceRevision;
+		uint64_t observedProvenanceRevision = 0;
 		auto result = std::make_shared<TextureSetSnapshot>();
 		result->oversized = oversized;
 		result->metadataRevision = revision;
@@ -424,6 +449,10 @@ namespace NativePBR
 			const auto signature = TextureSignature(paths);
 			std::scoped_lock lock(textureMutex);
 			const auto it = textureSources.find(textures);
+			if (it != textureSources.end()) {
+				provenanceRevision = it->second.observationRevision;
+				observedProvenanceRevision = provenanceRevision->load(std::memory_order_acquire);
+			}
 			if (!signature.empty() && it != textureSources.end() && !it->second.ambiguous && it->second.signature == signature) {
 				result->provenanceIdentity = it->second.identity;
 				result->provenanceRevision = it->second.revision;
@@ -436,7 +465,7 @@ namespace NativePBR
 		for (size_t i = 0; i < paths.size(); ++i)
 			if (paths[i].size() <= 260) result->paths[i] = paths[i];
 		if (!oversized && textureMetadataRevision.load(std::memory_order_acquire) == revision)
-			entry = { identity, revision, result };
+			entry = { identity, revision, observedProvenanceRevision, textureConversionGeneration.load(std::memory_order_acquire), std::move(provenanceRevision), result };
 		else entry = {};
 		return result;
 	}
