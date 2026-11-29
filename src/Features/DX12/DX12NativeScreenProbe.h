@@ -179,11 +179,26 @@ namespace DX12Native
 				if (size>kMaxRasterSnapshotBytes-bytes) { ++job->budgetRejected; return; }
 				bytes+=size; unique.insert(source.get()); job->sources.push_back(source);
 			};
-			for (const auto& source:sources) append(source);
-			// Preserve already prepared visible material candidates across
-			// ordinary frame-order changes, subject to the same bounded budget.
-			if (rasterCacheScope==scope && rasterCatalog==job->catalog)
-				for (const auto& source:rasterSources) append(source);
+			// Protect current, value-equal resident rows before admitting new
+			// preparation work. Reuse the immutable canonical snapshot so that
+			// pointer churn cannot spend the row/byte budget twice.
+			const bool reuse = rasterCache && rasterCacheScope==scope && rasterCatalog==job->catalog;
+			if (reuse) {
+				const auto mapped=MapRasterSources(sources,rasterSources);
+				std::vector<uint8_t> visible(rasterSources.size(),0u);
+				for (const auto row:mapped)
+					if (row!=UINT32_MAX) visible[row]=1u;
+				// Preserve existing ordering independently of current draw order.
+				for (size_t row=0; row<rasterSources.size(); ++row)
+					if (visible[row]) append(rasterSources[row]);
+				for (size_t row=0; row<sources.size(); ++row)
+					if (mapped[row]==UINT32_MAX) append(sources[row]);
+				// Off-screen old rows have lower priority than new visible rows.
+				for (size_t row=0; row<rasterSources.size(); ++row)
+					if (!visible[row]) append(rasterSources[row]);
+			} else {
+				for (const auto& source:sources) append(source);
+			}
 			// Even a frame with no acquired material metadata needs an explicit
 			// invalid-material publication, not a failed raster submission.
 			std::weak_ptr<RasterPreparation> weak=job;
@@ -537,6 +552,23 @@ namespace DX12Native
 							failure=rasterJob->failure; rasterJob.reset(); lastRasterFailure=frame;
 						} else preparedJob=rasterJob;
 					}
+					if (preparedJob && rasterCache && rasterCacheScope==scope && rasterCatalog==catalog) {
+						// A job may have been queued for a different visible set.
+						// Never replace its predecessor if an unchanged currently
+						// visible source would lose its prepared row.
+						const auto before=MapRasterSources(sources,rasterSources);
+						const auto after=MapRasterSources(sources,preparedJob->sources);
+						uint32_t lost=0;
+						for (size_t n=0; n<before.size(); ++n)
+							lost += before[n]!=UINT32_MAX && after[n]==UINT32_MAX;
+						if (lost) {
+							if (trace) logger::info("[D14] frame={} rejected material generation={} retained={} lostVisibleRows={} age={}",frame,
+								preparedJob->revision,rasterCache->revision,lost,frame-preparedJob->queuedFrame);
+							preparedJob.reset();
+							rasterJob.reset();
+							lastRasterFailure=frame;
+						}
+					}
 					if (preparedJob) {
 						selectedRaster=preparedJob->result;
 						rasterRemap=MapRasterSources(sources,preparedJob->sources);
@@ -559,7 +591,7 @@ namespace DX12Native
 							for (size_t n=0;n<old.size();++n)
 								lost += old[n]!=UINT32_MAX && rasterRemap[n]==UINT32_MAX;
 						}
-						logger::info("[D13] frame={} material sources={} missing={} lostOnReplacement={} selectedRevision={} cacheRevision={} queuedRevision={} queuedAge={} budgetRejected={} lastFailure={}",
+						logger::info("[D14] frame={} material sources={} missing={} lostOnReplacement={} selectedRevision={} cacheRevision={} queuedRevision={} queuedAge={} budgetRejected={} lastFailure={}",
 							frame,sources.size(),missing,lost,selectedRaster?selectedRaster->revision:0u,rasterCache?rasterCache->revision:0u,
 							rasterJob?rasterJob->revision:0u,rasterJob?frame-rasterJob->queuedFrame:0u,rasterJob?rasterJob->budgetRejected:0u,lastRasterFailure);
 						for(size_t n=0;n<sources.size();++n) if(sources[n] && (!selectedRaster || rasterRemap[n]==UINT32_MAX)) {
@@ -881,7 +913,7 @@ namespace DX12Native
 				Eval::Check(backend.commandQueue->Signal(fence.get(),value));
 				nextValue=value; pending->value=value;
 				if (preparedJob) {
-					if(trace) logger::info("[D13] frame={} material generation replaced old={} new={} rows={} recipes={} age={}",frame,
+					if(trace) logger::info("[D14] frame={} material generation replaced old={} new={} rows={} recipes={} age={}",frame,
 						rasterCache?rasterCache->revision:0u,pending->rasterEvaluation->revision,preparedJob->sources.size(),
 						pending->rasterEvaluation->residentRecipes,frame-preparedJob->queuedFrame);
 					rasterCache=pending->rasterEvaluation;
