@@ -349,6 +349,7 @@ namespace DX12Native
 					!raster->readyFence || !MaterialFrameContract::ValidProducerSignal(raster->readyValue, raster->readyFence->GetCompletedValue()) ||
 					raster->width < width || raster->height < height || !scope ||
 					!rawRasterEvidence || !rawRasterEvidence->Matches({frame, scope, 0, 0}, width, height) ||
+					!rawRasterEvidence->AllowsRasterEvaluation() ||
 					!rasterMaterialEvaluation)
 					return false;
 				// Secondary geometry can be absent; its validity is not primary
@@ -496,7 +497,8 @@ namespace DX12Native
 				!width || !height || width>raster->width || height>raster->height) {
 				failure="Waiting for current raster depth"; return;
 			}
-			if (fullResolution && (!rawInputs || !rawInputs->Matches({frame, rawInputs->stamp.scope, 0, 0}, width, height))) {
+			if (fullResolution && (!rawInputs || !rawInputs->Matches({frame, rawInputs->stamp.scope, 0, 0}, width, height) ||
+				!rawInputs->AllowsRasterEvaluation())) {
 				failure="Waiting for current raster material inputs"; return;
 			}
 			// A stale or unprepared scene is optional. Never reject a primary

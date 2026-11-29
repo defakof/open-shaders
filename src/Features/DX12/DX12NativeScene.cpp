@@ -55,6 +55,14 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace
+{
+	// Default to D04 admission behavior. Developer controls can temporarily
+	// restore the old gates for independent A/B diagnosis.
+	std::atomic_bool diagnosticSkipWinnerCertification{true};
+	std::atomic_bool diagnosticSkipRT0Mask{true};
+}
+
 void DX12NativeScene::DrawSettings()
 {
 	const auto& control = globals::features::dx12Control;
@@ -100,7 +108,17 @@ void DX12NativeScene::DrawDevSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.UsesExclusiveMaterials()) {
 		DrawLightConsolidationSettings();
-		ImGui::TextUnformatted("Raster-local evaluation: global certification is telemetry; RT0 mask is not an admission requirement.");
+		bool skipWinner=diagnosticSkipWinnerCertification.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("D01: bypass raster winner certification", &skipWinner)) {
+			diagnosticSkipWinnerCertification.store(skipWinner,std::memory_order_relaxed);
+			logger::warn("[D01] Certification skip requested: {}",skipWinner);
+		}
+		bool skipMask=diagnosticSkipRT0Mask.load(std::memory_order_relaxed);
+		if (ImGui::Checkbox("D02: ignore RT0 write mask (diagnostic)", &skipMask)) {
+			diagnosticSkipRT0Mask.store(skipMask,std::memory_order_relaxed);
+			logger::warn("[D02] RT0 write-mask skip requested: {}",skipMask);
+		}
+		ImGui::TextUnformatted("Both ON by default; OFF restores the corresponding old admission gate. Restart resets both.");
 		ImGui::TextUnformatted("Native Composite owns pre-upscale color and guides; forward raster is a transparent layer.");
 		return;
 	}
@@ -1034,6 +1052,9 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 	draws.stamp.frame = frame;
 	draws.active = true;
 	draws.diagnosticSample = frame % 120u == 0u;
+	const bool developer = globals::state && globals::state->IsDeveloperMode();
+	draws.skipWinnerCertification = !developer || diagnosticSkipWinnerCertification.load(std::memory_order_relaxed);
+	draws.skipRT0Mask = !developer || diagnosticSkipRT0Mask.load(std::memory_order_relaxed);
 	// Primary raster scope is the actual attached engine location, not the
 	// asynchronous streaming grid. A missing or old grid cannot establish
 	// secondary correspondence, but must not suppress original raster inputs.
@@ -1133,7 +1154,8 @@ void DX12NativeScene::ObserveNativeInputBlend(ID3D11BlendState* state, UINT samp
 	draws.rt0Blend = color.BlendEnable != FALSE;
 	draws.rt0AlphaToCoverage = desc.AlphaToCoverageEnable != FALSE;
 	draws.rt0WriteMask = color.RenderTargetWriteMask;
-	draws.opaqueReplacement = !desc.AlphaToCoverageEnable && !color.BlendEnable; // RT0 mask is telemetry only
+	draws.opaqueReplacement = !desc.AlphaToCoverageEnable && !color.BlendEnable &&
+		(draws.skipRT0Mask || color.RenderTargetWriteMask == D3D11_COLOR_WRITE_ENABLE_ALL);
 	for (UINT i = 3; i < 8; ++i) {
 		const auto& rt = desc.RenderTarget[desc.IndependentBlendEnable ? i : 0];
 		draws.replacement &= !rt.BlendEnable && rt.RenderTargetWriteMask == D3D11_COLOR_WRITE_ENABLE_ALL;
@@ -1877,7 +1899,7 @@ void DX12NativeScene::StampFullNativeIndexedDraw(uint32_t count, uint32_t start,
 	const uint32_t encoded = uint32_t(draws.drawRecords.size()+1u);
 	if (draws.diagnosticSample) {
 		++draws.diagnosticAdmitted;
-		draws.diagnosticBypassed += draws.rt0WriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
+		draws.diagnosticBypassed += draws.skipRT0Mask && draws.rt0WriteMask != D3D11_COLOR_WRITE_ENABLE_ALL;
 		draws.admittedMissingMaterial += !drawLocalFoliage && !draws.activeMaterial;
 	}
 	++draws.nextRasterDraw;
@@ -1980,14 +2002,14 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		// slot reuses each unchanged immutable source without copying strings.
 		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, draws.materialSources, draws.drawSourceViews, draws.draws,
 			world ? world->width : 0u, world ? world->height : 0u,
-			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr);
+			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr, draws.skipWinnerCertification);
 		if (draws.stamp.frame % 120u == 0u) {
 			const auto raw = rawInputCapture.GetForFrame(draws.stamp.frame);
-			logger::info("[D01] frame={} raster scope={} extent={}x{} draws={} rows={} known={} unknown={} published={} certified={} rasterLocalOnly={} failure={}",
+			logger::info("[D01] frame={} raster scope={} extent={}x{} draws={} rows={} known={} unknown={} published={} certified={} rasterLocalOnly={} skipCertification={} failure={}",
 				draws.stamp.frame, draws.stamp.scope, world ? world->width : 0u, world ? world->height : 0u, draws.draws, draws.drawRecords.size(), draws.knownWriters, draws.unknownWriters,
-				bool(raw), raw && raw->evidence->winnerCertified, raw && !raw->evidence->winnerCertified, rawInputCapture.Failure());
+				bool(raw), raw && raw->evidence->winnerCertified, raw && !raw->evidence->winnerCertified, draws.skipWinnerCertification, rawInputCapture.Failure());
 			logger::info("[D02] frame={} drawCalls={} admitted={} rt0MaskIndependent={} rt0MaskRecovered={} rejectWriter={} rejectIdentityTargets={} rejectAllTargets={} rejectMRTReplacement={} rejectDepth={} rejectOpaque={} rt0Blend={} rt0Mask={} rejectGeometry={} rejectTopology={} rejectRange={} rejectBounds={} admittedMissingMaterial={} geometryObservations={} geometryObservationRejected={} unknownClears={} unknownResets={}",
-				draws.stamp.frame, draws.diagnosticDraws, draws.diagnosticAdmitted, true, draws.diagnosticBypassed, draws.rejectWriter, draws.rejectIdentityTargets, draws.rejectTargets, draws.rejectReplacement, draws.rejectDepth, draws.rejectOpaque, draws.rejectRT0Blend, draws.rejectRT0Mask, draws.rejectGeometry, draws.rejectTopology, draws.rejectRange, draws.rejectBounds, draws.admittedMissingMaterial, draws.geometryObservations, draws.geometryObservationRejected, draws.unknownClears, draws.unknownResets);
+				draws.stamp.frame, draws.diagnosticDraws, draws.diagnosticAdmitted, draws.skipRT0Mask, draws.diagnosticBypassed, draws.rejectWriter, draws.rejectIdentityTargets, draws.rejectTargets, draws.rejectReplacement, draws.rejectDepth, draws.rejectOpaque, draws.rejectRT0Blend, draws.rejectRT0Mask, draws.rejectGeometry, draws.rejectTopology, draws.rejectRange, draws.rejectBounds, draws.admittedMissingMaterial, draws.geometryObservations, draws.geometryObservationRejected, draws.unknownClears, draws.unknownResets);
 		}
 	}
 	// Primary projector rows are keyed by the original draw ordinal. A
