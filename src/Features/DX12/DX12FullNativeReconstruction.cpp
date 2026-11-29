@@ -171,7 +171,7 @@ namespace DX12Native
 		const bool historyValid = history && history->material && history->readyFence && history->quality == quality &&
 			(gates & DiagnosticGates::DefaultMask) == (oldGates & DiagnosticGates::DefaultMask) &&
 			stamp.CanReuse(history->historyIdentity) &&
-			(!experimentalHistory || DiagnosticGates::Enabled(gates, DiagnosticGates::DiagnosticHistory)) &&
+			!experimentalHistory && // D14: diagnostic raster evidence never admits radiance history.
 			ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) &&
 			history->material->IsCoherent(history->frame, history->width, history->height) &&
 			history->material->scene == material->scene &&
