@@ -67,6 +67,9 @@ namespace DX12
 		std::optional<std::array<float, 4>> nifThinSurface;
 		std::optional<std::array<float, 2>> nifFuzz;
 		std::string textureSetEditorId;
+		// Source-owned TXST provenance, independent of geometry and GPU residency.
+		// Zero identity/revision means provenance could not be established.
+		uint64_t textureSourceIdentity = 0, textureSourceRevision = 0, textureMetadataRevision = 0;
 		std::string rasterMaterialObjectEditorId; // reference-local override
 		uint32_t vertexStride = 0, vertexCount = 0;
 		uint32_t uvOffset = UINT32_MAX, normalOffset = UINT32_MAX, tangentOffset = UINT32_MAX, colorOffset = UINT32_MAX;

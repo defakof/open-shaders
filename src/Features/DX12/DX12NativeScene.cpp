@@ -1236,6 +1236,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 		(!location->cell->IsExteriorCell() || location->worldspace))
 		draws.stamp.scope = location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
 	if (terrainSnapshotScope!=draws.stamp.scope) {
+		acceleration.ReleaseGeometryMaterials();
 		proceduralPlacementWitnesses.clear();
 		acquisition->Reset(draws.stamp.scope);
 		terrainSnapshotScope=draws.stamp.scope;
@@ -1421,17 +1422,18 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::TryReuseOrd
 	// owner lookup; it is not a material revision or prerequisite.
 	auto& draws = fullNativeRasterDraws;
 	++draws.ordinaryCacheCandidates;
-	if (rasterMaterialCache.empty() ||
-		(collectMaterialDiscovery.load(std::memory_order_relaxed) && globals::state && globals::state->IsDeveloperMode()))
+	if ((collectMaterialDiscovery.load(std::memory_order_relaxed) && globals::state && globals::state->IsDeveloperMode()))
 		return {};
 	const auto& runtime = geometry.GetGeometryRuntimeData();
 	const auto* base = runtime.shaderProperty.get();
 	if (!base || runtime.alphaProperty || runtime.skinInstance || !geometry.AsTriShape() || geometry.AsDynamicTriShape())
 		return {};
 	const auto identity = reinterpret_cast<uintptr_t>(base);
-	const auto& entry = rasterMaterialCache[(identity >> 4u) % rasterMaterialCache.size()];
-	// Pointer values select an existing cache candidate only. A complete
-	// live value witness and immutable texture/catalog evidence are required.
+	const auto* binding = acceleration.FindGeometryMaterial(geometry);
+	if (!binding) return {};
+	const auto& entry = *binding;
+	// The geometry is lifetime-owned by acceleration. Mutable material
+	// values still require the complete live source witness.
 	if (!entry.snapshot || !entry.ordinaryEligible || entry.property != identity ||
 		base->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get() ||
 		!base->material || entry.material != reinterpret_cast<uintptr_t>(base->material) ||
@@ -1737,25 +1739,36 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 	}
 	const bool ordinaryEligible = ordinaryLighting && !projected && !classifiedIce && !discovery &&
 		textures && !textures->oversized && !scalars.rasterPbrGrass;
-	if (rasterMaterialCache.empty()) rasterMaterialCache.resize(4096);
-	const auto identity = (scalars.rasterLandscapeLayers || (scalars.observedShaderFlags & static_cast<uint64_t>(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV))) ?
-		reinterpret_cast<uintptr_t>(&geometry) : reinterpret_cast<uintptr_t>(base);
-	auto& entry = rasterMaterialCache[(identity >> 4u) % rasterMaterialCache.size()];
-	if (entry.snapshot && entry.property == identity && entry.material == materialIdentity &&
-		entry.textures == textures && entry.scalars == scalars) {
-		entry.ordinaryEligible = ordinaryEligible;
-		entry.ordinaryCatalog = ordinaryEligible ? classificationCatalog : nullptr;
+	const auto identity = reinterpret_cast<uintptr_t>(base);
+	auto* entry = acceleration.AcquireGeometryMaterial(geometry);
+	if (entry && entry->snapshot && entry->property == identity && entry->material == materialIdentity &&
+		entry->textures == textures && entry->scalars == scalars) {
+		entry->ordinaryEligible = ordinaryEligible;
+		entry->ordinaryCatalog = ordinaryEligible ? classificationCatalog : nullptr;
 		++fullNativeRasterDraws.materialSnapshotHits;
-		return entry.snapshot;
+		return entry->snapshot;
 	}
 	++fullNativeRasterDraws.materialSnapshotMisses;
 	auto result = std::make_shared<DX12::PreparedMaterialSource>(scalars);
 	if (textures) {
 		result->textureSetEditorId = textures->editorId;
 		result->texturePaths = textures->paths;
+		result->textureSourceIdentity = textures->provenanceIdentity;
+		result->textureSourceRevision = textures->provenanceRevision;
+		result->textureMetadataRevision = textures->metadataRevision;
 	}
-	entry = { identity, materialIdentity, std::move(scalars), std::move(textures), result,
-		ordinaryEligible ? classificationCatalog : nullptr, ordinaryEligible };
+	// Do not replace a durable positive binding with an oversized source
+	// observation. It cannot establish a new complete source publication.
+	// The current draw still receives its independently observed evidence.
+	if (entry && !(textures && textures->oversized)) {
+		entry->property = identity;
+		entry->material = materialIdentity;
+		entry->scalars = std::move(scalars);
+		entry->textures = std::move(textures);
+		entry->snapshot = result;
+		entry->ordinaryCatalog = ordinaryEligible ? classificationCatalog : nullptr;
+		entry->ordinaryEligible = ordinaryEligible;
+	}
 	return result;
 }
 
@@ -2790,7 +2803,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 		}
 		globals::features::upscaling.nativeComposite.ResetShadowHistory();
 		fullNativeRasterDraws = {};
-		rasterMaterialCache = {};
+		acceleration.ReleaseGeometryMaterials();
 		proceduralPlacementWitnesses.clear();
 		rawInputCapture.Reset();
 		if (characterCasters) characterCasters->Reset();
@@ -2844,7 +2857,7 @@ void DX12NativeScene::OnRuntimeDisabled()
 	}
 	globals::features::upscaling.nativeComposite.ResetShadowHistory();
 	fullNativeRasterDraws = {};
-		rasterMaterialCache = {};
+		acceleration.ReleaseGeometryMaterials();
 		proceduralPlacementWitnesses.clear();
 	ResetFullNativeEnvironment();
 	fullNativeDirect.reset();

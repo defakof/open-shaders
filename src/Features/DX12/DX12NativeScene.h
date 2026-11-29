@@ -263,16 +263,6 @@ private:
 	D3D11_PRIMITIVE_TOPOLOGY nativeInputTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	UINT nativeInputIndexOffset = UINT_MAX, nativeInputIndexElementBytes = 0;
 	FullNativeRasterDrawState fullNativeRasterDraws;
-	struct RasterMaterialCacheEntry
-	{
-		uintptr_t property = 0, material = 0;
-		DX12::PreparedMaterialSource scalars;
-		std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
-		std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
-		std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> ordinaryCatalog;
-		bool ordinaryEligible = false;
-	};
-	std::vector<RasterMaterialCacheEntry> rasterMaterialCache;
 	// Pure catalog classification only; no cached engine identity or mutable fields.
 	DX12Native::Acquisition::ImmutableSourceCache<NativePBR::MaterialCatalogSnapshot, std::string, uint8_t, 1024> iceClassification;
 	// Render-thread-only, bounded placement witness. Compare to first

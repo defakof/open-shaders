@@ -247,7 +247,13 @@ namespace DX12
 			auto source = std::make_shared<PreparedMaterialSource>();
 			source->observedShaderFlags = static_cast<uint64_t>(property->flags.underlying());
 			source->authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
-			source->textureSetEditorId = NativePBR::ResolveTextureSet(textures);
+			const auto textureSource = NativePBR::CaptureTextureSetSnapshot(textures);
+			if (!textureSource || textureSource->oversized) return {};
+			source->textureSetEditorId = textureSource->editorId;
+			source->texturePaths = textureSource->paths;
+			source->textureSourceIdentity = textureSource->provenanceIdentity;
+			source->textureSourceRevision = textureSource->provenanceRevision;
+			source->textureMetadataRevision = textureSource->metadataRevision;
 			// InspectGeometry already independently excluded alpha properties,
 			// refraction, skin and dynamic geometry before this capture.
 			// Only attached, stationary static placements qualify for early
@@ -281,15 +287,6 @@ namespace DX12
 			if (desc.HasFlag(V::VF_NORMAL)) source->normalOffset = desc.GetAttributeOffset(V::VA_NORMAL);
 			if (desc.HasFlag(V::VF_TANGENT)) source->tangentOffset = desc.GetAttributeOffset(V::VA_BINORMAL);
 			if (desc.HasFlag(V::VF_COLORS)) source->colorOffset = desc.GetAttributeOffset(V::VA_COLOR);
-			for (uint32_t i = 0; i < source->texturePaths.size(); ++i) {
-				const char* path = textures->GetTexturePath(static_cast<RE::BSTextureSet::Texture>(i));
-				if (path) {
-					const std::string_view value(path);
-					if (value.size() > 260)
-						return {};
-					source->texturePaths[i] = value;
-				}
-			}
 			if (source->ByteSize() > remaining - vertexBytes)
 				return {};
 			source->vertexBytes.assign(extracted.rawVertices, extracted.rawVertices + size_t(vertexBytes));

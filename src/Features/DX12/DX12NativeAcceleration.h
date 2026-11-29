@@ -4,6 +4,8 @@
 #include "Features/NativePBR/MaterialResidency.h"
 #include "GraphicsBackend.h"
 #include "VideoMemoryBudget.h"
+#include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "RE/B/BSGeometry.h"
 
 #include <array>
 #include <atomic>
@@ -12,6 +14,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace NativePBR { struct MaterialCatalogSnapshot; }
 
 namespace DX12Native
 {
@@ -138,10 +142,49 @@ namespace DX12Native
 		void Stop();
 		/** @brief Acquires the most recent completed immutable scene, never waiting for a build. */
 		std::shared_ptr<const TopLevel> GetScene() const;
+		// CPU-side geometry ownership is independent of a published TLAS or
+		// a GPU descriptor namespace. Original draws observe source values;
+		// only this acceleration-side store retains their immutable bindings.
+		// Render-thread only; strong geometry ownership prevents pointer ABA.
+		struct GeometryMaterialBinding
+		{
+			RE::NiPointer<RE::BSGeometry> geometry;
+			uintptr_t property = 0, material = 0;
+			DX12::PreparedMaterialSource scalars;
+			std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
+			std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
+			std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> ordinaryCatalog;
+			bool ordinaryEligible = false;
+		};
+
+		const GeometryMaterialBinding* FindGeometryMaterial(const RE::BSGeometry& geometry) const
+		{
+			const auto it = geometryMaterials.find(&geometry);
+			return it == geometryMaterials.end() ? nullptr : &it->second;
+		}
+
+		GeometryMaterialBinding* AcquireGeometryMaterial(RE::BSGeometry& geometry)
+		{
+			if (auto it = geometryMaterials.find(&geometry); it != geometryMaterials.end())
+				return &it->second;
+			// Do not evict a live publication to admit another geometry.
+			// At capacity the original observation can still serve this frame.
+			if (geometryMaterials.size() >= kGeometryMaterialCapacity) return nullptr;
+			auto& entry = geometryMaterials.try_emplace(&geometry).first->second;
+			entry.geometry = RE::NiPointer<RE::BSGeometry>{&geometry};
+			return &entry;
+		}
+
+		// Only engine scope/session transitions release source ownership.
+		// Acceleration Reset(), BLAS/TLAS rebuilds and GPU residency do not.
+		void ReleaseGeometryMaterials() { geometryMaterials.clear(); }
+
 		/** @brief True when the matching whole-cell build exceeded available DXGI budget. */
 		bool WholeCellBudgetDeferred(uint64_t revision) const;
 
 	private:
+		static constexpr size_t kGeometryMaterialCapacity = 8192;
+		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
 		struct State;
 		void RequestImpl(std::shared_ptr<const DX12::Grid> a_grid, bool staged);
 		static void TrySchedule(const std::shared_ptr<State>& a_state);
