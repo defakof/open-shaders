@@ -31,9 +31,9 @@ cbuffer NativeForwardConstants : register(b0)
     float4 WaterSettings2; // muddiness, gamma offset, saturation, sun specular
 };
 
-float3 ToGamma(float3 linear)
+float3 ToGamma(float3 linearColor)
 {
-    float3 c = LinearLighting && ACEScg ? AP1TosRGB(linear) : linear;
+    float3 c = LinearLighting && ACEScg ? AP1TosRGB(linearColor) : linearColor;
     return (LinearLighting ? sign(c) : float3(1, 1, 1)) * pow(abs(c), 1.0 / 1.6);
 }
 
@@ -107,9 +107,9 @@ void ComposeWater(uint2 pixel)
     if(n.z<0.0) n.xy=(1.0-abs(n.yx))*float2(n.x>=0.0?1.0:-1.0,n.y>=0.0?1.0:-1.0);
     n=normalize(n);
     float3 v=normalize(-receiver);
-    uint technique=(identity.y>>11u)&15u;
-    bool underwater=technique==8u;
-    bool refracts=(identity.y&8u)!=0u && technique!=9u;
+    uint waterTechnique=(identity.y>>11u)&15u;
+    bool underwater=waterTechnique==8u;
+    bool refracts=(identity.y&8u)!=0u && waterTechnique!=9u;
     bool interior=(identity.y&32u)!=0u;
     if(underwater) n=-n;
     float fresnel=lerp(saturate(material.shallowFresnel.w),1.0,pow(1.0-saturate(dot(n,v)),5.0));
