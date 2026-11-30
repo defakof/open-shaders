@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
+#include "Common/NativeForwardBlend.hlsli"
 #if defined(SKINNED) || defined(SKIN) || defined(FACEGEN) || defined(FACEGEN_RGB_TINT) || defined(EYE) || defined(HAIR)
 #	undef SNOW_COVER
 #endif
@@ -595,6 +596,9 @@ struct PS_OUTPUT
 #else
 struct PS_OUTPUT
 {
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	float4 NativeTransmission: SV_Target6;
+#endif
 	float4 Diffuse: SV_Target0;
 	float4 MotionVectors: SV_Target1;
 	float4 NormalGlossiness: SV_Target2;
@@ -4732,6 +4736,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input,
 	psout = (PS_OUTPUT)0;
 #	endif
 
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	psout.NativeTransmission = float4(NativeForwardTransmission(psout.Diffuse), 1.0);
+#endif
 	return psout;
 }
 #	endif // Native deferred input-only / legacy and forward lighting

@@ -495,6 +495,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(count, start, base); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (context == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, context);
 			func(context, count, start, base);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -523,7 +526,10 @@ namespace globals
 		static void thunk(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* views, ID3D11DepthStencilView* depth)
 		{
 			func(c, n, views, depth);
-			if (c == globals::d3d::context) globals::features::dx12NativeScene.ObserveNativeInputTargets(n, views, depth);
+			if (c == globals::d3d::context) {
+				globals::features::dx12NativeScene.ObserveNativeInputTargets(n, views, depth);
+				globals::features::upscaling.nativeComposite.forward.ObserveTargets(n, views);
+			}
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -535,6 +541,7 @@ namespace globals
 			func(c, n, views, depth, start, count, uavs, initial);
 			if (c == globals::d3d::context) {
 				globals::features::dx12NativeScene.ObserveNativeInputTargets(n, views, depth);
+				globals::features::upscaling.nativeComposite.forward.ObserveTargets(n, views);
 				if (uavs && count != D3D11_KEEP_UNORDERED_ACCESS_VIEWS)
 					for (UINT i=0;i<count;++i) if (uavs[i]) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); break; }
 			}
@@ -585,6 +592,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(count, start, 0, false); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (c == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, c);
 			func(c,count,start);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -597,6 +607,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(count,start,base,true,instances,first); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (c == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, c);
 			func(c,count,instances,start,base,first);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -609,6 +622,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(count,start,0,false,instances,first); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (c == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, c);
 			func(c,count,instances,start,first);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -621,6 +637,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(0,0,0,false,1,0,true,true); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (c == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, c);
 			func(c);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -633,6 +652,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(0,0,0,true,1,0,true); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (c == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, c);
 			func(c,buffer,offset);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -645,6 +667,9 @@ namespace globals
 				try { globals::features::dx12NativeScene.StampFullNativeIndexedDraw(0,0,0,false,2,0,true); }
 				catch (...) { globals::features::dx12NativeScene.InvalidateNativeInputVisibility(); }
 			}
+			DX12Native::NativeForward::DrawScope forward;
+			if (c == globals::d3d::context)
+				globals::features::upscaling.nativeComposite.forward.BeginDraw(forward, c);
 			func(c,buffer,offset);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -744,7 +769,10 @@ namespace globals
 	{
 		static void thunk(ID3D11DeviceContext* c, ID3D11CommandList* list, BOOL restore)
 		{
-			if (c == globals::d3d::context) globals::features::dx12NativeScene.ResetNativeInputBindingState();
+			if (c == globals::d3d::context) {
+				globals::features::dx12NativeScene.ResetNativeInputBindingState();
+				globals::features::upscaling.nativeComposite.forward.ResetBindings();
+			}
 			DX12Native::TextureRevision::InvalidateAll();
 			func(c,list,restore);
 		}
@@ -773,7 +801,10 @@ namespace globals
 	{
 		static void thunk(ID3D11DeviceContext* c)
 		{
-			if (c == globals::d3d::context) globals::features::dx12NativeScene.ResetNativeInputBindingState();
+			if (c == globals::d3d::context) {
+				globals::features::dx12NativeScene.ResetNativeInputBindingState();
+				globals::features::upscaling.nativeComposite.forward.ResetBindings();
+			}
 			func(c);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;

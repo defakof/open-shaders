@@ -3884,17 +3884,22 @@ void Upscaling::MenuManagerDrawInterfaceStartHook::thunk(int64_t a1)
 void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32_t a3, RE::RENDER_TARGET a_target, void* a_4, bool a_5)
 {
 	auto& postProcessing = globals::features::postProcessing;
-	if (postProcessing.loaded) {
+	auto& upscaling = globals::features::upscaling;
+	const bool nativeGameplay = globals::features::dx12Control.UsesExclusiveMaterials() &&
+		globals::state->worldRenderedThisFrame && !globals::state->IsWorldMap3DOpen();
+	auto completedWorld = nativeGameplay ? upscaling.nativeComposite.FinishForward() : nullptr;
+	if (!nativeGameplay)
+		upscaling.nativeComposite.forward.Abort();
+	if (postProcessing.loaded && !nativeGameplay) {
 		postProcessing.DrawBeforeUpscaling();
 	}
 
-	auto& upscaling = globals::features::upscaling;
 	auto upscaleMethod = upscaling.GetUpscaleMethod();
 	const auto baselineRenderSize = Util::ConvertToDynamic(globals::state->screenSize);
 	const bool engineMapView = globals::features::dx12Control.UsesExclusiveMaterials() && globals::state->IsWorldMap3DOpen();
 	const auto nrRenderSize = globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView ?
 		upscaling.GetNativeRenderSize(globals::state->frameCount, baselineRenderSize) : baselineRenderSize;
-	upscaling.neuralRendering.DrawBeforeUpscaling(upscaling.loaded && upscaling.settings.neuralRenderingEnabled, upscaling.settings.neuralRenderingContexts, upscaling.settings.neuralRenderingTuning, uint32_t(a_target), nrRenderSize);
+	upscaling.neuralRendering.DrawBeforeUpscaling(!nativeGameplay && upscaling.loaded && upscaling.settings.neuralRenderingEnabled, upscaling.settings.neuralRenderingContexts, upscaling.settings.neuralRenderingTuning, uint32_t(a_target), nrRenderSize);
 	upscaling.neuralRendering.CaptureBeforeUpscaling();
 
 	if (upscaling.nativeDLSS.HasPendingReset())
@@ -3924,8 +3929,10 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		upscaling.nativeCompositeFrame.reset();
 		DX12Native::lastCompositeShadowResult.store(DX12Native::CompositeShadowResult::NotCaptured, std::memory_order_relaxed);
 	}
+	if (nativeGameplay)
+		upscaling.nativeCompositeFrame = std::move(completedWorld);
 	if (nativeActive && upscaling.loaded && !globals::game::isVR &&
-		!engineMapView &&
+		!nativeGameplay && !engineMapView &&
 		(globals::features::dx12Control.UsesExclusiveMaterials() ||
 			globals::features::dx12NativeScene.GetFrameNativeMode() != DX12::SCMNativeMode::Disabled) &&
 		globals::game::graphicsState &&

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
+#include "Common/NativeForwardBlend.hlsli"
 
 #include "Common/FullNativeInput.hlsli"
 #include "Common/Color.hlsli"
@@ -478,6 +479,9 @@ struct PS_OUTPUT
 #else
 struct PS_OUTPUT
 {
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	float4 NativeTransmission: SV_Target6;
+#endif
 	float4 Diffuse: SV_Target0;
 #	if defined(IBL) || (defined(NATIVE_IBL_INPUT) && !defined(DEFERRED))
 	float4 ReflectionRadiance: SV_Target7;
@@ -1492,6 +1496,9 @@ PS_OUTPUT main(PS_INPUT input)
 	[branch] if (Permutation::IsReflectionRadianceCapture() && ShadowSampling::HasDistantShadows())
 		output.ReflectionRadiance = ShadeEffect(input, false).Diffuse;
 #	endif
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	output.NativeTransmission = float4(NativeForwardTransmission(output.Diffuse), 1.0);
+#endif
 	return output;
 }
 #	endif

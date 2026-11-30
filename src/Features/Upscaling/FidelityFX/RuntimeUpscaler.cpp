@@ -1199,7 +1199,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 	                         composite->color && composite->producerFence &&
 	                         composite->producerValue && composite->frame == state->frameCount &&
 	                         composite->width == a_renderWidth && composite->height == a_renderHeight &&
-	                         composite->format == colorDesc.Format && (!fullNative || (prepared && prepared->MatchesColor(composite)));
+	                         (fullNative ? (prepared && prepared->MatchesColor(composite)) : composite->format == colorDesc.Format);
 	if (fullNative && !nativeColor) {
 		runtimeNativeHistoryDiscontinuous = true;
 		return false;

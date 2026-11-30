@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
+#include "Common/NativeForwardBlend.hlsli"
 
 #include "Common/Color.hlsli"
 #include "Common/FrameBuffer.hlsli"
@@ -341,6 +342,9 @@ typedef VS_OUTPUT PS_INPUT;
 
 struct PS_OUTPUT
 {
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	float4 NativeTransmission: SV_Target6;
+#endif
 	float4 Color: SV_Target0;
 	float4 Normal: SV_Target1;
 };
@@ -654,6 +658,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		psout.Normal = float4(0, 1, 0, alpha);
 		if (ENABLE_LL && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::GammaRenderTarget))
 			psout.Color.xyz = Color::SceneLinearToGamma(psout.Color.xyz);
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	psout.NativeTransmission = float4(NativeForwardTransmission(psout.Color), 1.0);
+#endif
 		return psout;
 	}
 #	endif
@@ -703,6 +710,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	if (ENABLE_LL && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::GammaRenderTarget))
 		psout.Color.xyz = Color::SceneLinearToGamma(psout.Color.xyz);
 
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	psout.NativeTransmission = float4(NativeForwardTransmission(psout.Color), 1.0);
+#endif
 	return psout;
 }
 #endif

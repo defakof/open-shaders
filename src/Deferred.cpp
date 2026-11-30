@@ -453,6 +453,10 @@ void Deferred::FinishNativeInputs()
 	FinalizeOpaqueDepth();
 	FinalizeNativeInputs();
 	PublishOpaqueRasterInputs();
+	if (globals::game::graphicsState) {
+		auto& composite = globals::features::upscaling.nativeComposite;
+		composite.forward.SealOpaque(composite.GetFullNativeFinalColor(globals::game::graphicsState->GetFrameCount()));
+	}
 }
 
 void Deferred::DeferredPasses()
@@ -975,6 +979,8 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 	state->inWorld = true;
 	state->worldRenderedThisFrame = true;
 	Feature::ForEachLoadedFeature("OnWorldRenderBegin", [](Feature* feature) { feature->OnWorldRenderBegin(); });
+	if (globals::features::dx12Control.UsesExclusiveMaterials())
+		globals::features::upscaling.nativeComposite.forward.Begin();
 	func(a1);
 	if (globals::features::dx12Control.UsesExclusiveMaterials())
 		globals::features::nativeCubemaps.EndForward();
@@ -1013,10 +1019,10 @@ void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumula
 	if (globals::shaderCache->IsEnabled() && globals::state->inWorld)
 		Feature::ForEachLoadedFeature("OnBeforeBlendedDecals", [](Feature* feature) { feature->OnBeforeBlendedDecals(); });
 
-	// Deferred blended decals
-
+	// Blended decals are ordered forward contributions, not opaque material identity writes.
+	if (globals::features::dx12Control.UsesExclusiveMaterials())
+		deferred->EndDeferred();
 	func(This, RenderFlags);
-
 	deferred->EndDeferred();
 	if (globals::game::isVR)
 		globals::features::vr.dynamicNearClip.CaptureDepth(This->camera);

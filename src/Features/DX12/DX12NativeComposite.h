@@ -3,6 +3,7 @@
 #include "DX12NativeShadowTrace.h"
 #include "DX12FullNativeReconstruction.h"
 #include "DX12FullNativeFinalColor.h"
+#include "DX12NativeForward.h"
 #include "GraphicsInterop.h"
 #include "NativeShadowHistory.h"
 #include "VideoMemoryBudget.h"
@@ -47,6 +48,7 @@ namespace DX12Native
 			uint32_t frame = 0, width = 0, height = 0;
 			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 			bool valid = false;
+			std::shared_ptr<const NativeForward::Frame> nativeWorld;
 		};
 
 		std::shared_ptr<const Frame> Capture(ID3D11Device5* device11,
@@ -56,6 +58,8 @@ namespace DX12Native
 			const std::shared_ptr<const ShadowMaskFrame>& shadow,
 			bool returnColorToDX11, bool publishReconstructedMask = false);
 		bool Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value);
+		NativeForward forward;
+		std::shared_ptr<const Frame> FinishForward();
 		void ReconstructFullNative(const GraphicsBackend& backend,
 			std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::shared_ptr<const DirectLightingFrame> direct, std::shared_ptr<const IndirectLightingFrame> indirect,

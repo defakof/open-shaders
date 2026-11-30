@@ -1,0 +1,61 @@
+#include "Common/ColorSpaces.hlsli"
+
+Texture2D<float4> Opaque : register(t0);
+Texture2D<float> OpaqueDepth : register(t1);
+Texture2D<float4> Radiance : register(t2);
+Texture2D<float4> Transmission : register(t3);
+RWTexture2D<float4> Scene : register(u0);
+
+cbuffer NativeForwardConstants : register(b0)
+{
+    uint2 Size;
+    uint Mode; // 0 seed, 1 ordered affine group, 2 final transfer
+    uint ReverseDepth;
+    uint LinearLighting;
+    uint ACEScg;
+    uint GroupLinear;
+    uint HasSky;
+};
+
+float3 ToGamma(float3 linear)
+{
+    float3 c = LinearLighting && ACEScg ? AP1TosRGB(linear) : linear;
+    return (LinearLighting ? sign(c) : float3(1, 1, 1)) * pow(abs(c), 1.0 / 1.6);
+}
+
+float3 ToWorking(float3 gamma)
+{
+    float3 c = (LinearLighting ? sign(gamma) : float3(1, 1, 1)) * pow(abs(gamma), 1.6);
+    return LinearLighting && ACEScg ? sRGBToAP1(c) : c;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint2 pixel : SV_DispatchThreadID)
+{
+    if (any(pixel >= Size))
+        return;
+    if (Mode == 0u) {
+        float4 opaque = Opaque.Load(int3(pixel, 0));
+        float depth = OpaqueDepth.Load(int3(pixel, 0));
+        bool clear = ReverseDepth ? depth == 0.0 : depth == 1.0;
+        float3 color = 0.0;
+        if ((opaque.a == 1.0 || opaque.a == 2.0) && all(isfinite(opaque.rgb))) {
+            // Opaque radiance is linear Rec.709, not an engine working-gamut image.
+            color = (LinearLighting ? sign(opaque.rgb) : float3(1, 1, 1)) * pow(abs(opaque.rgb), 1.0 / 1.6);
+        } else if (clear && HasSky) {
+            // Sky is an explicit producer, never substitute it for missing opaque material.
+            color = Radiance.Load(int3(pixel, 0)).rgb;
+        }
+        Scene[pixel] = float4(color, 1.0);
+    } else if (Mode == 1u) {
+        float3 background = Scene[pixel].rgb;
+        if (GroupLinear)
+            background = ToWorking(background);
+        float3 color = Radiance.Load(int3(pixel, 0)).rgb + background * Transmission.Load(int3(pixel, 0)).rgb;
+        if (GroupLinear)
+            color = ToGamma(color);
+        Scene[pixel] = float4(clamp(color, -65504.0, 65504.0), 1.0);
+    } else if (LinearLighting) {
+        Scene[pixel] = float4(clamp(ToWorking(Scene[pixel].rgb), -65504.0, 65504.0), 1.0);
+    }
+}

@@ -776,6 +776,15 @@ namespace SIE
 			return DX12::HasFullNativeInput(globals::features::dx12Control.GetFeatureBackend(), GetNativeInputKind(type));
 		}
 
+		static bool HasNativeForwardAffine(RE::BSShader::Type type)
+		{
+			if (!globals::features::dx12Control.UsesExclusiveMaterials())
+				return false;
+			using Type = RE::BSShader::Type;
+			return type == Type::Lighting || type == Type::Effect || type == Type::Sky ||
+				type == Type::Particle || type == Type::DistantTree || type == Type::BloodSplatter;
+		}
+
 		static void GetLightingShaderDefines(uint32_t descriptor, std::span<D3D_SHADER_MACRO> defines)
 		{
 			// The native material owner never generates a legacy TruePBR/glint permutation,
@@ -1483,6 +1492,13 @@ namespace SIE
 					throw std::runtime_error("Full Native shader define capacity exhausted");
 				}
 			}
+			if (HasNativeForwardAffine(shader.shaderType.get())) {
+				const auto end = std::ranges::find_if(defines, [](const auto& macro) { return macro.Name == nullptr; });
+				if (std::distance(end, defines.end()) < 2)
+					throw std::runtime_error("Native forward shader define capacity exhausted");
+				*end = { "NATIVE_FORWARD_AFFINE", nullptr };
+				*(end + 1) = { nullptr, nullptr };
+			}
 		}
 
 		static std::array<std::array<std::unordered_map<std::string, int32_t>,
@@ -2114,6 +2130,8 @@ namespace SIE
 			// The same boot-latched predicate selects input defines and disk identity.
 			if (HasFullNativeInput(shader.shaderType.get()))
 				suffix += L"_full_native_input_v6_coverage8";
+			if (HasNativeForwardAffine(shader.shaderType.get()))
+				suffix += L"_native_forward_affine_v1";
 
 			const std::wstring wname(name.begin(), name.end());
 			switch (shaderClass) {

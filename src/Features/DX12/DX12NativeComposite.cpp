@@ -593,10 +593,29 @@ namespace DX12Native
 		return fullNativeFinalColor ? fullNativeFinalColor->Get(frame) : nullptr;
 	}
 
+	std::shared_ptr<const NativeComposite::Frame> NativeComposite::FinishForward()
+	{
+		auto world = forward.Finish();
+		if (!world) return {};
+		auto frame = std::make_shared<Frame>();
+		frame->color = world->color;
+		frame->producerFence = world->fence;
+		frame->producerValue = world->ready;
+		frame->frame = world->frame;
+		frame->width = world->width;
+		frame->height = world->height;
+		frame->format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		frame->valid = true;
+		frame->nativeWorld = std::move(world);
+		return frame;
+	}
+
 	bool NativeComposite::Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value)
 	{
 		if (!frame || !fence || !value)
 			return false;
+		if (frame->nativeWorld)
+			return forward.Retain(frame->nativeWorld, fence, value);
 		for (auto& slot : slots) {
 			if (slot && slot->frame == frame) {
 				winrt::com_ptr<ID3D12Fence> keep;

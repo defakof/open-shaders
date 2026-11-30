@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
+#include "Common/NativeForwardBlend.hlsli"
 
 #include "Common/FullNativeInput.hlsli"
 #include "Common/Color.hlsli"
@@ -256,6 +257,9 @@ typedef VS_OUTPUT PS_INPUT;
 
 struct PS_OUTPUT
 {
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	float4 NativeTransmission: SV_Target6;
+#endif
 	float4 Color: SV_Target0;
 #if (defined(IBL) || defined(NATIVE_IBL_INPUT)) && !defined(DEFERRED)
 	float4 ReflectionRadiance: SV_Target7;
@@ -772,6 +776,9 @@ PS_OUTPUT main(PS_INPUT input)
 	psout.Depth = FrameBuffer::IsReverseProjection() ? MoonBiasUnits * FrameBuffer::DepthBiasUnit24 : input.Position.z;
 #	endif
 
+#if defined(NATIVE_FORWARD_AFFINE) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	psout.NativeTransmission = float4(NativeForwardTransmission(psout.Color), 1.0);
+#endif
 	return psout;
 }
 #endif
