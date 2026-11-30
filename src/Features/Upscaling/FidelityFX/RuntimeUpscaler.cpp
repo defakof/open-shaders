@@ -1449,12 +1449,19 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 	const auto* currentState = globals::state;
 	const bool fullNativeWorld = globals::features::dx12Control.UsesExclusiveMaterials() &&
 		currentState && !currentState->IsWorldMap3DOpen() && !globals::game::isVR;
-	const bool coherentWorld = fullNativeWorld && preparedFrame &&
-		preparedFrame->MatchesColor(globals::features::upscaling.nativeCompositeFrame) &&
+	const auto compositeFrame = globals::features::upscaling.nativeCompositeFrame;
+	const bool colorReady = preparedFrame && preparedFrame->MatchesColor(compositeFrame);
+	const bool guidesReady = fullNativeWorld && preparedFrame &&
 		preparedFrame->MatchesInputs(currentState->frameCount,a_renderWidth,a_renderHeight,
-			{a_depth,a_motionVectors,a_reactiveMask,a_transparencyCompositionMask}) &&
-		preparedFrame->displayWidth == a_displayWidth && preparedFrame->displayHeight == a_displayHeight;
+			{a_depth,a_motionVectors,a_reactiveMask,a_transparencyCompositionMask});
+	const bool displayReady = preparedFrame && preparedFrame->displayWidth == a_displayWidth &&
+		preparedFrame->displayHeight == a_displayHeight;
+	const bool coherentWorld = fullNativeWorld && colorReady && guidesReady && displayReady;
 	if (fullNativeWorld && !coherentWorld) {
+		if (currentState->frameCount % 120u == 0u)
+			logger::warn("[FidelityFX] Native FSR preflight rejected: frame={} composite={} prepared={} color={} guides={} display={} render={}x{} output={}x{}",
+				currentState->frameCount, bool(compositeFrame), bool(preparedFrame), colorReady, guidesReady, displayReady,
+				a_renderWidth, a_renderHeight, a_displayWidth, a_displayHeight);
 		runtimeNativeHistoryDiscontinuous = true;
 		runtimeFallbackResetDispatchesRemaining = std::max(runtimeFallbackResetDispatchesRemaining, 1u);
 		return false;
