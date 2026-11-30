@@ -796,6 +796,12 @@ namespace DX12Native
 							lastRasterFailure=frame;
 						}
 					}
+					if (preparedJob && !CompatibleTextureNamespace(preparedJob->result.get(),desiredSeed.get())) {
+						// An asynchronous fallback job can outlive the scene namespace.
+						// Do not publish it over the current native scene.
+						preparedJob.reset();
+						CancelRasterPreparation();
+					}
 					if (preparedJob) {
 						selectedRaster=preparedJob->result;
 						rasterRemap=MapRasterSources(sources,preparedJob->sources);
@@ -842,10 +848,13 @@ namespace DX12Native
 						selectedRaster=UnavailableRasterBindings(device,desiredSeed);
 						rasterRemap.assign(sources.size(),UINT32_MAX);
 					}
-					// A newer scene may need a different descriptor prefix.
-					// Retain primary material authority with its old compatible
-					// texture namespace; enable new secondary inputs once prepared.
-					if (!CompatibleTextureNamespace(selectedRaster.get(),desiredSeed.get())) scene.reset();
+					// A complete acceleration publication is authoritative. A stale
+					// supplementary preparation must not evict it or change its
+					// texture indices. Pending supplementary rows remain unavailable.
+					if (!CompatibleTextureNamespace(selectedRaster.get(),desiredSeed.get())) {
+						selectedRaster=UnavailableRasterBindings(device,desiredSeed);
+						rasterRemap.assign(sources.size(),UINT32_MAX);
+					}
 				}
 				const auto seed=scene ? scene->materialEvaluation : nullptr;
 				const Eval emptyEvaluation{};

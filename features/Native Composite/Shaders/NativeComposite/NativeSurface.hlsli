@@ -172,6 +172,7 @@ bool HasNativeTransmissionModel(float status, NativeCoatSample coat)
 }
 static const uint SurfaceBaseOnlyBinding = 1u << 11;
 static const uint SurfaceMissingBaseTexturesBinding = 1u << 12;
+static const uint SurfaceSceneMaterialCompleteBinding = 1u << 29;
 
 bool HasNativeOpaqueOwnership(uint ownership)
 {

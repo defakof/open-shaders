@@ -259,8 +259,11 @@ bool HistorySurfaceMatches(uint2 p, float4 base, float4 normal, float depth, out
     // Instance ordinals are local to each immutable scene. Compare the
     // remapped stable geometry and primitive, not the frame-local ordinal.
     if (!ValidRayIdentity(currentIdentity) || !ValidRayIdentity(previousIdentity) ||
-        ((currentIdentity.y & previousIdentity.y) & 0x80000000u) != 0u ||
         (currentIdentity.y & 0x7fffffffu)!=(previousIdentity.y & 0x7fffffffu)) return false;
+    // Both frames have certified original raster visibility, depth and a
+    // mapped primitive. Native geometry remapping plus the material/depth
+    // tests below are the authority; no extra TLAS ray is needed solely
+    // to promote the optional correspondence diagnostic bit.
     uint mapBytes; HistoryGeometryRemap.GetDimensions(mapBytes);
     uint mode=HistoryGeometryRemap.Load(0);
     if(mode==0u) {

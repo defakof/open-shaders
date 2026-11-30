@@ -1321,6 +1321,63 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     return result;
 }
 
+// Evaluate a complete acceleration-owned ordinary receiver directly from its
+// mapped triangle and resident material. Raster contributes visibility and
+// explicit texture footprint, never an independently compiled recipe.
+bool TryPreparedNativeReceiver(RawRasterSurface visible,uint2 mapped,float3 origin,float3 delta,float distance,
+    float tolerance,float3 worldDx,float3 worldDy,float noise,
+    out Sample result,out bool rawUsed,out NativeCoatSample coat,out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
+{
+    NATIVE_SPECIALIZED_INIT
+    result=(Sample)0; rawUsed=false; coat=(NativeCoatSample)0; shadow=(NativeParallaxShadowSample)0;
+    if(HasRasterRayMapping==0u || mapped.x>=InstanceCount || mapped.y>=0x80000000u ||
+       visible.auxiliaryKind!=0u || (visible.vertexDescriptor&2u)!=0u) return false;
+    Binding binding=Bindings[mapped.x];
+    if((binding.flags&SurfaceSceneMaterialCompleteBinding)==0u ||
+       binding.materialIndex>=SceneRecordCount || binding.materialIndex!=visible.materialIndex) return false;
+    // Projection and model-space techniques retain supplementary evidence until
+    // their independently prepared source is complete; never substitute a
+    // different material identity to satisfy the complete-scene route.
+    if((binding.flags&512u)!=0u || (visible.pixelDescriptor&(1u<<15u))!=0u) return false;
+    float2 bary; float hitDistance;
+    float3x3 worldToObject,objectToWorld;
+    if(!IntersectRasterCandidate(mapped,origin,delta/distance,distance,tolerance,
+        bary,hitDistance,worldToObject,objectToWorld)) return false;
+    if((binding.flags&1024u)!=0u && NativeClassifyAlpha(mapped.x,mapped.y,bary,InstanceCount)!=NativeAlphaAccepted) return false;
+    result=EvaluateMaterial(InstanceCount,mapped.x,mapped.y,float3(1.0-bary.x-bary.y,bary),
+        mul(worldToObject,delta),mul(worldToObject,worldDx),mul(worldToObject,worldDy),hitDistance/distance,hitDistance,
+        worldToObject,objectToWorld,MaterialPolicy,ParallaxWarpFixEnabled!=0u,ParallaxShadowEnabled!=0u,MaterialMipBias,
+        0xffffffffu,origin+delta,noise,visible,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+    if(result.color.a!=SurfaceEvaluatedBase) return false;
+    float3 worldNormal=mul(result.normal.xyz,worldToObject);
+    if(!all(isfinite(worldNormal)) || dot(worldNormal,worldNormal)<1e-8) return false;
+    result.normal.xyz=normalize(worldNormal);
+#ifdef NATIVE_SPECIALIZED_V2_PRODUCER
+    if((specialized.present&~specialized.valid)!=0u) return false;
+    if((specialized.present&specialized.valid&SpecializedThin)!=0u) {
+        if(!visible.front && (specialized.valid&SpecializedBack)!=0u)
+            result.normal.w=clamp(result.normal.w*NativeSpecializedUnpackHalf2(specialized.payload.thinSurface.z).y,0.045,1.0);
+        if(dot(result.normal.xyz,delta)>0.0) result.normal.xyz=-result.normal.xyz;
+    }
+#else
+    if(HasNativeThinSurface(coat)) {
+        float3 face=mul(coat.normalRoughness.xyz,worldToObject);
+        if(!all(isfinite(face)) || dot(face,face)<1e-8) return false;
+        face=normalize(face);
+        coat.normalRoughness.xyz=dot(face,delta)>0.0?-face:face;
+        coat.f0Colored.x=visible.front?coat.f0Colored.x:coat.f0Colored.y;
+        result.normal.w=clamp(result.normal.w*(visible.front?1.0:coat.f0Colored.z),0.045,1.0);
+        if(dot(result.normal.xyz,delta)>0.0) result.normal.xyz=-result.normal.xyz;
+    }
+    if(HasNativeCoat(coat)) {
+        float3 cn=mul(coat.normalRoughness.xyz,worldToObject);
+        if(!all(isfinite(cn)) || dot(cn,cn)<1e-8) return false;
+        coat.normalRoughness.xyz=normalize(cn);
+    }
+#endif
+    return true;
+}
+
 // Reconstruct the adjacent visible point from the same original primitive.
 // No TLAS lookup; reject disocclusions, other instances and primitive boundaries.
 bool ProbeWarpNeighbor(uint2 pixel, int2 axis, RawRasterSurface centerSurface, float3 centerWorld,
@@ -1391,7 +1448,10 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         float3 dx=0.0,dy=0.0;
         const bool wallFootprint=NativeWallC.z>0.5 && distance<NativeWallC.y && visible.normal.z>-0.35 &&
             (visible.extraDescriptor&1u)!=0u && (visible.vertexDescriptor&2u)==0u;
-        bool needsMaterialFootprint=visible.auxiliaryKind==2u || wallFootprint;
+        const bool sceneCandidate=rayRange && HasRasterRayMapping!=0u && rasterMapped.x<InstanceCount &&
+            rasterMapped.y<0x80000000u && visible.auxiliaryKind==0u &&
+            (Bindings[rasterMapped.x].flags&SurfaceSceneMaterialCompleteBinding)!=0u;
+        bool needsMaterialFootprint=visible.auxiliaryKind==2u || wallFootprint || sceneCandidate;
         bool needsWarp=false;
         if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u || visible.auxiliaryKind==2u) &&
            visible.materialOrdinal!=0u && visible.materialOrdinal<=RasterSourceCount) {
@@ -1451,9 +1511,12 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
             bool y=ProbeWarpNeighbor(pixel,int2(0,1),visible,w.xyz/w.w,warpPositionY,warpNormalY);
             warpValid=x && y && dot(cross(warpPositionX,warpPositionY),cross(warpPositionX,warpPositionY))>1e-12;
         }
-        result=EvaluateRasterLocal(visible,rasterMapped,delta,distance,origin+delta,dx,dy,
-            Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),
-            warpValid,warpPositionX,warpPositionY,warpNormalX,warpNormalY,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        const float noise=Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame);
+        const bool sceneEvaluated=sceneCandidate && TryPreparedNativeReceiver(visible,rasterMapped,origin,delta,distance,
+            tolerance,dx,dy,noise,result,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        if(!sceneEvaluated)
+            result=EvaluateRasterLocal(visible,rasterMapped,delta,distance,origin+delta,dx,dy,
+                noise,warpValid,warpPositionX,warpPositionY,warpNormalX,warpNormalY,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
         // Do not darken the substrate if its corresponding optical plane
         // cannot be published under the native budget.
         if(AuthoredEnvironmentEnabled!=0u && NativeRain.x>0.5 && HasEvaluatedNativeBase(result.color.a))
@@ -1481,6 +1544,13 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     (result.proceduralFlags&ProceduralSnowEvaluated)==0u)
                     result.proceduralFlags|=ProceduralProjectionEvaluationFailed;
             }
+        }
+        if(sceneEvaluated) {
+            // Exact native triangle/depth correspondence already established
+            // without an additional scene traversal. Preserve the candidate
+            // bit: raster remains the original visibility authority.
+            hitIdentity=uint2(rasterMapped.x,rasterMapped.y|0x80000000u);
+            return result;
         }
         if (HasEvaluatedNativeBase(result.color.a)) {
             // Optional correspondence never revokes an otherwise valid material.

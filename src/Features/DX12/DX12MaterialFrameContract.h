@@ -93,6 +93,8 @@ namespace DX12Native::MaterialFrameContract
 	constexpr bool CompleteTransmission(bool directValid, bool indirectValid) { return directValid && indirectValid; }
 	inline constexpr uint32_t kBaseOnlyBinding = 1u << 11;
 	inline constexpr uint32_t kMissingBaseTexturesBinding = 1u << 12;
+	// Scene preparation, not the original draw, certifies full resident material metadata.
+	inline constexpr uint32_t kSceneMaterialCompleteBinding = 1u << 29;
 
 	enum class SurfaceStatus : int32_t
 	{

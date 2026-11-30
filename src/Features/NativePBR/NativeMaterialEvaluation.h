@@ -652,6 +652,10 @@ namespace DX12Native
 				}
 				result->exactBaseCandidates[i] = binding.materialIndex != UINT32_MAX &&
 					!(binding.flags & (MaterialFrameContract::kBaseOnlyBinding | MaterialFrameContract::kMissingBaseTexturesBinding));
+				// Complete scene bindings carry their own admission evidence. The
+				// primary evaluator must not need a raster-owned material recipe.
+				if (result->exactBaseCandidates[i] && !result->bindingNeedsTextureRetry[i] && binding.materialIndex<recordTable.size())
+					bindingTable[i].flags |= MaterialFrameContract::kSceneMaterialCompleteBinding;
 			}
 			result->recordCount = uint32_t(recordTable.size());
 			// A zero-recipe raster frame still publishes its invalid binding rows.
