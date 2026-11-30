@@ -1,6 +1,7 @@
 #ifndef NATIVE_SURFACE_HLSLI
 #define NATIVE_SURFACE_HLSLI
 static const uint NativeSurfaceStride = 32u;
+static const uint NativeOpticalStride = 16u;
 static const uint NativeLightingStride = 24u;
 static const uint NativeMaterialLobeStride = 32u;
 // Optional tail plane after the fixed lobe plane. Base and lobe ABIs are unchanged.

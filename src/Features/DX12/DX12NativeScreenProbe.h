@@ -11,6 +11,7 @@
 #include "DX12MaterialFrameContract.h"
 #include "Features/NativePBR/NativeRawInputCapture.h"
 #include "Features/NativePBR/NativeFresnelPolicy.h"
+#include "Features/NativePBR/NativeWetnessPolicy.h"
 #include "Features/NativePBR/SpecializedMaterialAbi.h"
 #include "../../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Utils/FileSystem.h"
@@ -50,9 +51,11 @@ namespace DX12Native
 			uint32_t diagnosticRayProbe, diagnosticGates;
 			uint32_t authoredEnvironmentEnabled;
 			NativePBR::FresnelPolicy fresnel;
+			NativePBR::WetnessPolicy wetness;
 		};
 		static_assert(offsetof(Camera,fresnel)==240);
-		static_assert(sizeof(Camera)==272);
+		static_assert(offsetof(Camera,wetness)==272);
+		static_assert(sizeof(Camera)==320);
 		static constexpr uint32_t kCameraBytes=(sizeof(Camera)+255u)&~255u;
 		struct OutputAllocation
 		{
@@ -437,7 +440,7 @@ namespace DX12Native
 			bool HasAuthoredEnvironment() const
 			{
 				return allocation && authoredEnvironment && allocation->authoredEnvironment.get()==authoredEnvironment.get() &&
-					allocation->authoredBytes>=uint64_t(rowPitch/4u)*height && rowPitch>0u;
+					allocation->authoredBytes>=uint64_t(rowPitch/kSampleStride)*height*MaterialFrameContract::kOpticalStride && rowPitch>0u;
 			}
 			uint32_t rayIdentityRowPitch = 0, materialLobeRowPitch = 0;
 			uint32_t specializedVersion=NativePBR::SpecializedMaterial::Version, specializedCapacity=0;
@@ -644,7 +647,7 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,uint32_t materialPolicy=0,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr,
-			std::shared_ptr<Acquisition::Coordinator> authority=nullptr, const AccelerationWorker* geometryOwner=nullptr, NativePBR::FresnelPolicy fresnel={})
+			std::shared_ptr<Acquisition::Coordinator> authority=nullptr, const AccelerationWorker* geometryOwner=nullptr, NativePBR::FresnelPolicy fresnel={}, NativePBR::WetnessPolicy wetness={})
 		{
 			if (rasterAuthority != authority) {
 				Reset();
@@ -865,11 +868,11 @@ namespace DX12Native
 					  ((selectedRaster && selectedRaster->hasMeshVariation) ||
 					   (scene && scene->materialEvaluation->hasMeshVariation))));
 				const uint64_t requestedShadowBytes=meshShadowBytes*(requestTerrainShadow?2u:1u);
-				const bool requestAuthoredEnvironment=(selectedRaster && selectedRaster->hasAuthoredEnvironment) ||
+				const bool requestAuthoredEnvironment=wetness.Enabled() || (selectedRaster && selectedRaster->hasAuthoredEnvironment) ||
 					(scene && scene->materialEvaluation->hasAuthoredEnvironment);
-				const uint64_t requestedAuthoredBytes=requestAuthoredEnvironment?identityBytes:0u;
+				const uint64_t requestedAuthoredBytes=requestAuthoredEnvironment?uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kOpticalStride:0u;
 				const auto layout=NativePBR::SpecializedMaterial::Plan(gridWidth,gridHeight);
-				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX) {
+				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX || requestedAuthoredBytes>UINT32_MAX) {
 					failure="Screen material byte address range exceeded"; return;
 				}
 				std::shared_ptr<OutputAllocation>* selected = nullptr;
@@ -1024,7 +1027,7 @@ namespace DX12Native
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
 					slot->scene ? 1u : 0u, mappedScene ? 1u : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->rasterSourceCount : 0u,
-					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u, authoredPlane?1u:0u, fresnel};
+					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u, authoredPlane?1u:0u, fresnel, wetness};
 				void* mapped=nullptr; const D3D12_RANGE noRead{};
 				Eval::Check(slot->camera->Map(0,&noRead,&mapped));
 				std::memcpy(mapped,&constants,sizeof(constants)); slot->camera->Unmap(0,nullptr);

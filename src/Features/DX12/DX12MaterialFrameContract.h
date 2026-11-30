@@ -64,6 +64,8 @@ namespace DX12Native::MaterialFrameContract
 	}
 	inline constexpr uint32_t kMaterialAbiVersion = 1;
 	inline constexpr uint32_t kMaterialStride = 32;
+	// Optional native optical plane: authored cube coefficient followed by water film.
+	inline constexpr uint32_t kOpticalStride = 16;
 	inline constexpr uint32_t kRayIdentityStride = 8;
 	inline constexpr uint32_t kMaterialLobeStride = 32;
 	inline constexpr uint32_t kParallaxShadowStride = 32;

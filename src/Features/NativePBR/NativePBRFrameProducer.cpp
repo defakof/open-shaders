@@ -4,6 +4,9 @@
 #include "Globals.h"
 #include "Features/VanillaFresnel.h"
 #include "Features/TerrainVariation.h"
+#include "Features/WetnessEffects.h"
+#include "Features/Skylighting.h"
+#include "NativeWetnessPolicy.h"
 #include <cmath>
 #include <algorithm>
 #include "ShaderCache.h"
@@ -118,11 +121,23 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 			finite(settings.CubemapToF0Multiplier,1.0f,0.0f,16.0f),
 			settings.EnableEyeSpecialHandling?1.0f:0.0f};
 	}
+	WetnessPolicy wetness{};
+	const auto& wet=globals::features::wetnessEffects;
+	if(wet.loaded && wet.settings.EnableWetnessEffects) {
+		const auto weather=wet.GetCommonBufferData();
+		const auto finite=[](float v,float fallback,float low,float high) {
+			return std::isfinite(v)?std::clamp(v,low,high):fallback;
+		};
+		wetness.rain={1.0f,finite(weather.Wetness,0.0f,0.0f,1.0f),finite(weather.settings.MaxRainWetness,0.0f,0.0f,16.0f),finite(weather.settings.MinRainWetness,0.65f,0.0f,1.0f)};
+		wetness.puddles={finite(weather.PuddleWetness,0.0f,0.0f,1.0f),finite(weather.settings.MaxPuddleWetness,0.0f,0.0f,16.0f),finite(weather.settings.PuddleRadius,1.0f,0.001f,1000.0f),finite(weather.settings.PuddleMaxAngle,0.95f,0.001f,0.9999f)};
+		const auto& sky=globals::features::skylighting;
+		wetness.evidence={finite(weather.settings.PuddleMinWetness,0.85f,0.0f,0.9999f),sky.loaded&&sky.settings.EnableSkylighting?1.0f:0.0f,0.0f,0.0f};
+	}
 	const bool collectCoverage = globals::state && globals::state->IsDeveloperMode() && frame % kDeveloperCoverageInterval == 0;
 	probe->Dispatch(backend, std::move(raster), std::move(scene), frame, width, height, true, true, collectCoverage,
 		materialPolicy, extended.warp != 0, extended.shadows != 0,
 		globals::state->GetMaterialMipBias(Util::GetTemporal()), std::move(projected), std::move(rawInputs), quality,
-		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition), geometryOwner, fresnel);
+		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition), geometryOwner, fresnel, wetness);
 }
 
 bool NativePBR::FrameProducer::PublishProjection(const GraphicsBackend& backend, DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,

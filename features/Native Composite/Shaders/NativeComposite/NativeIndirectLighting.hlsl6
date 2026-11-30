@@ -1,6 +1,7 @@
 #include "NativeSurface.hlsli"
 #include "FullNativeSampling.hlsli"
 #include "NativeFuzz.hlsli"
+#include "NativeWetness.hlsli"
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
 #include "NativeSpecializedLighting.hlsli"
 #endif
@@ -407,10 +408,18 @@ void main(uint3 id : SV_DispatchThreadID)
     float coatRoughness=coat.normalRoughness.w;
 #endif
     float3 authored=0.0;
+    float4 film=0.0;
     if(AuthoredEnvironmentEnabled!=0u) {
-        float4 coefficient=UnpackHalf4(AuthoredEnvironment.Load2((offset/NativeSurfaceStride)*8u));
+        uint optical=(offset/NativeSurfaceStride)*NativeOpticalStride;
+        film=UnpackHalf4(AuthoredEnvironment.Load2(optical+8u));
+        float4 coefficient=UnpackHalf4(AuthoredEnvironment.Load2(optical));
         if(coefficient.a==1.0 && all(isfinite(coefficient))) authored=max(coefficient.rgb,0.0);
     }
+    float3 waterWeight=NativeWaterFilmIndirect(film,view);
+    float3 throughput=1.0-waterWeight;
+    lobes.diffuse*=throughput; lobes.specular*=throughput;
+    coatDiffuseWeight*=throughput; coatSpecularWeight*=throughput;
+    transmissionWeight*=throughput; backTransmissionWeight*=throughput; authored*=throughput;
     uint active = EnabledContributions & AvailableContributions;
     if ((active & ContributionIndirectDiffuse) != 0u)
     {
@@ -437,6 +446,11 @@ void main(uint3 id : SV_DispatchThreadID)
             float3 cr=reflect(-view,cn);
             float3 crRadiance=ResolveRayReflection(pixel,world,cn,cr,coatRoughness,1u,CubemapSpecularMiss(cr,coatRoughness));
             specularRadiance += crRadiance*coatSpecularWeight;
+        }
+        if(NativeWaterFilmValid(film)) {
+            float3 wn=normalize(film.xyz),wr=reflect(-view,wn);
+            float3 waterRadiance=ResolveRayReflection(pixel,world,wn,wr,film.w,2u,CubemapSpecularMiss(wr,film.w));
+            specularRadiance+=waterRadiance*waterWeight;
         }
         Lighting.Store2(outputOffset + 8u, PackOpaqueRadiance(specularRadiance, ContributionIndirectSpecular));
     }

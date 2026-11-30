@@ -72,7 +72,51 @@ cbuffer ProbeCamera : register(b1)
     uint DiagnosticGates;
     uint AuthoredEnvironmentEnabled;
     float4 NativeFresnelControls, NativeFresnelScalars;
+    float4 NativeRain, NativePuddles, NativeWetnessEvidence;
 };
+// CPU weather state is authoritative. The initial native implementation
+// evaluates steady rain/puddles only when exposure is known without SH.
+// Shore height, dynamic skin wetness, ripples and model-attached drops are
+// independent unavailable domains; do not invent them from material color.
+void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 world,float viewZ)
+{
+    surface.waterFilm=float4(0,0,0,-1);
+    if(!raw.valid || (raw.extraDescriptor&1u)==0u) {
+        if(raw.valid) surface.waterFilm=0.0;
+        return;
+    }
+    if(NativeWetnessEvidence.y>0.5 || (raw.extraDescriptor&((1u<<31u)|(1u<<30u)|(1u<<29u)))!=0u ||
+       (raw.vertexDescriptor&2u)!=0u || (raw.auxiliaryKind!=0u && raw.auxiliaryKind!=1u && raw.auxiliaryKind!=2u)) return;
+    if((surface.proceduralFlags&ProceduralIceEvaluated)!=0u || surface.snowCoverage>0.0) return;
+    float3 vertex=raw.normal,normal=surface.normal.xyz;
+    if(!all(isfinite(vertex)) || dot(vertex,vertex)<1e-8 || !all(isfinite(normal)) || dot(normal,normal)<1e-8 ||
+       !all(isfinite(world)) || !isfinite(viewZ)) return;
+    vertex=normalize(vertex); normal=normalize(normal);
+    float angle=saturate(max(NativeRain.w,vertex.z));
+    float rain=NativeRain.y*angle*NativeRain.z;
+    float puddleWet=NativePuddles.x*angle;
+    float puddle=rain;
+    if(rain>0.0 || puddleWet>0.0) {
+        float3 coords=(world*0.5+0.5)*0.01/NativePuddles.z;
+        puddle=Random::perlinNoise(coords)*0.5+0.5;
+        puddle=puddle*((angle/NativePuddles.w)*NativePuddles.y*0.25)+0.5;
+        puddle*=lerp(rain,puddleWet,saturate(puddle-0.25));
+    }
+    puddle*=1.0-smoothstep(0.0,10240.0,viewZ);
+    if(!isfinite(puddle)) return;
+    if(puddle<=0.0) { surface.waterFilm=0.0; return; }
+    float porosity=raw.auxiliaryKind==1u?1.0-sqrt(saturate(surface.f0.a)):surface.wetnessPorosity;
+    if(porosity<0.0 || !isfinite(porosity)) return;
+    float darkening=saturate(porosity)*puddle*puddle;
+    if(darkening>0.0) surface.color.rgb=lerp(surface.color.rgb,pow(abs(surface.color.rgb),1.0+darkening),0.5);
+    float flatness=smoothstep(NativePuddles.w,1.0,angle);
+    float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
+    float coverage=smoothstep(0.02,0.1,puddleFlatness);
+    float3 film=lerp(normal,vertex,saturate(puddle)*flatness);
+    film=lerp(film,float3(0,0,1),coverage);
+    if(dot(film,film)>1e-8 && all(isfinite(film)))
+        surface.waterFilm=float4(normalize(film),max(saturate(1.0-puddle),0.05));
+}
 RWByteAddressBuffer ProbeCounts : register(u1);
 RWByteAddressBuffer ScreenOutput : register(u2);
 // Separate identity plane: material ABI remains 32 bytes per sample.
@@ -1207,6 +1251,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         result=EvaluateRasterLocal(visible,rasterMapped,delta,distance,origin+delta,dx,dy,
             Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),
             warpValid,warpPositionX,warpPositionY,warpNormalX,warpNormalY,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        if(NativeRain.x>0.5 && HasEvaluatedNativeBase(result.color.a))
+            ApplyNativeWeatherFilm(result,visible,origin+delta,abs(v.z/v.w));
         // Diagnose projection prerequisites even if upstream base material
         // preparation failed. Keep record, class, mask and evaluation distinct.
         uint lightingTechnique=(visible.pixelDescriptor>>24u)&63u;
@@ -1415,8 +1461,10 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
                 MaterialLobes.Store4(variationOffset+16u,uint4(asuint(shadow.terrainTapWeight),0u,0u,0u));
             }
         }
-        if(AuthoredEnvironmentEnabled!=0u)
-            AuthoredEnvironmentOut.Store2(ordinal*8u,PackHalf4(HasEvaluatedNativeBase(result.color.a)?result.authoredEnvironment:0.0.xxxx));
+        if(AuthoredEnvironmentEnabled!=0u) {
+            bool evaluated=HasEvaluatedNativeBase(result.color.a);
+            AuthoredEnvironmentOut.Store4(ordinal*NativeOpticalStride,uint4(PackHalf4(evaluated?result.authoredEnvironment:0.0.xxxx),PackHalf4(evaluated?result.waterFilm:0.0.xxxx)));
+        }
         ScreenOutput.Store4(offset,uint4(PackHalf4(result.color),PackHalf4(result.normal)));
         ScreenOutput.Store4(offset+16u,uint4(PackHalf4(result.f0),PackHalf4(result.emission)));
         uint category = result.color.a==SurfaceEvaluatedBase ? 0 : result.color.a==SurfaceMissingGeometry ? 1 :

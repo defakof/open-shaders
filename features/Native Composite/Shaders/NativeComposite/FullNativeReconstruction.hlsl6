@@ -118,10 +118,10 @@ bool AuthoredEnvironmentMatches(uint2 p,uint2 q,bool history)
     const bool previous=history?(HistorySpecializedEnabled&2u)!=0u:current;
     if(current!=previous) return false;
     if(!current) return true;
-    uint a=(p.y*(MaterialPitch/NativeSurfaceStride)+p.x)*8u;
-    uint b=(q.y*((history?HistoryMaterialPitch:MaterialPitch)/NativeSurfaceStride)+q.x)*8u;
-    uint2 x=CurrentAuthoredEnvironment.Load2(a);
-    uint2 y=history?HistoryAuthoredEnvironment.Load2(b):CurrentAuthoredEnvironment.Load2(b);
+    uint a=(p.y*(MaterialPitch/NativeSurfaceStride)+p.x)*NativeOpticalStride;
+    uint b=(q.y*((history?HistoryMaterialPitch:MaterialPitch)/NativeSurfaceStride)+q.x)*NativeOpticalStride;
+    uint4 x=CurrentAuthoredEnvironment.Load4(a);
+    uint4 y=history?HistoryAuthoredEnvironment.Load4(b):CurrentAuthoredEnvironment.Load4(b);
     return all(x==y);
 }
 // Compare actual independent evidence and payload words, never the frame-local ordinal.

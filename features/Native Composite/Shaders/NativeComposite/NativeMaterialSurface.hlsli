@@ -28,7 +28,9 @@ struct Sample { float4 color; float4 normal; float4 f0; float4 emission;
     uint proceduralFlags; float snowCoverage;
     // Independent authored environment coefficient, never emission.
     // a=1 valid; a=-1 unavailable; a=0 known absent.
-    float4 authoredEnvironment; };
+    float4 authoredEnvironment;
+    float4 waterFilm; // xyz world normal, w roughness; zero disabled, -1 unavailable.
+    float wetnessPorosity; };
 float3 SrgbToLinear(float3 v)
 {
     v = max(v,0);
@@ -544,6 +546,9 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             } else result.authoredEnvironment.a=-1.0;
         } else result.authoredEnvironment.a=-1.0;
     }
+    // Preserve baseline porosity separately from the converted metallic response.
+    result.wetnessPorosity=legacyMaterial?(environmentDeclared?(strengthKnown?1.0-sqrt(saturate(strength)):-1.0):1.0):
+        ((material.properties.x&2u)!=0u?0.0:1.0-sqrt(saturate(metallic)));
     if(vf) {
         f0=max(minF0.xxx,f0);
         if(eyeMaterial && raw.fresnelScalars.w>0.5) {
