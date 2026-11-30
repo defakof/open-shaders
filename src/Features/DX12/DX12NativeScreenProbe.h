@@ -55,7 +55,7 @@ namespace DX12Native
 		};
 		static_assert(offsetof(Camera,fresnel)==240);
 		static_assert(offsetof(Camera,wetness)==272);
-		static_assert(sizeof(Camera)==928);
+		static_assert(sizeof(Camera)==976);
 		static constexpr uint32_t kCameraBytes=(sizeof(Camera)+255u)&~255u;
 		struct OutputAllocation
 		{

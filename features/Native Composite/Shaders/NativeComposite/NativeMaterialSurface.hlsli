@@ -32,6 +32,7 @@ struct Sample { float4 color; float4 normal; float4 f0; float4 emission;
     float4 waterFilm; // xyz world normal, w roughness; zero disabled, -1 unavailable.
     float wetnessPorosity;
     float2 wetnessContact; // resolved POM contact and coverage weight, not optical thickness.
+    float2 wetnessUVOffset; // local displacement for native rain-position reconstruction.
 };
 float3 SrgbToLinear(float3 v)
 {
@@ -382,6 +383,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                     mul(objectToWorld,positionX),mul(objectToWorld,positionY),normalize(viewWorld));
         }
         uv=NativeMeshMarch(uv,viewTS,material.base.z,mip,flattenAmount,interlayerActive ? 0.5 : 1.0,material.textures[2].x,material.properties.z,alphaHeight,raw,result.wetnessContact);
+        result.wetnessUVOffset=uv-originalUV;
         if (shadowEnabled && material.base.z>0.0 && material.base.z<=65504.0 && isfinite(material.base.z) &&
             viewTS.z>0.0 && all(isfinite(uv))) {
             float3 worldTangent=mul(t,worldToObject);

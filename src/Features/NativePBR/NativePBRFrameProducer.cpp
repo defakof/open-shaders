@@ -159,6 +159,12 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 			wetness.splash = {finite(rainSettings.SplashesLifetime,10.0f,0.001f,1000.0f),
 				rainSettings.EnableSplashes ? finite(rainSettings.SplashesStrength,0.0f,0.0f,16.0f) : 0.0f,
 				minimum, std::max(minimum,finite(rainSettings.SplashesMaxRadius,0.5f,0.0f,1.0f))};
+			if (rainSettings.EnableWallRain && rainSettings.WallRainDensity > 0.0f) {
+				// Wall controls have already passed the baseline CPU sanitizer.
+				wetness.wallA = {finite(weather.Raining,0.0f,0.0f,1.0f),rainSettings.WallRainDensity,rainSettings.WallRainDropSize,rainSettings.WallRainSpeed};
+				wetness.wallB = {rainSettings.WallRainLayering,rainSettings.WallRainNormalStrength,rainSettings.WallRainWetness,rainSettings.WallRainDarkening};
+				wetness.wallC = {rainSettings.WallRainTrailLength,finite(rainSettings.RaindropFxRange,1000.0f,1.0f,100000.0f),1.0f,0.0f};
+			}
 		}
 		wetness.shore[0]=finite(weather.settings.MaxShoreWetness,0.0f,0.0f,16.0f);
 		wetness.shore[1]=float(std::max(weather.settings.ShoreRange,1u));

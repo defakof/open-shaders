@@ -75,7 +75,9 @@ cbuffer ProbeCamera : register(b1)
     float4 NativeRain, NativePuddles, NativeWetnessEvidence;
     float4 NativeShore, NativeWaterCells[25], NativeSkyTiles[9];
     float4 NativeImpact, NativeRipple, NativeSplash;
+    float4 NativeWallA, NativeWallB, NativeWallC;
 };
+#include "NativeWallRain.hlsli"
 // A distinct static zenith visibility estimate, not baseline SH equivalence.
 // Unknown alpha candidates or absent coverage cannot certify open sky.
 bool NativeRainExposure(float3 world,out float exposure)
@@ -187,7 +189,7 @@ float4 NativeEvaluateRainImpacts(float3 world,float flatness)
 }
 // CPU weather state and exterior cell height are authoritative inputs.
 // Dynamic skin wetness and model-attached drops remain independent.
-void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 world,float viewZ)
+void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 world,float viewZ,float distance,float3 worldDx,float3 worldDy)
 {
     surface.waterFilm=float4(0,0,0,-1);
     if(!raw.valid || (raw.extraDescriptor&1u)==0u) {
@@ -209,15 +211,19 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     float exposure=0.0;
     const float nearFactor=1.0-smoothstep(0.0,10240.0,viewZ);
     const float flatness=smoothstep(NativePuddles.w,1.0,angle);
-    const bool impactActive=vertex.z>0.0 && NativeImpact.w>0.0 &&
+    const bool wallEnabled=NativeWallC.z>0.5 && NativeWallA.y>0.0;
+    const float impactCoverage=wallEnabled?smoothstep(0.5,0.9,vertex.z):1.0;
+    const bool impactActive=vertex.z>0.0 && impactCoverage>0.0 && NativeImpact.w>0.0 &&
         (NativeSplash.y>0.0 || (NativeRipple.x>0.0 && flatness>0.0));
+    const bool wallActive=wallEnabled && distance<NativeWallC.y && vertex.z>-0.35 &&
+        all(isfinite(worldDx)) && all(isfinite(worldDy)) && dot(cross(worldDx,worldDy),cross(worldDx,worldDy))>1e-20;
     const bool needsExposure=nearFactor>0.0 &&
-        (rain>0.0 || shore*NativeShore.x>0.0 || puddleWet>0.0 || impactActive);
+        (rain>0.0 || shore*NativeShore.x>0.0 || puddleWet>0.0 || impactActive || wallActive);
     const bool exposureKnown=!needsExposure || NativeRainExposure(world,exposure);
     float4 impacts=float4(0,0,1,0);
     if(impactActive && nearFactor>0.0 && exposureKnown && exposure>0.5)
         impacts=NativeEvaluateRainImpacts(world,flatness);
-    rain=max(rain,impacts.w);
+    rain=max(rain,impacts.w*impactCoverage);
     float wet=max(rain,shore*NativeShore.x);
     float puddle=wet;
     if(wet>0.0 || puddleWet>0.0) {
@@ -229,39 +235,65 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     puddle*=exposureKnown?exposure*nearFactor:0.0;
     if(!isfinite(puddle)) return;
     float albedoWet=max(puddle,shoreAlbedo*NativeShore.x);
+    float albedoGloss=albedoWet*albedoWet;
     if(submerged) puddle*=shore;
-    if(albedoWet<=0.0 && puddle<=0.0) {
+    float3 film=normal;
+    float beadCoverage=1.0;
+    if(flatness>0.0 && puddle>0.0) {
+        float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
+        float waterLevel=saturate((puddle-NativeWetnessEvidence.x)/max(1.0-NativeWetnessEvidence.x,1e-4));
+        float contactCoverage=smoothstep(0.0,0.01,waterLevel-surface.wetnessContact.x);
+        float standingWater=puddleFlatness*lerp(1.0,contactCoverage,saturate(surface.wetnessContact.y));
+        float coverage=smoothstep(0.02,0.1,standingWater);
+        beadCoverage=1.0-smoothstep(0.0,0.02,standingWater);
+        film=lerp(normal,vertex,saturate(puddle)*flatness);
+        film=normalize(lerp(film,float3(0,0,1),coverage));
+        if(all(isfinite(impacts.xyz))) {
+            float3 detail=normalize(lerp(float3(0,0,1),impacts.xyz,lerp(puddleFlatness,1.0,0.5)));
+            float3 rippled=NativeRainReorient(detail,film);
+            if(all(isfinite(rippled)) && dot(rippled,rippled)>1e-8) film=normalize(rippled);
+        }
+    }
+    if(wallActive && exposureKnown && exposure>0.0 && shoreKnown && !submerged) {
+        float distanceFade=1.0-smoothstep(NativeWallC.y*0.7,NativeWallC.y,distance);
+        float flowBlend=smoothstep(0.0,0.15,NativeWallA.x)*saturate(exposure*2.0)*nearFactor*
+            distanceFade*beadCoverage*smoothstep(-0.35,0.0,vertex.z);
+        if(flowBlend>0.0) {
+            float3 rainPosition=world;
+            // Convert native parallax UV displacement to world-space motion
+            // using the same explicit receiver differentials as material evaluation.
+            float determinant=raw.dx.x*raw.dy.y-raw.dx.y*raw.dy.x;
+            float squaredArea=dot(raw.dx,raw.dx)*dot(raw.dy,raw.dy);
+            if(surface.wetnessContact.y>0.0 && determinant*determinant>max(1e-20,squaredArea*1e-8)) {
+                float2 offset=surface.wetnessUVOffset;
+                float2 sampleOffset=float2(offset.x*raw.dy.y-offset.y*raw.dy.x,
+                    offset.y*raw.dx.x-offset.x*raw.dx.y)/determinant;
+                if(all(isfinite(sampleOffset))) rainPosition+=worldDx*sampleOffset.x+worldDy*sampleOffset.y;
+            }
+            NativeWallRain::WallRainState flow=NativeWallRain::GetWallRainState(rainPosition,vertex,
+                worldDx,worldDy,worldDx,worldDy,false);
+            if(all(isfinite(flow.gradient)) && isfinite(flow.water) && isfinite(flow.damp)) {
+                float3 flowed=film-flow.gradient*flowBlend;
+                if(dot(flowed,flowed)>1e-8) film=normalize(flowed);
+                float waterCoverage=saturate(flow.water*flowBlend*NativeWallB.z);
+                float dampCoverage=saturate(flow.damp*flowBlend*NativeWallB.w);
+                puddle=lerp(puddle,max(puddle,0.9),waterCoverage);
+                albedoGloss=lerp(albedoGloss,max(albedoGloss,1.0),dampCoverage);
+            }
+        }
+    }
+    if(albedoGloss<=0.0 && puddle<=0.0) {
         if(shoreKnown && exposureKnown) surface.waterFilm=0.0;
         return;
     }
     float porosity=raw.auxiliaryKind==1u?1.0-sqrt(saturate(surface.f0.a)):surface.wetnessPorosity;
     if(porosity<0.0 || !isfinite(porosity)) return;
-    float darkening=saturate(porosity)*albedoWet*albedoWet;
+    float darkening=saturate(porosity)*albedoGloss;
     if(darkening>0.0) surface.color.rgb=lerp(surface.color.rgb,pow(abs(surface.color.rgb),1.0+darkening),0.5);
-    // Independently known positive rain film remains useful even when the
-    // shore domain is unavailable. Do not certify a completely dry receiver
-    // unless both contributing domains are known.
     if(!exposureKnown) return;
     if(puddle<=0.0) { if(shoreKnown) surface.waterFilm=0.0; return; }
-    float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
-    // Contact comes directly from the native mesh or terrain march that
-    // displaced the material UV, independently of the height-shadow setting.
-    // Missing contact retains the unmodified standing-water response.
-    float waterLevel=saturate((puddle-NativeWetnessEvidence.x)/max(1.0-NativeWetnessEvidence.x,1e-4));
-    float contactCoverage=smoothstep(0.0,0.01,waterLevel-surface.wetnessContact.x);
-    float standingWater=puddleFlatness*lerp(1.0,contactCoverage,saturate(surface.wetnessContact.y));
-    float coverage=smoothstep(0.02,0.1,standingWater);
-    float3 film=lerp(normal,vertex,saturate(puddle)*flatness);
-    film=lerp(film,float3(0,0,1),coverage);
-    if(dot(film,film)>1e-8 && all(isfinite(film))) {
-        film=normalize(film);
-        if(flatness>0.0 && all(isfinite(impacts.xyz))) {
-            float3 detail=normalize(lerp(float3(0,0,1),impacts.xyz,lerp(puddleFlatness,1.0,0.5)));
-            float3 rippled=NativeRainReorient(detail,film);
-            if(all(isfinite(rippled)) && dot(rippled,rippled)>1e-8) film=normalize(rippled);
-        }
-        surface.waterFilm=float4(film,max(saturate(1.0-puddle),0.05));
-    }
+    if(dot(film,film)>1e-8 && all(isfinite(film)))
+        surface.waterFilm=float4(normalize(film),max(saturate(1.0-puddle),0.05));
 }
 RWByteAddressBuffer ProbeCounts : register(u1);
 RWByteAddressBuffer ScreenOutput : register(u2);
@@ -518,7 +550,10 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     Sample blended=(Sample)0;
     // Local contact evidence belongs to the combined displacement field,
     // never to a single terrain layer or optional shadow publication.
-    if(heightValid) blended.wetnessContact=terrainContact;
+    if(heightValid) {
+        blended.wetnessContact=terrainContact;
+        blended.wetnessUVOffset=displaced-originalUV;
+    }
     float used=0.0, snowAlpha=0.0, proceduralWeight=0.0;
     bool snowAlphaComplete=true;
     bool environmentPresent=false, environmentComplete=true;
@@ -692,6 +727,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
                     blended.emission.rgb*=1.0-factor;
                     blended.authoredEnvironment.rgb*=1.0-factor;
                     blended.wetnessContact.y*=1.0-factor;
+                    blended.wetnessUVOffset*=1.0-factor;
                 }
             }
         }
@@ -1350,7 +1386,9 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     visible.fresnelScalars=NativeFresnelScalars;
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
-        bool needsMaterialFootprint=visible.auxiliaryKind==2u;
+        const bool wallFootprint=NativeWallC.z>0.5 && distance<NativeWallC.y && visible.normal.z>-0.35 &&
+            (visible.extraDescriptor&1u)!=0u && (visible.vertexDescriptor&2u)==0u;
+        bool needsMaterialFootprint=visible.auxiliaryKind==2u || wallFootprint;
         bool needsWarp=false;
         if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u || visible.auxiliaryKind==2u) &&
            visible.materialOrdinal!=0u && visible.materialOrdinal<=RasterSourceCount) {
@@ -1361,8 +1399,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     // Only terrain rows with classified snow or ice need
                     // extra world gradients; inspect their existing bindings.
                     uint address=prepared*48u;
-                    needsMaterialFootprint=NATIVE_PROCEDURAL_SNOW!=0 &&
-                        RasterLandscapeRows.Load(address+36u)!=0u;
+                    needsMaterialFootprint=needsMaterialFootprint || (NATIVE_PROCEDURAL_SNOW!=0 &&
+                        RasterLandscapeRows.Load(address+36u)!=0u);
                     if(!needsMaterialFootprint) {
                         [loop] for(uint layer=0u;layer<8u;++layer) {
                             uint bi=RasterLandscapeRows.Load(address+layer*4u);
@@ -1416,7 +1454,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         // Do not darken the substrate if its corresponding optical plane
         // cannot be published under the native budget.
         if(AuthoredEnvironmentEnabled!=0u && NativeRain.x>0.5 && HasEvaluatedNativeBase(result.color.a))
-            ApplyNativeWeatherFilm(result,visible,origin+delta,abs(v.z/v.w));
+            ApplyNativeWeatherFilm(result,visible,origin+delta,abs(v.z/v.w),distance,dx,dy);
         // Diagnose projection prerequisites even if upstream base material
         // preparation failed. Keep record, class, mask and evaluation distinct.
         uint lightingTechnique=(visible.pixelDescriptor>>24u)&63u;

@@ -19,7 +19,13 @@ namespace NativePBR
         std::array<float,4> ripple{};
         // Splash lifetime, strength, minimum/maximum radius.
         std::array<float,4> splash{};
+        // Rain amount, event density, drop size, speed.
+        std::array<float,4> wallA{};
+        // Layering, normal strength, water coverage, darkening.
+        std::array<float,4> wallB{};
+        // Trail length, effect range, enabled, reserved.
+        std::array<float,4> wallC{};
         bool Enabled() const { return rain[0]>0.5f; }
     };
-    static_assert(sizeof(WetnessPolicy)==656);
+    static_assert(sizeof(WetnessPolicy)==704);
 }
