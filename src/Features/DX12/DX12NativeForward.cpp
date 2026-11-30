@@ -138,8 +138,24 @@ namespace DX12Native
     {
         const auto allocation = CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         const auto bytes = backend.d3d12Device->GetResourceAllocationInfo(0, 1, &allocation).SizeInBytes;
-        if (!bytes || bytes == UINT64_MAX || bytes > budget.Query(backend.d3d12Device.get(), 0).effectiveBytes)
-            throw std::runtime_error("Native forward raster allocation exceeds local budget");
+        if (!bytes || bytes == UINT64_MAX)
+            throw std::runtime_error("Invalid native forward raster allocation size");
+        if (bytes > budget.Query(backend.d3d12Device.get(), 0).effectiveBytes) {
+            // Reclaim retired, inactive captures before rejecting a current draw.
+            // The upscaler leases only the published output, not the capture groups.
+            for (auto& slot : slots) {
+                if (!slot || slot == active || !GpuFenceRetired(slot->fence.fence12.get(), slot->lastUse))
+                    continue;
+                slot->groups.clear();
+                slot->sky.reset();
+                slot->waterPrefix = nullptr;
+                if ((!slot->frame || slot->frame.use_count() == 1) &&
+                    std::ranges::all_of(slot->consumers, [](const auto& point) { return GpuFenceRetired(point.first.get(), point.second); }))
+                    slot.reset();
+            }
+            if (bytes > budget.Query(backend.d3d12Device.get(), 0).effectiveBytes)
+                throw std::runtime_error("Native forward raster allocation exceeds local budget");
+        }
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width; desc.Height = height;
         desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
@@ -759,7 +775,8 @@ namespace DX12Native
             throw std::runtime_error("Native forward submission fence failed");
         }
         slot.lastUse = done;
-        slot.frame = std::make_shared<Frame>(Frame{ slot.output, slot.fence.fence12, done, slot.pluginFrame, width, height });
+        slot.frame = std::make_shared<Frame>(Frame{ slot.output, slot.fence.fence12, done, slot.pluginFrame, width, height,
+            !slot.failed && slot.boundaries.empty(), slot.boundaries.size() });
     }
 
     std::shared_ptr<const NativeForward::Frame> NativeForward::Finish()
@@ -774,11 +791,12 @@ namespace DX12Native
             // Do not retain peak water/forward group counts in dry or simpler cells.
             slot->groups.resize(slot->usedGroups);
             if(!slot->hasWater) slot->waterPrefix=nullptr;
-            // Never present an opaque/affine prefix as a completed world image.
-            // Water and other background-sampling entries require their own native producers.
-            if (!slot->sealed || slot->failed || !slot->opaque || !slot->boundaries.empty()) {
+            // A missing independent contribution must not invalidate native opaque color.
+            // Keep the missing coverage explicit; never substitute engine scene color.
+            if (!slot->sealed || !slot->opaque || !slot->raster || !slot->world) {
                 if (slot->pluginFrame % 120u == 0u)
-                    logger::info("[NativeForward] frame={} groups={} unresolved boundaries={} failed={}", slot->pluginFrame, slot->usedGroups, slot->boundaries.size(), slot->failed);
+                    logger::info("[NativeForward] frame={} rejected: sealed={} opaque={} raster={} world={}",
+                        slot->pluginFrame, slot->sealed, bool(slot->opaque), bool(slot->raster), bool(slot->world));
                 // No native commands reference the opaque chain in this case.
                 slot->opaque.reset();
                 slot->raster.reset();
@@ -787,6 +805,9 @@ namespace DX12Native
                 return {};
             }
             RecordComposite(*slot);
+            if (!slot->frame->forwardComplete && slot->pluginFrame % 120u == 0u)
+                logger::warn("[NativeForward] frame={} published with missing forward contributions: groups={} unresolved boundaries={} acquisition failed={}",
+                    slot->pluginFrame, slot->usedGroups, slot->boundaries.size(), slot->failed);
             loggedFailure = false;
             return slot->frame;
         } catch (...) {
