@@ -71,10 +71,9 @@ float4 NativeAuthoredCubeFace(uint index,uint face,float2 uv,float mip)
 #endif
     return Textures[NonUniformResourceIndex(index)].SampleLevel(ClampClamp,float3(uv,face),mip);
 }
-float4 NativeAuthoredCubeDirection(uint index,float3 d,float mip)
+void NativeCubeProject(float3 d,out uint face,out float2 uv)
 {
     float3 a=abs(d);
-    float2 uv; uint face;
     if(a.x>=a.y && a.x>=a.z) {
         face=d.x>=0.0?0u:1u; uv=float2(d.x>=0.0?-d.z:d.z,-d.y)/max(a.x,1e-8);
     } else if(a.y>=a.z) {
@@ -82,7 +81,59 @@ float4 NativeAuthoredCubeDirection(uint index,float3 d,float mip)
     } else {
         face=d.z>=0.0?4u:5u; uv=float2(d.z>=0.0?d.x:-d.x,-d.y)/max(a.z,1e-8);
     }
-    return NativeAuthoredCubeFace(index,face,uv*0.5+0.5,mip);
+    uv=uv*0.5+0.5;
+}
+float3 NativeCubeUnproject(uint face,float2 uv)
+{
+    float2 p=uv*2.0-1.0;
+    if(face==0u) return float3(1,-p.y,-p.x);
+    if(face==1u) return float3(-1,-p.y,p.x);
+    if(face==2u) return float3(p.x,1,p.y);
+    if(face==3u) return float3(p.x,-1,-p.y);
+    if(face==4u) return float3(p.x,-p.y,1);
+    return float3(-p.x,-p.y,-1);
+}
+float4 NativeCubeTexel(uint index,uint face,int2 texel,uint mip)
+{
+#if defined(NATIVE_CHARACTER_REFLECTION)
+    if(index>=512u)
+        return CharacterTextures[NonUniformResourceIndex(index-512u)].Load(int4(texel,int(face),int(mip)));
+#endif
+    return Textures[NonUniformResourceIndex(index)].Load(int4(texel,int(face),int(mip)));
+}
+float4 NativeCubeSeamTap(uint index,uint face,int2 texel,uint extent,uint mip)
+{
+    int last=int(extent)-1;
+    if(all(texel>=0) && all(texel<=last)) return NativeCubeTexel(index,face,texel,mip);
+    // Reproject a tap beyond the selected face to the neighboring DDS face.
+    // Corners use the same deterministic major-axis rule as the initial lookup.
+    uint adjacent; float2 uv;
+    NativeCubeProject(NativeCubeUnproject(face,(float2(texel)+0.5)/float(extent)),adjacent,uv);
+    return NativeCubeTexel(index,adjacent,clamp(int2(floor(uv*float(extent))),0,last),mip);
+}
+float4 NativeCubeBilinear(uint index,uint face,float2 uv,uint width,uint mip)
+{
+    uint extent=max(1u,width>>mip);
+    float2 pos=uv*float(extent)-0.5;
+    int2 cell=int2(floor(pos));
+    if(all(cell>=0) && all(cell+1<int(extent)))
+        return NativeAuthoredCubeFace(index,face,uv,float(mip));
+    float2 f=frac(pos);
+    float4 top=lerp(NativeCubeSeamTap(index,face,cell,extent,mip),
+        NativeCubeSeamTap(index,face,cell+int2(1,0),extent,mip),f.x);
+    float4 bottom=lerp(NativeCubeSeamTap(index,face,cell+int2(0,1),extent,mip),
+        NativeCubeSeamTap(index,face,cell+int2(1,1),extent,mip),f.x);
+    return lerp(top,bottom,f.y);
+}
+float4 NativeAuthoredCubeDirection(uint index,float3 d,float mip,uint width,uint levels)
+{
+    uint face; float2 uv;
+    NativeCubeProject(d,face,uv);
+    mip=clamp(mip,0.0,float(levels-1u));
+    uint lo=uint(floor(mip)),hi=min(lo+1u,levels-1u);
+    float4 first=NativeCubeBilinear(index,face,uv,width,lo);
+    if(lo==hi || frac(mip)==0.0) return first;
+    return lerp(first,NativeCubeBilinear(index,face,uv,width,hi),frac(mip));
 }
 bool AcceptAlpha(uint instance,uint primitive,float2 bary, uint instanceCount)
 {

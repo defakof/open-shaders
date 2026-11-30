@@ -464,6 +464,9 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     const bool complexReflectance=legacyMask && complexMask &&
         legacyPacked.g>NativeExtendedMaterialMath::MaskEpsilon;
     const float gloss=saturate(normalTexel.a);
+    // A non-specular legacy material starts at the configured minimum F0,
+    // not the packed native default intended for other material types.
+    if(vf) f0=minF0.xxx;
     if(vf && specularEvidence) {
         // Baseline modulates the authored shininess before converting it to
         // roughness, including when the local environment weight is zero.
@@ -538,7 +541,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             }
             if(directionReady) {
                 float3 direction=reflect(-normalize(viewWorld),normalize(reflectionNormal));
-                float4 authored=NativeAuthoredCubeDirection(cube,direction,clamp(mipBias,0.0,float(cubeLevels-1u)));
+                float4 authored=NativeAuthoredCubeDirection(cube,direction,mipBias,cubeWidth,cubeLevels);
                 float3 coefficient=pow(abs(authored.rgb),1.6)*strength;
                 if(all(isfinite(coefficient)) && all(coefficient<=65504.0))
                     result.authoredEnvironment=float4(coefficient,1.0);
