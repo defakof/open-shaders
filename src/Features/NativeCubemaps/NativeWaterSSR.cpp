@@ -16,7 +16,6 @@
 using namespace DX12Native;
 namespace
 {
-    constexpr UINT kReturnSlot=5;
     constexpr UINT kGroup=8;
     struct CaptureConstants { uint32_t width,height; float scaleX,scaleY; };
     struct Constants {
@@ -63,9 +62,9 @@ namespace
 
 struct NativeCubemaps::WaterSSR::Slot
 {
-    std::unique_ptr<WrappedResource> raw,mask,result;
-    // Reconstruction scratch is never bound to DX11.
-    winrt::com_ptr<ID3D12Resource> sparse;
+    std::unique_ptr<WrappedResource> raw,mask;
+    // Native reflection and reconstruction never return to DX11.
+    winrt::com_ptr<ID3D12Resource> result,sparse;
     ReflectionFrame reflection;
     winrt::com_ptr<ID3D12Resource> constants;
     std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
@@ -83,7 +82,7 @@ struct NativeCubemaps::WaterSSR::Slot
     winrt::com_ptr<ID3D12PipelineState> pipeline;
     std::shared_ptr<const EnvironmentFrame> environment;
     uint32_t width=0,height=0,outWidth=0,outHeight=0;
-    uint64_t input=0,ready=0,consumed=0,bytes=0;
+    uint64_t input=0,ready=0,bytes=0;
 };
 
 NativeCubemaps::WaterSSR::~WaterSSR()
@@ -92,7 +91,7 @@ NativeCubemaps::WaterSSR::~WaterSSR()
     latest.reset();
     for(auto& slot:slots) if(slot) {
         std::vector<FenceDependency> dependencies{FencePoint(inputFence.fence12.get(),slot->input),
-            FencePoint(outputFence.fence12.get(),slot->ready),FencePoint(consumedFence.fence12.get(),slot->consumed)};
+            FencePoint(outputFence.get(),slot->ready)};
         RetireAfterFences(std::move(slot),owner.d3d12Device,std::move(dependencies));
     }
 }
@@ -143,25 +142,23 @@ void NativeCubemaps::WaterSSR::Initialize(const GraphicsBackend& backend)
     pso.pRootSignature=nextRoot.get();pso.CS={shader.data(),shader.size()};
     DX::ThrowIfFailed(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(nextPipeline.put())));
     winrt::com_ptr<ID3D11ComputeShader> nextCapture;
-    winrt::com_ptr<ID3D11PixelShader> nextReturn;
     nextCapture.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader((base/"NativeCubemaps"/"CaptureWaterSSR.cs.hlsl").c_str(),{},"cs_5_0")));
-    nextReturn.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader((base/"NativeCubemaps"/"ReturnWaterSSR.ps.hlsl").c_str(),{},"ps_5_0")));
-    if (!nextCapture || !nextReturn) throw std::runtime_error("Native water SSR interop shaders unavailable");
+    if (!nextCapture) throw std::runtime_error("Native water SSR input shader unavailable");
     D3D11_BUFFER_DESC cb{};cb.ByteWidth=sizeof(CaptureConstants);cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     winrt::com_ptr<ID3D11Buffer> nextCB;
     DX::ThrowIfFailed(backend.d3d11Device->CreateBuffer(&cb,nullptr,nextCB.put()));
-    SharedFence in,out,done;
+    SharedFence in;
+    winrt::com_ptr<ID3D12Fence> out;
     in.Create(device,backend.d3d11Device.get(),"NativeWaterSSR::Inputs");
-    out.Create(device,backend.d3d11Device.get(),"NativeWaterSSR::Result");
-    done.Create(device,backend.d3d11Device.get(),"NativeWaterSSR::Consumed");
+    DX::ThrowIfFailed(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(out.put())));
     owner=backend;root=std::move(nextRoot);pipeline=std::move(nextPipeline);
-    capture=std::move(nextCapture);returnShader=std::move(nextReturn);captureCB=std::move(nextCB);
-    inputFence=std::move(in);outputFence=std::move(out);consumedFence=std::move(done);
+    capture=std::move(nextCapture);captureCB=std::move(nextCB);
+    inputFence=std::move(in);outputFence=std::move(out);
 }
 
 void NativeCubemaps::WaterSSR::Poll()
 {
-    for(auto& slot:slots) if(slot && GpuFenceRetired(outputFence.fence12.get(),slot->ready)) { slot->environment.reset(); slot->native.reset(); slot->direct.reset(); slot->material.reset(); slot->historyInput.reset(); }
+    for(auto& slot:slots) if(slot && GpuFenceRetired(outputFence.get(),slot->ready)) { slot->environment.reset(); slot->native.reset(); slot->direct.reset(); slot->material.reset(); slot->historyInput.reset(); }
 }
 
 void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeWorldFrame& world,std::shared_ptr<const EnvironmentFrame> environment,
@@ -227,9 +224,9 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         Initialize(backend);
         Poll();
         auto* device=owner.d3d12Device.get();
-        if(outputFence.fence12->GetCompletedValue()==UINT64_MAX) throw std::runtime_error("Water SSR device removed");
+        if(outputFence->GetCompletedValue()==UINT64_MAX) throw std::runtime_error("Water SSR device removed");
         for(auto& slot:slots) if(!slot || (slot.use_count()==1 && GpuFenceRetired(inputFence.fence12.get(),slot->input)&&
-            GpuFenceRetired(outputFence.fence12.get(),slot->ready)&&GpuFenceRetired(consumedFence.fence12.get(),slot->consumed))) {
+            GpuFenceRetired(outputFence.get(),slot->ready))) {
             selected=&slot;
             if(slot && slot->width==world.width&&slot->height==world.height&&slot->outWidth==ow&&slot->outHeight==oh) break;
         }
@@ -257,9 +254,11 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             };
             next->raw=texture(DXGI_FORMAT_R32_FLOAT,world.width,world.height,"NativeWaterSSR::Depth");
             next->mask=texture(DXGI_FORMAT_R32_FLOAT,world.width,world.height,"NativeWaterSSR::Mask");
-            next->result=texture(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh,"NativeWaterSSR::Result");
             const auto sparseDesc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             const CD3DX12_HEAP_PROPERTIES sparseHeap(D3D12_HEAP_TYPE_DEFAULT);
+            DX::ThrowIfFailed(device->CreateCommittedResource(&sparseHeap,D3D12_HEAP_FLAG_NONE,&sparseDesc,
+                D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(next->result.put())));
+            next->result->SetName(L"NativeWaterSSR::Result");
             DX::ThrowIfFailed(device->CreateCommittedResource(&sparseHeap,D3D12_HEAP_FLAG_NONE,&sparseDesc,
                 D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(next->sparse.put())));
             next->sparse->SetName(L"NativeWaterSSR::Sparse");
@@ -272,7 +271,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             DX::ThrowIfFailed(next->commands->Close());
             next->root=root;next->pipeline=pipeline;slot=std::move(next);
         }
-        slot->input=slot->ready=slot->consumed=0;
+        slot->input=slot->ready=0;
         slot->reflection={};
         slot->environment.reset();slot->material=materialInput;slot->direct=direct;slot->native=native;
         const auto fallbackCube=environment ? (skyVisible && environment->reflection ? environment->reflection : environment->base) : nullptr;
@@ -301,14 +300,13 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             material.scope,quality,uint32_t(encoding),world.cameraIdentity,material.geometryRevision,material.materialRevision,
             slot->environment?slot->environment->stamp.epoch:0u,sky?sky->revision:0u,emitterRadius,world.resetHistory};
         const auto previous=NativeTemporalEnabled(quality) && latest && identity.CanReproject(latest->historyIdentity) &&
-            GpuFenceRetired(outputFence.fence12.get(),latest->ready) &&
-            GpuFenceRetired(consumedFence.fence12.get(),latest->consumed) ? latest : nullptr;
+            GpuFenceRetired(outputFence.get(),latest->ready) ? latest : nullptr;
         const bool historyChanged=previous && (!identity.CanReuse(previous->historyIdentity)||sourceMask!=previous->sourceMask);
         slot->historyInput=previous;slot->historyIdentity=identity;
         slot->viewProjection=world.camera.CameraViewProj;slot->positionAdjust=world.camera.CameraPosAdjust;
         view(previous?previous->raw->resource.get():nullptr,DXGI_FORMAT_R32_FLOAT,kHistoryOffset);
         view(previous?previous->mask->resource.get():nullptr,DXGI_FORMAT_R32_FLOAT,kHistoryOffset+1);
-        auto* previousSignal = previous ? (NativeSinglePreviousFrame(quality) ? previous->sparse.get() : previous->result->resource.get()) : nullptr;
+        auto* previousSignal = previous ? (NativeSinglePreviousFrame(quality) ? previous->sparse.get() : previous->result.get()) : nullptr;
         view(previousSignal,DXGI_FORMAT_R16G16B16A16_FLOAT,kHistoryOffset+2);
         auto* opaqueDepth=material.raster->depth->resource.get();
         view(opaqueDepth,DXGI_FORMAT_R32_FLOAT,3);
@@ -338,12 +336,12 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         cube.TextureCube.MipLevels=sky?sky->mipCount:1;
         device->CreateShaderResourceView(sky?sky->resource.get():nullptr,&cube,{cpu.ptr+SIZE_T(2)*step});
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(slot->result->resource.get(),nullptr,&uav,{cpu.ptr+SIZE_T(5)*step});
+        device->CreateUnorderedAccessView(slot->result.get(),nullptr,&uav,{cpu.ptr+SIZE_T(5)*step});
         device->CreateUnorderedAccessView(slot->sparse.get(),nullptr,&uav,{cpu.ptr+SIZE_T(6)*step});
         const auto common=D3D12_RESOURCE_STATE_COMMON,read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         Transition(cmd,slot->raw->resource.get(),common,read);Transition(cmd,slot->mask->resource.get(),common,read);
         if(sky)Transition(cmd,sky->resource.get(),common,read);
-        Transition(cmd,slot->result->resource.get(),common,write);
+        Transition(cmd,slot->result.get(),common,write);
         Transition(cmd,slot->sparse.get(),common,write);
         Transition(cmd,opaqueDepth,common,read);
         if(opaqueColor)Transition(cmd,opaqueColor,common,read);
@@ -387,7 +385,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         TransitionProjectionViews(cmd,projection.get(),read,common);
         Transition(cmd,slot->raw->resource.get(),read,common);Transition(cmd,slot->mask->resource.get(),read,common);
         if(sky)Transition(cmd,sky->resource.get(),read,common);
-        Transition(cmd,slot->result->resource.get(),write,common);
+        Transition(cmd,slot->result.get(),write,common);
         Transition(cmd,slot->sparse.get(),write,common);
         Transition(cmd,opaqueDepth,read,common);
         if(opaqueColor)Transition(cmd,opaqueColor,read,common);
@@ -430,14 +428,14 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         if(characters)DX::ThrowIfFailed(owner.commandQueue->Wait(characters->readyFence.get(),characters->readyValue));
         slot->ready=UINT64_MAX;
         ID3D12CommandList* lists[]{cmd};owner.commandQueue->ExecuteCommandLists(1,lists);
-        const auto outputValue=outputFence.Next();
-        DX::ThrowIfFailed(owner.commandQueue->Signal(outputFence.fence12.get(),outputValue));slot->ready=outputValue;
-        DX::ThrowIfFailed(context4->Wait(outputFence.fence11.get(),outputValue));
-        previousShader=boundShader;context->PSGetShaderResources(kReturnSlot,1,previousView.put());
-        slot->consumed=UINT64_MAX;active=slot;
-        auto* result=slot->result->srv;context->PSSetShaderResources(kReturnSlot,1,&result);
-        context->PSSetShader(returnShader.get(),nullptr,0);
-        slot->reflection.color=slot->result->resource;
+        const auto outputValue=++nextOutputValue;
+        DX::ThrowIfFailed(owner.commandQueue->Signal(outputFence.get(),outputValue));slot->ready=outputValue;
+        // Native water no longer consumes the engine's image-space reflection target.
+        previousShader=boundShader;active=slot;
+        context->PSSetShader(nullptr,nullptr,0);
+        slot->reflection.color=slot->result;
+        slot->reflection.readyFence=outputFence;
+        slot->reflection.readyValue=outputValue;
         slot->reflection.queue=owner.commandQueue;
         slot->reflection.engineFrame=world.engineFrame;
         slot->reflection.pluginFrame=world.pluginFrame;
@@ -460,23 +458,13 @@ void NativeCubemaps::WaterSSR::End()
     if(!active)return;
     auto* context=owner.d3d11Context.get();
     winrt::com_ptr<ID3D11PixelShader> ps;context->PSGetShader(ps.put(),nullptr,nullptr);
-    if(ps.get()==returnShader.get())context->PSSetShader(previousShader.get(),nullptr,0);
-    winrt::com_ptr<ID3D11ShaderResourceView> view;context->PSGetShaderResources(kReturnSlot,1,view.put());
-    if(view.get()==active->result->srv){auto* previous=previousView.get();context->PSSetShaderResources(kReturnSlot,1,&previous);}
-    const auto value=consumedFence.Next();
-    if(SUCCEEDED(context->Signal(consumedFence.fence11.get(),value))) {
-        active->consumed=value;
-        // DX11's wait on the producer signal precedes its result read and this
-        // release signal. Native consumers must wait for both operations.
-        active->reflection.readyFence=consumedFence.fence12;
-        active->reflection.readyValue=value;
-    }
-    context->Flush();active.reset();previousShader=nullptr;previousView=nullptr;
+    if(!ps)context->PSSetShader(previousShader.get(),nullptr,0);
+    active.reset();previousShader=nullptr;
 }
 std::shared_ptr<const NativeCubemaps::WaterSSR::ReflectionFrame> NativeCubemaps::WaterSSR::GetReflection(
     uint32_t engineFrame,uint32_t pluginFrame) const
 {
-    if(!latest || latest==active) return {};
+    if(!latest) return {};
     const auto& frame=latest->reflection;
     if(frame.engineFrame!=engineFrame || frame.pluginFrame!=pluginFrame || !frame.color ||
         !frame.width || !frame.height || !frame.queue || !frame.readyFence ||

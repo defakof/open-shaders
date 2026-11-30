@@ -113,6 +113,7 @@ public:
 	void ModifyParticle();
 	/** @brief Switches refractive rain passes to alpha blending. */
 	void ParticleShaderHacks();
+	bool IsRefractiveRainPass();
 	/** @brief Binds rain draw data; failure binds native defaults and returns false. */
 	bool BindRenderSpace(float2 a_rasterSize, float2 a_sourceScale, bool a_testDepth);
 	/** @brief Clears scene-copy and draw resources and their failure latches. */
@@ -133,9 +134,6 @@ private:
 
 	/** @brief Current weather's rain gravity velocity, or the fallback when no rain weather is active. */
 	float GetWeatherFallSpeed() const;
-
-	/** @brief Returns true when the current particle pass is rain and refractive rain is active this frame. */
-	bool IsRefractiveRainPass();
 
 	winrt::com_ptr<ID3D11BlendState> alphaBlendState;
 	std::optional<ScopedGpuPass> particlePass;

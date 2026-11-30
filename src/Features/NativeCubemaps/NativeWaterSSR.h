@@ -9,7 +9,7 @@ namespace DX12Native { struct FullNativeFinalColorFrame; struct DirectLightingFr
 namespace NativeCubemaps
 {
     // Native execution for the engine's existing water reflection image-space pass.
-    // FXC only publishes its raster inputs and copies the computed result.
+    // FXC only publishes raster inputs; native consumers lease the DX12 result.
     class WaterSSR
     {
     public:
@@ -40,16 +40,16 @@ namespace NativeCubemaps
         void Initialize(const GraphicsBackend&);
         GraphicsBackend owner;
         DX12Native::VideoMemoryBudget budget;
-        SharedFence inputFence, outputFence, consumedFence;
+        SharedFence inputFence;
+        winrt::com_ptr<ID3D12Fence> outputFence;
+        uint64_t nextOutputValue=0;
         winrt::com_ptr<ID3D12RootSignature> root;
         winrt::com_ptr<ID3D12PipelineState> pipeline;
         winrt::com_ptr<ID3D11ComputeShader> capture;
-        winrt::com_ptr<ID3D11PixelShader> returnShader;
         winrt::com_ptr<ID3D11Buffer> captureCB;
         std::array<std::shared_ptr<Slot>,3> slots;
         std::shared_ptr<Slot> active,latest;
         winrt::com_ptr<ID3D11PixelShader> previousShader;
-        winrt::com_ptr<ID3D11ShaderResourceView> previousView;
         uint64_t submissions=0, rejected=0, historySubmissions=0;
         uint64_t missingMaterial=0,missingStatic=0,missingCharacters=0,missingDirect=0,missingEnvironment=0,unavailableSources=0;
         std::string failure;

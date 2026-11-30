@@ -584,7 +584,7 @@ namespace DX12Native
             if(environment && environment->stamp.scope==slot.opaque->input->material->scope &&
                 environment->producerFence && MaterialFrameContract::ValidProducerSignal(environment->producerValue,environment->producerFence->GetCompletedValue())){
                 auto cube=environment->reflection ? environment->reflection : environment->base;
-                if(cube && cube->IsReadyFor(environment->stamp)){
+                if(cube && cube->resource && cube->IsReadyFor(environment->stamp)){
                     slot.waterCube=std::move(cube);
                     slot.waterEnvironment=std::move(environment);
                 }
@@ -733,6 +733,8 @@ namespace DX12Native
         if(slot.waterLights) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterLights->readyFence.get(),slot.waterLights->readyValue));
         if(slot.waterReflection) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterReflection->readyFence.get(),slot.waterReflection->readyValue));
         if(slot.waterEnvironment) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterEnvironment->producerFence.get(),slot.waterEnvironment->producerValue));
+        if(slot.waterCube && slot.waterCube->readyFence)
+            DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterCube->readyFence.get(),slot.waterCube->readyValue));
         ID3D12CommandList* lists[]{ cmd };
         slot.lastUse = UINT64_MAX;
         backend.commandQueue->ExecuteCommandLists(1, lists);
