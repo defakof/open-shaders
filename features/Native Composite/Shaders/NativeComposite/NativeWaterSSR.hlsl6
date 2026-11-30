@@ -1,6 +1,7 @@
 #include "NativeSurface.hlsli"
 #include "FullNativeSampling.hlsli"
 #include "Common/ColorSpaces.hlsli"
+#include "NativeWaterMaterial.hlsli"
 Texture2D<float> Raw : register(t0);
 Texture2D<float> Coverage : register(t1);
 TextureCube<float4> Sky : register(t2);
@@ -121,7 +122,7 @@ float4 ScreenReflection(RayDesc ray)
 float4 Trace(uint2 receiver,float3 world,float3 incident)
 {
     // Flat world-space water; the normal is oriented toward the receiver side.
-    float3 normal=float3(0,0,incident.z<=0?1:-1);
+    float3 normal=NativeWaterNormal(incident.z>0.0);
     float3 mirror=reflect(incident,normal);
     float3 direction=normalize(mirror+NativeEmitterOffset(mirror,EmitterRadius*ShadowEmitterMultiplier(Quality),receiver,0u,Frame));
     if(!all(isfinite(direction))||dot(direction,normal)<=0.0)return Fallback(mirror);

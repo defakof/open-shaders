@@ -1,4 +1,5 @@
 #include "Common/ColorSpaces.hlsli"
+#include "NativeWaterMaterial.hlsli"
 
 Texture2D<float4> Opaque : register(t0);
 Texture2D<float> OpaqueDepth : register(t1);
@@ -7,10 +8,6 @@ Texture2D<float4> Transmission : register(t3);
 Texture2D<uint2> WaterIdentity : register(t4);
 Texture2D<float4> WaterReflection : register(t5);
 TextureCube<float4> WaterEnvironment : register(t6);
-struct WaterMaterial {
-    float4 shallowFresnel,deepAlpha,reflectionAmount,parameters,fog;
-};
-StructuredBuffer<WaterMaterial> WaterMaterials : register(t7);
 ByteAddressBuffer WaterLights : register(t8);
 SamplerState WaterSampler : register(s0);
 RWTexture2D<float4> Scene : register(u0);
@@ -24,11 +21,9 @@ cbuffer NativeForwardConstants : register(b0)
     uint ACEScg;
     uint GroupLinear;
     uint HasSky;
-    uint WaterMaterialCount,WaterLightCount,ReflectionEncoding,EnvironmentEncoding;
+    uint WaterLightCount,ReflectionEncoding,EnvironmentEncoding,WaterPadding;
     row_major float4x4 InverseViewProjection;
     float4 PositionAdjust,SunDirection,SunRadiance;
-    float4 WaterSettings; // brightness, reflection, Fresnel min/max
-    float4 WaterSettings2; // muddiness, gamma offset, saturation, sun specular
 };
 
 float3 ToGamma(float3 linearColor)
@@ -49,11 +44,14 @@ float3 DecodeWaterRadiance(float3 c,uint encoding)
     if(encoding==3u) return max(AP1TosRGB(c),0.0);
     return max(c,0.0);
 }
-float3 WaterReceiver(uint2 pixel,float depth)
+bool WaterReceiver(uint2 pixel,float depth,out float3 receiver)
 {
+    receiver=0.0;
     float2 uv=(float2(pixel)+0.5)/float2(Size);
     float4 p=mul(InverseViewProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));
-    return p.xyz/(abs(p.w)>1e-8?p.w:1e-8);
+    if(!all(isfinite(p)) || abs(p.w)<=1e-8) return false;
+    receiver=p.xyz/p.w;
+    return all(isfinite(receiver));
 }
 float3 WaterPointSpecular(float3 world,float3 n,float3 v,float power)
 {
@@ -90,25 +88,21 @@ void ComposeWater(uint2 pixel)
     // Ping-pong output: uncovered pixels preserve the ordered prefix exactly.
     Scene[pixel]=Opaque.Load(int3(pixel,0));
     uint2 identity=WaterIdentity.Load(int3(pixel,0));
-    if(identity.x==0 || identity.x>=WaterMaterialCount) return;
-    float4 surface=Radiance.Load(int3(pixel,0));
-    if(!isfinite(surface.y) || surface.y<=0.0 || surface.y>=1.0) return;
-    float3 receiver=WaterReceiver(pixel,surface.y);
-    if(!all(isfinite(receiver)) || dot(receiver,receiver)<=1e-8) return;
+    if(identity.x!=1u) return;
+    float surfaceDepth=Radiance.Load(int3(pixel,0)).x;
+    if(!isfinite(surfaceDepth) || surfaceDepth<0.0 || surfaceDepth>1.0) return;
+    float3 receiver;
+    if(!WaterReceiver(pixel,surfaceDepth,receiver) || dot(receiver,receiver)<=1e-8) return;
     float3 v=normalize(-receiver);
     uint waterTechnique=(identity.y>>11u)&15u;
     bool underwater=waterTechnique==8u;
     bool interior=(identity.y&32u)!=0u;
     // Match the native DXR/SSR flat-water receiver. Waves are a later extension.
-    float3 n=float3(0.0,0.0,underwater?-1.0:1.0);
-    static const float WaterIOR=1.333;
-    static const float WaterF0=((WaterIOR-1.0)/(WaterIOR+1.0))*((WaterIOR-1.0)/(WaterIOR+1.0));
-    // Neutral extinction in Skyrim world units; half transmission per 512 units.
-    static const float WaterHalfTransmissionDistance=512.0;
-    float fresnel=WaterF0+(1.0-WaterF0)*pow(1.0-saturate(dot(n,v)),5.0);
+    float3 n=NativeWaterNormal(underwater);
+    float fresnel=NativeWaterFresnel(n,v);
     float depth=OpaqueDepth.Load(int3(pixel,0));
     bool validBottom=isfinite(depth) && depth>0.0 && depth<1.0 &&
-        (ReverseDepth?depth<=surface.y:depth>=surface.y);
+        (ReverseDepth?depth<=surfaceDepth:depth>=surfaceDepth);
     float3 background=0.0;
     float pathLength=0.0;
     if(underwater){
@@ -116,14 +110,14 @@ void ComposeWater(uint2 pixel)
         background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
         pathLength=length(receiver);
     } else if(validBottom){
-        float3 bottom=WaterReceiver(pixel,depth);
-        if(all(isfinite(bottom))){
+        float3 bottom;
+        if(WaterReceiver(pixel,depth,bottom)){
             // The already lit opaque prefix provides actual visible bottom color.
             background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
             pathLength=length(bottom-receiver);
         }
     }
-    float3 diffuse=background*exp2(-min(pathLength/WaterHalfTransmissionDistance,32.0));
+    float3 diffuse=NativeWaterTransmission(background,pathLength);
     float3 reflection=0.0;
     float3 reflectedDirection=reflect(-v,n);
     if(EnvironmentEncoding!=0u)
@@ -134,9 +128,9 @@ void ComposeWater(uint2 pixel)
         float4 rt=WaterReflection.Load(int3(rp,0));
         if(rt.a>0.0 && all(isfinite(rt))) reflection=DecodeWaterRadiance(rt.rgb,ReflectionEncoding);
     }
-    float3 specular=WaterPointSpecular(receiver+PositionAdjust.xyz,n,v,256.0)*fresnel;
+    float3 specular=WaterPointSpecular(receiver+PositionAdjust.xyz,n,v,NativeWaterSpecularPower)*fresnel;
     if(!interior && !underwater && SunDirection.w!=0.0){
-        float sun=pow(saturate(dot(reflectedDirection,normalize(SunDirection.xyz))),256.0);
+        float sun=pow(saturate(dot(reflectedDirection,normalize(SunDirection.xyz))),NativeWaterSpecularPower);
         specular+=max(SunRadiance.rgb,0.0)*sun*fresnel;
     }
     float3 result=lerp(diffuse,reflection,fresnel)+specular;

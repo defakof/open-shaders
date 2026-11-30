@@ -2767,8 +2767,6 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 	if (loaded && !globals::game::isVR && globals::features::dx12Control.WantsMaterialPreparation()) {
 		if (!globals::state)
 			return nullptr;
-		auto& forward=globals::features::upscaling.nativeComposite.forward;
-		const auto oldWaterMaterial=forward.BeginWaterPass(pass);
 		auto& data = globals::state->permutationData;
 		const auto oldBase = data.nativeRasterInstance;
 		const auto oldCount = data.nativeRasterPrimitiveCount;
@@ -2784,8 +2782,7 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 		fullNativeRasterDraws.activeSceneInstance = fullNativeRasterDraws.activePrimitiveCount = 0;
 		if (pass && pass->geometry)
 			ObserveFullNativeRasterDraw(*pass->geometry);
-		return [this, oldBase, oldCount, oldMaterialIndex, oldGeometry, oldMaterial, oldSceneInstance, oldPrimitiveCount, oldProjection, oldStamp, oldWaterMaterial] {
-            globals::features::upscaling.nativeComposite.forward.EndWaterPass(oldWaterMaterial);
+		return [this, oldBase, oldCount, oldMaterialIndex, oldGeometry, oldMaterial, oldSceneInstance, oldPrimitiveCount, oldProjection, oldStamp] {
 			fullNativeRasterDraws.activeProjectedInstance =
 				fullNativeRasterDraws.stamp == oldStamp && !fullNativeRasterDraws.finalized ? oldProjection : UINT32_MAX;
 			const bool same = fullNativeRasterDraws.stamp == oldStamp && !fullNativeRasterDraws.finalized;

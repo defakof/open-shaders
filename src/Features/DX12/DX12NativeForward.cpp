@@ -5,11 +5,8 @@
 #include "Deferred.h"
 #include "Features/LinearLighting.h"
 #include "Features/PostProcessing.h"
-#include "Features/CSUtility.h"
 #include "Features/NativeCubemaps/NativeCubemaps.h"
 #include "Features/RainRefraction.h"
-#include "RE/B/BSWaterShaderMaterial.h"
-#include "RE/B/BSWaterShaderProperty.h"
 #include <cmath>
 #include <cstring>
 #include "Features/Upscaling.h"
@@ -107,14 +104,13 @@ namespace DX12Native
         CD3DX12_DESCRIPTOR_RANGE ranges[2];
         ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 0);
         ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
-        CD3DX12_ROOT_PARAMETER params[4];
+        CD3DX12_ROOT_PARAMETER params[3];
         params[0].InitAsDescriptorTable(2, ranges);
-        params[1].InitAsConstants(48, 0);
-        params[2].InitAsShaderResourceView(7);
-        params[3].InitAsShaderResourceView(8);
+        params[1].InitAsConstants(40, 0);
+        params[2].InitAsShaderResourceView(8);
         const CD3DX12_STATIC_SAMPLER_DESC sampler(0,D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-        const CD3DX12_ROOT_SIGNATURE_DESC signature(4, params,1,&sampler);
+        const CD3DX12_ROOT_SIGNATURE_DESC signature(3, params,1,&sampler);
         winrt::com_ptr<ID3DBlob> blob, errors;
         DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()));
         winrt::com_ptr<ID3D12RootSignature> newRoot;
@@ -187,7 +183,6 @@ namespace DX12Native
                 slot->waterCube.reset();
             }
         }
-        waterMaterial=0;
         try {
             Initialize();
             if (!GraphicsBackend::CheckNativeDeviceHealth(backend.d3d12Device.get(), backend.d3d11Device.get()))
@@ -282,41 +277,6 @@ namespace DX12Native
             slot.boundaries.push_back({ slot.usedGroups, kind });
     }
 
-    uint32_t NativeForward::BeginWaterPass(const RE::BSRenderPass* pass)
-    {
-        const auto previous=std::exchange(waterMaterial,0u);
-        if(!active || !pass || !pass->shader || !pass->geometry ||
-            pass->shader->shaderType.get()!=RE::BSShader::Type::Water) return previous;
-        try {
-            const auto prop=pass->geometry->GetGeometryRuntimeData().shaderProperty.get();
-            if(!prop || prop->GetRTTI()!=globals::rtti::BSWaterShaderPropertyRTTI.get()) return previous;
-            const auto* material=static_cast<const RE::BSWaterShaderMaterial*>(
-                static_cast<RE::BSWaterShaderProperty*>(prop)->GetBaseMaterial());
-            if(!material) return previous;
-            const auto& a=material->shallowWaterColor;
-            const auto& b=material->deepWaterColor;
-            const auto& r=material->reflectionColor;
-            const WaterMaterial record{
-                {a.red,a.green,a.blue,material->fresnelAmount},
-                {b.red,b.green,b.blue,material->alpha},
-                {r.red,r.green,r.blue,material->reflectionAmount},
-                {material->specularPower,material->sunSpecularPower,material->refractionMagnitude,b.alpha},
-                {material->aboveWaterFogDistFar,material->underwaterFogDistFar,material->underwaterFogAmount,material->reflectionMagnitude}};
-            for(const auto& v : {record.shallowFresnel,record.deepAlpha,record.reflectionAmount,record.parameters,record.fog})
-                for(float x:v) if(!std::isfinite(x)) return previous;
-            auto found=std::ranges::find(waterMaterials,record);
-            if(found==waterMaterials.end()){
-                if(waterMaterials.size()>=UINT32_MAX) throw std::runtime_error("Native water material index overflow");
-                waterMaterial=static_cast<uint32_t>(waterMaterials.size());
-                waterMaterials.push_back(record);
-            } else waterMaterial=static_cast<uint32_t>(found-waterMaterials.begin());
-        } catch(...) {
-            active->failed=true;
-            waterMaterial=0;
-        }
-        return previous;
-    }
-
     NativeForward::Group& NativeForward::OpenGroup(bool linear, bool water)
     {
         auto& slot = *active;
@@ -326,13 +286,13 @@ namespace DX12Native
         if (slot.usedGroups == slot.groups.size())
             slot.groups.emplace_back();
         auto& group = slot.groups[slot.usedGroups];
-        if(!group.radiance || !group.transmission || group.water!=water || (water && !group.waterIdentity)){
+        if(!group.radiance || group.water!=water || (water ? !group.waterIdentity : !group.transmission)){
             group={};
             group.water=water;
             group.radiance=MakeCapture(slot.rasterWidth,slot.rasterHeight,water?"NativeWater::Surface":"NativeForward::Radiance",
-                water?DXGI_FORMAT_R32G32_FLOAT:kFormat);
-            group.transmission=MakeCapture(slot.rasterWidth,slot.rasterHeight,water?"NativeWater::Refraction":"NativeForward::Transmission");
+                water?DXGI_FORMAT_R32_FLOAT:kFormat);
             if(water) group.waterIdentity=MakeCapture(slot.rasterWidth,slot.rasterHeight,"NativeWater::Identity",DXGI_FORMAT_R32G32_UINT);
+            else group.transmission=MakeCapture(slot.rasterWidth,slot.rasterHeight,"NativeForward::Transmission");
         }
         ++slot.usedGroups;
         group.linear = linear;
@@ -416,7 +376,7 @@ namespace DX12Native
             if(!captureDesc.IndependentBlendEnable)
                 for(auto& rt:captureDesc.RenderTarget) rt=captureDesc.RenderTarget[0];
             captureDesc.IndependentBlendEnable=TRUE;
-            for(UINT i : {0u,kTransmissionSlot,kWaterIdentitySlot}){
+            for(UINT i : {0u,kWaterIdentitySlot}){
                 auto& rt=captureDesc.RenderTarget[i];
                 rt.BlendEnable=FALSE;
                 rt.SrcBlend=rt.SrcBlendAlpha=D3D11_BLEND_ONE;
@@ -481,8 +441,12 @@ namespace DX12Native
             if (type == Type::Water) {
                 const uint32_t descriptor=state->modifiedPixelDescriptor;
                 const uint32_t technique=(descriptor>>11u)&0xfu;
-                if(!waterMaterial || technique>11u || technique==10u || views[kTransmissionSlot] || views[kWaterIdentitySlot] ||
+                if(technique>11u || technique==10u || views[kWaterIdentitySlot] ||
                     !state->customPixelShader || shader.get()!=Util::AsReal(state->customPixelShader->shader)){
+                    if(active->pluginFrame%120u==0u)
+                        logger::warn("[NativeForward] Water capture unavailable: descriptor=0x{:08x} identity slot occupied={} native shader={}",
+                            descriptor,views[kWaterIdentitySlot]!=nullptr,
+                            state->customPixelShader && shader.get()==Util::AsReal(state->customPixelShader->shader));
                     BoundaryAt(BoundaryKind::Water);
                     return;
                 }
@@ -496,10 +460,10 @@ namespace DX12Native
                 const bool additive=technique>0u && technique<8u;
                 // Native direct lighting owns point-light specular once on each base water receiver.
                 // Additive engine passes are not independent surfaces.
-                if(additive && (!active->hasWater || !active->waterLights)){
+                if(additive && !active->hasWater){
                     BoundaryAt(BoundaryKind::Water);return;
                 }
-                BlendConstants constants{waterMaterial,descriptor,additive?kWaterSuppressTag:kWaterCaptureTag,0,{0,0,0,0}};
+                BlendConstants constants{1u,descriptor,additive?kWaterSuppressTag:kWaterCaptureTag,0,{0,0,0,0}};
                 context->PSGetConstantBuffers(kBlendRegister,1,scope.constants.put());
                 context->UpdateSubresource(blendCB.get(),0,nullptr,&constants,0,0);
                 auto* cb=blendCB.get();
@@ -512,7 +476,6 @@ namespace DX12Native
                 } else {
                     auto& group=OpenGroup(false,true);
                     views[0]=group.radiance->rtv;
-                    views[kTransmissionSlot]=group.transmission->rtv;
                     views[kWaterIdentitySlot]=group.waterIdentity->rtv;
                     BindTargets(context,8,views.data(),scope.depth.get());
                     context->OMSetBlendState(blend.waterCapture.get(),scope.factors,scope.sampleMask);
@@ -621,9 +584,8 @@ namespace DX12Native
                     slot.waterEnvironment=std::move(environment);
                 }
             }
-            // A water miss requires an actual native environment source, never the engine scene color.
-            if(!slot.waterCube && !slot.waterReflection)
-                throw std::runtime_error("Native water reflection/environment unavailable");
+            // Reflection availability is independent of receiver/transmission and
+            // must never invalidate a completed opaque or native water frame.
             auto prefixDesc=slot.waterPrefix?slot.waterPrefix->GetDesc():D3D12_RESOURCE_DESC{};
             if(!slot.waterPrefix || prefixDesc.Width!=width || prefixDesc.Height!=height){
                 slot.waterPrefix=nullptr;
@@ -637,25 +599,18 @@ namespace DX12Native
                 slot.waterPrefix->SetName(L"NativeWater::OrderedBackground");
             }
         }
-        const size_t countMaterials=slot.hasWater?waterMaterials.size():1;
-        if(!slot.waterMaterialBuffer || slot.waterMaterialBuffer->GetDesc().Width<countMaterials*sizeof(WaterMaterial)){
-            const auto allocation=CD3DX12_RESOURCE_DESC::Buffer(countMaterials*sizeof(WaterMaterial));
+        // A root SRV needs a valid address even when light count is zero.
+        if(!slot.waterLights && !slot.emptyWaterLights){
+            const auto allocation=CD3DX12_RESOURCE_DESC::Buffer(16);
             const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_UPLOAD);
-            winrt::com_ptr<ID3D12Resource> resource;
             DX::ThrowIfFailed(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&allocation,
-                D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(resource.put())));
-            slot.waterMaterialBuffer=std::move(resource);
-            slot.waterMaterialCount=0;
-        }
-        if(slot.waterMaterialCount<countMaterials){
-            const size_t beginByteOffset=slot.waterMaterialCount*sizeof(WaterMaterial), endByteOffset=countMaterials*sizeof(WaterMaterial);
+                D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(slot.emptyWaterLights.put())));
             const D3D12_RANGE noRead{};
             void* mapped=nullptr;
-            DX::ThrowIfFailed(slot.waterMaterialBuffer->Map(0,&noRead,&mapped));
-            std::memcpy(static_cast<char*>(mapped)+beginByteOffset,waterMaterials.data()+slot.waterMaterialCount,endByteOffset-beginByteOffset);
-            const D3D12_RANGE written{beginByteOffset,endByteOffset};
-            slot.waterMaterialBuffer->Unmap(0,&written);
-            slot.waterMaterialCount=countMaterials;
+            DX::ThrowIfFailed(slot.emptyWaterLights->Map(0,&noRead,&mapped));
+            std::memset(mapped,0,16);
+            const D3D12_RANGE written{0,16};
+            slot.emptyWaterLights->Unmap(0,&written);
         }
         constexpr UINT descriptorsPerPass = 8;
         const size_t passes = slot.usedGroups + 2;
@@ -685,16 +640,14 @@ namespace DX12Native
         auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart();
         auto outputBarrier = CD3DX12_RESOURCE_BARRIER::Transition(slot.output.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd->ResourceBarrier(1, &outputBarrier);
-        cmd->SetComputeRootShaderResourceView(2,slot.waterMaterialBuffer->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(3,slot.waterLights?slot.waterLights->lights->GetGPUVirtualAddress():slot.waterMaterialBuffer->GetGPUVirtualAddress());
-        const auto utility=globals::features::csUtility.GetCommonBufferData();
+        cmd->SetComputeRootShaderResourceView(2,slot.waterLights?slot.waterLights->lights->GetGPUVirtualAddress():slot.emptyWaterLights->GetGPUVirtualAddress());
         auto dispatch = [&](uint32_t mode, bool linear, const std::array<ID3D12Resource*, 7>& inputs) {
             std::array<D3D12_RESOURCE_BARRIER, 7> barriers{};
             UINT num = 0;
             for (UINT i = 0; i < inputs.size(); ++i) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
                 srv.Format = i == 1 ? DXGI_FORMAT_R32_FLOAT : i==4 ? DXGI_FORMAT_R32G32_UINT :
-                    i==2 && mode==3 ? DXGI_FORMAT_R32G32_FLOAT : i==6 && slot.waterCube ? slot.waterCube->format : kFormat;
+                    i==2 && mode==3 ? DXGI_FORMAT_R32_FLOAT : i==6 && slot.waterCube ? slot.waterCube->format : kFormat;
                 srv.ViewDimension = i==6?D3D12_SRV_DIMENSION_TEXTURECUBE:D3D12_SRV_DIMENSION_TEXTURE2D;
                 srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 if(i==6) srv.TextureCube.MipLevels=slot.waterCube?slot.waterCube->mipCount:1;
@@ -711,21 +664,19 @@ namespace DX12Native
             struct Constants{
                 uint32_t base[8],water[4];
                 Matrix inverseViewProjection;
-                float4 position,sunDirection,sunRadiance,settings,settings2;
+                float4 position,sunDirection,sunRadiance;
             };
-            static_assert(sizeof(Constants)==48*sizeof(uint32_t));
+            static_assert(sizeof(Constants)==40*sizeof(uint32_t));
             const Constants constants{
                 {width,height,mode,slot.reverseDepth,slot.linearLighting,slot.aces,linear,slot.skyWritten},
-                {uint32_t(countMaterials),slot.waterLights?slot.waterLights->lightCount:0u,
+                {slot.waterLights?slot.waterLights->lightCount:0u,
                     slot.waterReflection?uint32_t(slot.waterReflection->encoding)+1u:0u,
-                    slot.waterCube?uint32_t(slot.waterEnvironment->stamp.encoding)+1u:0u},
+                    slot.waterCube?uint32_t(slot.waterEnvironment->stamp.encoding)+1u:0u,0u},
                 slot.world->camera.CameraViewProjInverse,slot.world->camera.CameraPosAdjust,
                 slot.waterLights?slot.waterLights->directional.direction:float4{},
-                slot.waterLights?slot.waterLights->directional.radiance:float4{},
-                {utility.waterBrightness,utility.waterReflectionAmount,utility.waterFresnelMin,utility.waterFresnelMax},
-                {utility.waterMuddiness,utility.waterGammaOffset,utility.waterSaturation,utility.waterSunSpecularMultiplier}};
+                slot.waterLights?slot.waterLights->directional.radiance:float4{}};
             cmd->SetComputeRootDescriptorTable(0, gpu);
-            cmd->SetComputeRoot32BitConstants(1, 48, &constants, 0);
+            cmd->SetComputeRoot32BitConstants(1, 40, &constants, 0);
             cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
             const auto ordered = CD3DX12_RESOURCE_BARRIER::UAV(slot.output.get());
             cmd->ResourceBarrier(1, &ordered);
@@ -750,7 +701,7 @@ namespace DX12Native
             cmd->ResourceBarrier(2,waterBarriers);
             std::swap(slot.output,slot.waterPrefix);
             dispatch(3,false,{slot.waterPrefix.get(),slot.raster->depth->resource.get(),group.radiance->resource.get(),
-                group.transmission->resource.get(),group.waterIdentity->resource.get(),
+                nullptr,group.waterIdentity->resource.get(),
                 slot.waterReflection?slot.waterReflection->color.get():nullptr,slot.waterCube?slot.waterCube->resource.get():nullptr});
         }
         dispatch(2, false, {});

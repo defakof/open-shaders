@@ -51,20 +51,11 @@ namespace DX12Native
         void ObserveTargets(UINT count, ID3D11RenderTargetView* const* views);
         void ResetBindings() { mainBound = false; }
         void BeginDraw(DrawScope& scope, ID3D11DeviceContext* context) noexcept;
-        uint32_t BeginWaterPass(const RE::BSRenderPass* pass);
-        void EndWaterPass(uint32_t previous) { waterMaterial = previous; }
         std::shared_ptr<const Frame> Finish();
         bool Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value);
         void Abort();
 
     private:
-        // Content-addressed authored material revisions; index zero is uncovered.
-        struct WaterMaterial
-        {
-            std::array<float,4> shallowFresnel, deepAlpha, reflectionAmount, parameters, fog;
-            bool operator==(const WaterMaterial&) const = default;
-        };
-        static_assert(sizeof(WaterMaterial)==80);
         struct Group
         {
             std::unique_ptr<WrappedResource> radiance, transmission, waterIdentity;
@@ -83,8 +74,7 @@ namespace DX12Native
             std::shared_ptr<const NativeCubemaps::WaterSSR::ReflectionFrame> waterReflection;
             std::shared_ptr<const EnvironmentFrame> waterEnvironment;
             std::shared_ptr<const EnvironmentCube> waterCube;
-            winrt::com_ptr<ID3D12Resource> waterPrefix, waterMaterialBuffer;
-            size_t waterMaterialCount=0;
+            winrt::com_ptr<ID3D12Resource> waterPrefix, emptyWaterLights;
             bool hasWater=false;
             std::vector<Group> groups;
             std::vector<Boundary> boundaries;
@@ -132,8 +122,6 @@ namespace DX12Native
         winrt::com_ptr<ID3D12PipelineState> pipeline;
         winrt::com_ptr<ID3D11Buffer> blendCB;
         std::unordered_map<ID3D11BlendState*, BlendVariant> blends;
-        std::vector<WaterMaterial> waterMaterials{ WaterMaterial{} };
-        uint32_t waterMaterial=0;
         ID3D11RenderTargetView* mainView = nullptr;
         bool mainBound = false, loggedFailure = false;
     };

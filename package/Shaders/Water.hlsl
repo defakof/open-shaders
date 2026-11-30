@@ -382,7 +382,6 @@ struct PS_OUTPUT
 #	if defined(UNDERWATER) || defined(SIMPLE) || defined(LOD) || defined(SPECULAR)
 	float4 Lighting: SV_Target0;
 #		if defined(FULL_NATIVE_INPUT) && !defined(VR)
-	float4 NativeWaterParameters: SV_Target6;
 	uint2 NativeWaterIdentity: SV_Target7;
 #		endif
 #	endif
@@ -1217,9 +1216,8 @@ PS_OUTPUT main(PS_INPUT input)
     // Native flat-water foundation: publish visibility and material identity
     // before sampling any legacy wave, refraction or depth-control textures.
     if(NativeWaterMode==0x57415452u){
-        // Preserve the existing two-12-bit octahedral + FP32 depth ABI.
-        psout.Lighting=float4(float(2048u+2048u*4096u),input.HPosition.z,0.0,0.0);
-        psout.NativeWaterParameters=0.0;
+        // Flat native water needs only exact receiver depth and draw identity.
+        psout.Lighting=float4(input.HPosition.z,0.0,0.0,0.0);
         psout.NativeWaterIdentity=uint2(NativeWaterMaterialIndex,NativeWaterDescriptor);
         return psout;
     }
