@@ -82,7 +82,7 @@ namespace DX12Native
 		depthRanges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 11, 0, 3);
 		depthRanges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12, 0, 4);
 		depthRanges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 13, 0, 5);
-		CD3DX12_ROOT_PARAMETER parameters[19];
+		CD3DX12_ROOT_PARAMETER parameters[21];
 		parameters[0].InitAsShaderResourceView(0);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
@@ -99,7 +99,10 @@ namespace DX12Native
 		parameters[13].InitAsUnorderedAccessView(3);
 		for(UINT n=0;n<4;++n) parameters[14+n].InitAsShaderResourceView(14+n);
 		parameters[18].InitAsConstants(4,1);
-		CD3DX12_ROOT_SIGNATURE_DESC signature(19, parameters);
+		parameters[19].InitAsShaderResourceView(18);
+		parameters[20].InitAsShaderResourceView(19);
+		// 64 DWORDs including the two authored-environment SRVs.
+		CD3DX12_ROOT_SIGNATURE_DESC signature(UINT(std::size(parameters)), parameters);
 		winrt::com_ptr<ID3DBlob> blob, errors;
 		winrt::com_ptr<ID3D12RootSignature> newRoot;
 		winrt::com_ptr<ID3D12PipelineState> newPipeline;
@@ -176,11 +179,11 @@ namespace DX12Native
 			ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) &&
 			history->material->IsCoherent(history->frame, history->width, history->height) &&
 			history->material->scene == material->scene &&
-			history->material->rasterMaterialRevision == material->rasterMaterialRevision &&
+			// Raster recipe publication changes are checked at the reprojected receiver.
+			// Retain the immutable scene requirement: scene instance ordinals are not stable across scenes.
 			// Live policy changes do not rebuild immutable recipes; they still
 			// invalidate radiance history evaluated with the previous response.
 			history->material->materialPolicy == material->materialPolicy &&
-			history->material->HasAuthoredEnvironment() == material->HasAuthoredEnvironment() &&
 			history->material->fresnel.controls == material->fresnel.controls &&
 			history->material->fresnel.scalars == material->fresnel.scalars &&
 			material->raster->jitter.valid && history->material->raster->jitter.valid &&
@@ -340,8 +343,11 @@ namespace DX12Native
 			cmd->SetComputeRootShaderResourceView(16,oldMaterial->specializedDirectory->GetGPUVirtualAddress());
 			cmd->SetComputeRootShaderResourceView(17,oldMaterial->specializedPool->GetGPUVirtualAddress());
 			const uint32_t specializedConstants[]{slot->material->specializedCapacity,oldMaterial->specializedCapacity,
-				slot->material->HasSpecialized()?1u:0u,previous&&oldMaterial->HasSpecialized()?1u:0u};
+				(slot->material->HasSpecialized()?1u:0u)|(slot->material->HasAuthoredEnvironment()?2u:0u),
+				(previous&&oldMaterial->HasSpecialized()?1u:0u)|(previous&&oldMaterial->HasAuthoredEnvironment()?2u:0u)};
 			cmd->SetComputeRoot32BitConstants(18,4,specializedConstants,0);
+			cmd->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():address);
+			cmd->SetComputeRootShaderResourceView(20,previous&&oldMaterial->HasAuthoredEnvironment()?oldMaterial->authoredEnvironment->GetGPUVirtualAddress():address);
 			const uint32_t constants[]{ slot->width, slot->height, slot->material->rowPitch,
 				slot->direct ? slot->direct->rowPitch : 0u, slot->indirect ? slot->indirect->rowPitch : 0u, available,
 				previous ? previous->material->rowPitch : 0u, historyValid ? 1u : 0u,

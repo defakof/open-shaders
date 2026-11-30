@@ -6,6 +6,8 @@ ByteAddressBuffer CurrentSpecializedDirectory : register(t14);
 ByteAddressBuffer CurrentSpecializedPool : register(t15);
 ByteAddressBuffer HistorySpecializedDirectory : register(t16);
 ByteAddressBuffer HistorySpecializedPool : register(t17);
+ByteAddressBuffer CurrentAuthoredEnvironment : register(t18);
+ByteAddressBuffer HistoryAuthoredEnvironment : register(t19);
 cbuffer SpecializedHistoryInputs : register(b1) {
     uint CurrentSpecializedCapacity, HistorySpecializedCapacity;
     uint CurrentSpecializedEnabled, HistorySpecializedEnabled;
@@ -105,8 +107,22 @@ static const uint IndirectTransmissionSignal = 512u;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
 NativeSpecializedDirectory ReadHistorySpecialized(ByteAddressBuffer directory,uint2 p,uint pitch,uint capacity,uint enabled)
 {
-    if(enabled!=0u) return NativeSpecializedReadDirectory(directory,p.y*(pitch/NativeSurfaceStride)+p.x,capacity);
+    if((enabled&1u)!=0u) return NativeSpecializedReadDirectory(directory,p.y*(pitch/NativeSurfaceStride)+p.x,capacity);
     return NativeSpecializedSanitize(NativeSpecializedNoRecord,0u,0u,0u);
+}
+// Compare optional optical evidence separately from the base and sparse payload.
+// A disabled plane cannot be indexed; changing plane availability is conservative.
+bool AuthoredEnvironmentMatches(uint2 p,uint2 q,bool history)
+{
+    const bool current=(CurrentSpecializedEnabled&2u)!=0u;
+    const bool previous=history?(HistorySpecializedEnabled&2u)!=0u:current;
+    if(current!=previous) return false;
+    if(!current) return true;
+    uint a=(p.y*(MaterialPitch/NativeSurfaceStride)+p.x)*8u;
+    uint b=(q.y*((history?HistoryMaterialPitch:MaterialPitch)/NativeSurfaceStride)+q.x)*8u;
+    uint2 x=CurrentAuthoredEnvironment.Load2(a);
+    uint2 y=history?HistoryAuthoredEnvironment.Load2(b):CurrentAuthoredEnvironment.Load2(b);
+    return all(x==y);
 }
 // Compare actual independent evidence and payload words, never the frame-local ordinal.
 // Conservatively reject all specialized lighting history on changes to the shared payload.
@@ -200,13 +216,17 @@ float3 FilterSignal(uint2 pixel, uint contribution, float4 centerBase, float4 ce
             if (primitiveCount == 0u || neighborDraw.y/primitiveCount != centerDraw.y/primitiveCount) continue;
             float4 base = ReadMaterial(q, 0u);
             float4 normal = ReadMaterial(q, 8u);
+            float4 f0=ReadMaterial(q,16u), centerF0=ReadMaterial(pixel,16u);
+            float4 ao=ReadMaterial(q,24u), centerAO=ReadMaterial(pixel,24u);
+            if(!all(isfinite(f0)) || !all(isfinite(centerF0)) || any(abs(f0-centerF0)>0.04) ||
+               !all(isfinite(ao)) || !all(isfinite(centerAO)) || abs(ao.a-centerAO.a)>0.05) continue;
             float depth = Depth.Load(int3(q, 0));
             if (base.a != centerBase.a || !all(isfinite(base)) || !all(isfinite(normal)) ||
                 !isfinite(depth) || abs(depth - centerDepth) > 0.001 ||
                 dot(normal.xyz, centerNormal.xyz) < 0.95 || abs(normal.w - centerNormal.w) > 0.1 ||
                 any(abs(base.rgb - centerBase.rgb) > 0.15)) continue;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
-            if(!SpecializedMatches(pixel,q,false,contribution)) continue;
+            if(!SpecializedMatches(pixel,q,false,contribution) || !AuthoredEnvironmentMatches(pixel,q,false)) continue;
 #endif
             float4 sample = ReadSignal(q, contribution);
             if (!ValidSignal(sample, contribution)) continue;
@@ -235,14 +255,20 @@ bool HistorySurfaceMatches(uint2 p, float4 base, float4 normal, float depth, out
     oldPixel = uint2(oldPosition);
     uint2 currentIdentity = ReadRayIdentity(p);
     uint2 previousIdentity = HistoryRayIdentity.Load2(oldPixel.y * HistoryRayIdentityPitch + oldPixel.x * 8u);
-    // The CPU retains the same scene and revisions. Compare exact scene
-    // identities, never frame-local draw ordinals. Unmapped surfaces use spatial reconstruction.
+    // Immutable scene plus exact mapped primitive, with at least one confirmed
+    // ray in the pair. Alternating checkerboard pixels can reuse a certified
+    // predecessor; two unconfirmed raster candidates cannot establish history.
     if (!ValidRayIdentity(currentIdentity) || !ValidRayIdentity(previousIdentity) ||
-        ((currentIdentity.y | previousIdentity.y) & 0x80000000u) != 0u ||
-        any(currentIdentity != previousIdentity)) return false;
+        ((currentIdentity.y & previousIdentity.y) & 0x80000000u) != 0u ||
+        any(SurfaceIdentity(currentIdentity) != SurfaceIdentity(previousIdentity))) return false;
     uint offset = oldPixel.y * HistoryMaterialPitch + oldPixel.x * NativeSurfaceStride;
     float4 oldBase = Unpack(HistoryMaterials.Load2(offset));
     float4 oldNormal = Unpack(HistoryMaterials.Load2(offset + 8u));
+    // Compare actual evaluated optical response even when the recipe publication changed.
+    if(any(Materials.Load4(p.y*MaterialPitch+p.x*NativeSurfaceStride+16u)!=HistoryMaterials.Load4(offset+16u))) return false;
+#ifdef NATIVE_SPECIALIZED_V2_RUNTIME
+    if(!AuthoredEnvironmentMatches(p,oldPixel,true)) return false;
+#endif
     float oldDepth = HistoryDepth.Load(int3(oldPixel, 0));
     return oldBase.a == base.a && all(isfinite(oldBase)) && all(isfinite(oldNormal)) &&
         isfinite(oldDepth) && abs(depth - oldDepth) <= 0.00001 &&
