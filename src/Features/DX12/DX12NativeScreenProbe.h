@@ -634,6 +634,19 @@ namespace DX12Native
 			pending.reset();
 		}
 	public:
+		void TrimObsoleteOutputAllocations(uint32_t width, uint32_t height)
+		{
+			if (!width || !height || width > 16384u || height > 16384u)
+				return;
+			const uint64_t pixels = uint64_t((width + 7u) & ~7u) * height;
+			const uint64_t bytes = pixels * kSampleStride;
+			const uint64_t identityBytes = pixels * MaterialFrameContract::kRayIdentityStride;
+			// Submissions and downstream material frames retain their allocation.
+			// Only the pool's sole-owner entries are safe to discard.
+			for (auto& entry : outputPool)
+				if (entry && entry.use_count() == 1 && (entry->bytes != bytes || entry->identityBytes != identityBytes))
+					entry.reset();
+		}
 		bool WantsFrame(uint32_t frame,bool continuous=false) const
 		{
 			bool free = false;
