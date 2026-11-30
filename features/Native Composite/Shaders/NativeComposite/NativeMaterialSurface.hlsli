@@ -44,14 +44,14 @@ float3 SrgbToLinear(float3 v)
 // decode the UNORM16-minus-one value. No raster color or DX11 CB is consumed.
 float3 NativeAuthoredEnvironmentColor(float3 encoded,uint policy)
 {
-    float3 linear=pow(abs(encoded),1.6);
+    float3 linearColor=pow(abs(encoded),1.6);
     uint code=(policy>>8u)&65535u;
     if(code!=0u) {
         float saturation=float(code-1u)/65534.0;
-        float luminance=dot(linear,float3(0.2125,0.7154,0.0721));
-        linear=lerp(luminance.xxx,linear,saturation);
+        float luminance=dot(linearColor,float3(0.2125,0.7154,0.0721));
+        linearColor=lerp(luminance.xxx,linearColor,saturation);
     }
-    return linear;
+    return linearColor;
 }
 #if defined(NATIVE_MATERIAL_PROJECTION)
 #include "NativeProjection.hlsli"
