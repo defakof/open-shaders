@@ -18,6 +18,7 @@ namespace DX12Native::Acquisition
 		std::optional<std::array<float, 4>> nifThinSurface;
 		std::optional<std::array<float, 2>> nifFuzz;
 		NativePBR::LegacyMaterialParameters legacy;
+		bool nativeMeshVariationEligible = false;
 		float alpha = 1.0f;
 		int32_t clampMode = -1;
 		std::array<float, 4> uvTransform{};
@@ -30,7 +31,7 @@ namespace DX12Native::Acquisition
 		return cached.observedShaderFlags == live.observedShaderFlags &&
 			cached.authoredShaderFlags == live.authoredShaderFlags &&
 			cached.nifThinSurface == live.nifThinSurface && cached.nifFuzz == live.nifFuzz &&
-			cached.legacy == live.legacy && cached.alpha == live.alpha && cached.clampMode == live.clampMode &&
+			cached.legacy == live.legacy && cached.nativeMeshVariationEligible == live.nativeMeshVariationEligible && cached.alpha == live.alpha && cached.clampMode == live.clampMode &&
 			cached.uvTransform == live.uvTransform && cached.colorOffset == live.colorOffset;
 	}
 
@@ -44,6 +45,7 @@ namespace DX12Native::Acquisition
 		source.nifThinSurface = live.nifThinSurface;
 		source.nifFuzz = live.nifFuzz;
 		source.legacy = live.legacy;
+		source.nativeMeshVariationEligible = live.nativeMeshVariationEligible;
 		source.alpha = live.alpha;
 		source.clampMode = live.clampMode;
 		source.uvTransform = live.uvTransform;

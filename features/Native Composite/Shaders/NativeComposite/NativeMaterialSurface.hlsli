@@ -274,7 +274,11 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     t = normalize(t);
     b = cross(n,t)*(dot(cross(n,t),b)<0.0 ? -1.0 : 1.0);
     float2 originalUV=uv;
-    if(raw.valid && raw.auxiliaryKind!=1u && (raw.extraFeatureDescriptor&(1u<<10u))!=0u) {
+    // GPU record bit 15 is immutable source eligibility; policy bit 6 is
+    // the current material-frame mesh enable setting. No raster witness is
+    // required for an independently acquired ray-hit material.
+    if((materialPolicy&(1u<<6u))!=0u && (material.controls.y&(1u<<15u))!=0u &&
+       (!raw.valid || raw.auxiliaryKind!=1u)) {
         NativeExtendedMaterialMath::Variation(originalUV,1.0,raw.terrainOffset1,raw.terrainOffset2,raw.terrainTapWeight);
         raw.terrainVariation=true;
     }

@@ -58,6 +58,7 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> records, bindings, rasterLandscapeRows;
 		uint32_t rasterSourceCount = 0;
 		bool hasRasterLandscape=false;
+		bool hasMeshVariation=false;
 		std::vector<std::array<uint32_t,12>> rasterLandscapeBindingRows;
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 		uint64_t revision = 0, textureBytes = 0;
@@ -476,6 +477,7 @@ namespace DX12Native
 				auto record = NativePBR::PackGpuMaterialRecord(recipe, recipeLocations[recipeIndex]);
 				const uint32_t index = uint32_t(recordTable.size());
 				recordTable.push_back(record);
+				result->hasMeshVariation |= (record.controls[1] & NativePBR::kGpuMeshVariationEligible) != 0u;
 				const uint32_t required = NativePBR::GpuBaseRequestedTextureRoles(recipe);
 				if ((record.controls[0] & required) == required &&
 					!(recipe.issues & (NativePBR::InvalidSnapshot | NativePBR::InvalidTexturePath | NativePBR::MissingRequiredTextures))) {

@@ -75,6 +75,8 @@ namespace DX12
 		uint32_t vertexStride = 0, vertexCount = 0;
 		uint32_t uvOffset = UINT32_MAX, normalOffset = UINT32_MAX, tangentOffset = UINT32_MAX, colorOffset = UINT32_MAX;
 		NativePBR::LegacyMaterialParameters legacy;
+		// Captured from the actual geometry and bound diffuse texture, not a draw permutation.
+		bool nativeMeshVariationEligible = false;
 		float alpha = 1.0f;
 		int32_t clampMode = -1;
 		std::array<float, 4> uvTransform{};

@@ -1,4 +1,6 @@
 #pragma once
+
+#include "Features/NativePBR/NativeExtendedMaterialSettings.h"
 #include "DX12GpuTimestampPair.h"
 #include "DX12NativeAcquisition.h"
 
@@ -853,9 +855,9 @@ namespace DX12Native
 				// variation witnesses; only one representation is used per receiver.
 				const bool requestTerrainShadow=meshShadowBytes &&
 					(((materialPolicy&5u)!=0u && selectedRaster && selectedRaster->hasRasterLandscape) ||
-					 (rawInputs && std::ranges::any_of(rawInputs->drawRecords,[](const auto& draw) {
-						 return (draw.extraFeatureDescriptor&(1u<<10u))!=0u;
-					 })));
+					 ((materialPolicy & NativePBR::ExtendedMaterialSettings::MeshVariationMask)!=0u &&
+					  ((selectedRaster && selectedRaster->hasMeshVariation) ||
+					   (scene && scene->materialEvaluation->hasMeshVariation))));
 				const uint64_t requestedShadowBytes=meshShadowBytes*(requestTerrainShadow?2u:1u);
 				const auto layout=NativePBR::SpecializedMaterial::Plan(gridWidth,gridHeight);
 				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX) {

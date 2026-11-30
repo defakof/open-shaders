@@ -69,6 +69,7 @@ namespace NativePBR
 		bool legacyComplexMask = false;
 		bool legacyMaterial = false, legacyHeightAlpha = false;
 		LegacyMaterialParameters legacy;
+		bool nativeMeshVariationEligible = false;
 		std::array<std::array<float, 4>, 2> uvOffsetScale{ { { 0, 0, 1, 1 }, { 0, 0, 1, 1 } } };
 		float materialAlpha = 1.0f;
 		float roughnessScale = 1.0f, displacementScale = 1.0f, specularLevel = 0.04f;

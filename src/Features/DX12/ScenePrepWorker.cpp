@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
 #include "Features/NativePBR/NativeLegacyMaterialCapture.h"
+#include "Features/TerrainVariation.h"
 #include "RE/B/BGSMaterialObject.h"
 #include "RE/B/BGSMovableStatic.h"
 #include "RE/B/BSGeometry.h"
@@ -247,6 +248,7 @@ namespace DX12
 				return {};
 			auto source = std::make_shared<PreparedMaterialSource>();
 			source->observedShaderFlags = static_cast<uint64_t>(property->flags.underlying());
+			source->nativeMeshVariationEligible = globals::features::terrainVariation.IsMeshVariationEligible(geometry);
 			source->authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
 			const auto textureSource = NativePBR::CaptureTextureSetSnapshot(textures);
 			if (!textureSource || textureSource->oversized) return {};

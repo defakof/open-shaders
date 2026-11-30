@@ -1478,6 +1478,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::TryReuseOrd
 	++draws.nifParameterReads;
 	NativePBR::ReadNifParameters(*property, live.nifThinSurface, live.nifFuzz);
 	live.legacy = NativePBR::CaptureLegacyMaterial(*material,live.authoredShaderFlags.value_or(flags));
+	live.nativeMeshVariationEligible = globals::features::terrainVariation.IsMeshVariationEligible(geometry);
 	live.alpha = material->materialAlpha;
 	live.clampMode = material->textureClampMode;
 	++draws.materialUvReads;
@@ -1561,6 +1562,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 			materialIdentity = reinterpret_cast<uintptr_t>(material);
 			if (!witness.material) {
 				scalars.legacy = NativePBR::CaptureLegacyMaterial(*material,scalars.authoredShaderFlags.value_or(scalars.observedShaderFlags));
+				scalars.nativeMeshVariationEligible = globals::features::terrainVariation.IsMeshVariationEligible(geometry);
 				scalars.alpha = material->materialAlpha;
 				scalars.clampMode = material->textureClampMode;
 			}

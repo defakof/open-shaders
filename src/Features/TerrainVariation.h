@@ -88,6 +88,10 @@ public:
 	 */
 	bool IsLandscapeDiffuseTexture(const RE::BSFixedString& a_name);
 
+	// Geometry-source classification, independent of the live mesh enable setting.
+	// Call only while the engine geometry is valid; returns an owned value.
+	bool IsMeshVariationEligible(RE::BSGeometry& a_geometry);
+
 	/**
 	 * @brief Flags qualifying non-landscape draws so the shader applies stochastic variation.
 	 * @param a_pass The render pass being set up.

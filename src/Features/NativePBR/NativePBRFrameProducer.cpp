@@ -3,6 +3,7 @@
 #include "Utils/UI.h"
 #include "Globals.h"
 #include "Features/VanillaFresnel.h"
+#include "Features/TerrainVariation.h"
 #include <cmath>
 #include <algorithm>
 #include "ShaderCache.h"
@@ -99,6 +100,9 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 	const auto stamp = rawInputs->stamp;
 	auto projected = projection ? projection->GetSubmitted(stamp) : nullptr;
 	const auto extended = GetExtendedMaterialSettings();
+	const auto& variation = globals::features::terrainVariation;
+	const uint32_t materialPolicy = extended.Mask() |
+		(variation.loaded && variation.settings.enableMeshSupport ? ExtendedMaterialSettings::MeshVariationMask : 0u);
 	FresnelPolicy fresnel{};
 	const auto& vanilla=globals::features::vanillaFresnel;
 	if (vanilla.loaded && vanilla.settings.Enable) {
@@ -115,7 +119,7 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 	}
 	const bool collectCoverage = globals::state && globals::state->IsDeveloperMode() && frame % kDeveloperCoverageInterval == 0;
 	probe->Dispatch(backend, std::move(raster), std::move(scene), frame, width, height, true, true, collectCoverage,
-		extended.Mask(), extended.warp != 0, extended.shadows != 0,
+		materialPolicy, extended.warp != 0, extended.shadows != 0,
 		globals::state->GetMaterialMipBias(Util::GetTemporal()), std::move(projected), std::move(rawInputs), quality,
 		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition), geometryOwner, fresnel);
 }

@@ -4,6 +4,7 @@
 #include "DX12GpuRetirement.h"
 #include "Features/NativePBR/MaterialCatalog.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/TerrainVariation.h"
 #include "GraphicsBackend.h"
 #include "Utils/TracyZones.h"
 #include "Globals.h"
@@ -42,6 +43,7 @@ namespace DX12Native
         const auto* expected = REL::Relocation<const RE::NiRTTI*>{ RE::BSTextureSet::Ni_RTTI }.get();
         if (!textures || !expected || !textures->GetRTTI() || !textures->GetRTTI()->IsKindOf(expected)) return {};
         source.observedShaderFlags = static_cast<uint64_t>(property->flags.underlying());
+        source.nativeMeshVariationEligible = globals::features::terrainVariation.IsMeshVariationEligible(geometry);
         const auto textureSnapshot = NativePBR::CaptureTextureSetSnapshot(textures);
         if (!textureSnapshot || textureSnapshot->oversized) return {};
         NativePBR::ReadNifParameters(*property, source.nifThinSurface, source.nifFuzz);

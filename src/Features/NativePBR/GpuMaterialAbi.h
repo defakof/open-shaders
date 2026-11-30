@@ -56,6 +56,7 @@ namespace NativePBR
 	inline constexpr uint32_t kGpuLegacyEnvironmentEvidence = 1u << 12;
 	inline constexpr uint32_t kGpuLegacyMultilayer = 1u << 13;
 	inline constexpr uint32_t kGpuLegacyLayerEvidence = 1u << 14;
+	inline constexpr uint32_t kGpuMeshVariationEligible = 1u << 15;
 	// Previously reserved controls.y bits; the 304-byte record layout is unchanged.
 	inline constexpr uint32_t kGpuAuthoredRoleShift = 16u;
 	inline constexpr uint32_t kGpuAuthoredRoleMask = 0x7fu << kGpuAuthoredRoleShift;
@@ -278,6 +279,7 @@ namespace NativePBR
 			(source.legacyMaterial && source.legacy.environmentScale ? kGpuLegacyEnvironmentEvidence : 0u) |
 			(source.legacyMaterial && source.legacy.multilayerDeclared ? kGpuLegacyMultilayer : 0u) |
 			(source.legacyMaterial && source.legacy.multilayer ? kGpuLegacyLayerEvidence : 0u) |
+			(source.nativeMeshVariationEligible ? kGpuMeshVariationEligible : 0u) |
 			((GpuAuthoredTextureRoles(a_recipe) << kGpuAuthoredRoleShift) & kGpuAuthoredRoleMask) |
 			(source.textureSetParametersResolved ? kGpuResolvedParameters : 0u) |
 			((source.nativeIceProfile <= 5u ? source.nativeIceProfile : 0u) << kGpuIceProfileShift) |

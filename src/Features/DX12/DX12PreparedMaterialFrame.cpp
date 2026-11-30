@@ -93,6 +93,7 @@ namespace DX12Native
 				HasFlag(flags, F::kVertexAlpha) || source.alpha != 1.0f))) return {};
 		constexpr std::array<size_t, 7> slots{ 0, 1, 5, 2, 3, 7, 6 };
 		NativePBR::MaterialData material;
+		material.nativeMeshVariationEligible = source.nativeMeshVariationEligible;
 		material.nativeIceProfile = iceProfile;
 		material.nativeOpaqueIceReplacement = earlyIce;
 		material.nativeStationaryIceCoordinates = iceProfile>=2u && source.stationaryIceCoordinates;

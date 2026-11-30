@@ -9,6 +9,8 @@ namespace NativePBR
 		uint32_t complex = 1, parallax = 1, terrain = 0, blending = 1, shadows = 1, warp = 1;
 		uint32_t pad[2]{};
 		static constexpr uint32_t DefaultMask = 0x3bu;
+		// Independent Terrain Variation setting, sampled once per material frame.
+		static constexpr uint32_t MeshVariationMask = 1u << 6u;
 		constexpr uint32_t Mask() const
 		{
 			return (parallax != 0 ? 1u : 0u) | (complex != 0 ? 2u : 0u) |

@@ -158,49 +158,60 @@ bool TerrainVariation::IsLandscapeDiffuseTexture(const RE::BSFixedString& a_name
 	return it->second;
 }
 
+namespace
+{
+	// The native acquisition and legacy coverage hook use the same exclusions.
+	const RE::BSFixedString* MeshVariationTextureName(RE::BSGeometry& geometry)
+	{
+		auto& runtimeData = geometry.GetGeometryRuntimeData();
+
+		// Alpha tested draws are foliage cards and decals, where shifting UVs would be destructive
+		auto& property0 = runtimeData.alphaProperty;
+		if (property0 && property0->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() && static_cast<RE::NiAlphaProperty*>(property0.get())->GetAlphaTesting()) {
+			return nullptr;
+		}
+
+		auto& property1 = runtimeData.shaderProperty;
+		auto lightProperty = property1 && property1->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() ? static_cast<RE::BSLightingShaderProperty*>(property1.get()) : nullptr;
+		if (lightProperty == nullptr) {
+			return nullptr;
+		}
+
+		using enum RE::BSShaderProperty::EShaderPropertyFlag;
+		if (lightProperty->flags.any(kMultiTextureLandscape, kLODLandscape, kDecal, kDynamicDecal)) {
+			return nullptr;
+		}
+
+		// Offsetting a UV only makes sense under wrap addressing
+		auto material = static_cast<const RE::BSLightingShaderMaterialBase*>(lightProperty->GetBaseMaterial());
+		if (material == nullptr || material->textureClampMode != static_cast<std::int32_t>(RE::BSGraphics::TextureAddressMode::kWrapSWrapT)) {
+			return nullptr;
+		}
+
+		auto baseTexture = lightProperty->GetBaseTexture();
+		return baseTexture ? &baseTexture->name : nullptr;
+	}
+}
+
+bool TerrainVariation::IsMeshVariationEligible(RE::BSGeometry& geometry)
+{
+	if (!loaded) return false;
+	const auto* name = MeshVariationTextureName(geometry);
+	return name && IsLandscapeDiffuseTexture(*name);
+}
+
 void TerrainVariation::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 {
 	auto& descriptor = globals::state->permutationData.ExtraFeatureDescriptor;
 	descriptor &= ~uint(State::ExtraFeatureDescriptors::TVMeshVariation);
 
-	if (!loaded || settings.enableMeshSupport == 0 || a_pass == nullptr || a_pass->geometry == nullptr) {
-		return;
-	}
-
-	auto& runtimeData = a_pass->geometry->GetGeometryRuntimeData();
-
-	// Alpha tested draws are foliage cards and decals, where shifting UVs would be destructive
-	auto& property0 = runtimeData.alphaProperty;
-	if (property0 && property0->GetRTTI() == globals::rtti::NiAlphaPropertyRTTI.get() && static_cast<RE::NiAlphaProperty*>(property0.get())->GetAlphaTesting()) {
-		return;
-	}
-
-	auto& property1 = runtimeData.shaderProperty;
-	auto lightProperty = property1 && property1->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get() ? static_cast<RE::BSLightingShaderProperty*>(property1.get()) : nullptr;
-	if (lightProperty == nullptr) {
-		return;
-	}
-
-	using enum RE::BSShaderProperty::EShaderPropertyFlag;
-	if (lightProperty->flags.any(kMultiTextureLandscape, kLODLandscape, kDecal, kDynamicDecal)) {
-		return;
-	}
-
-	// Offsetting a UV only makes sense under wrap addressing
-	auto material = static_cast<const RE::BSLightingShaderMaterialBase*>(lightProperty->GetBaseMaterial());
-	if (material == nullptr || material->textureClampMode != static_cast<std::int32_t>(RE::BSGraphics::TextureAddressMode::kWrapSWrapT)) {
-		return;
-	}
-
-	auto baseTexture = lightProperty->GetBaseTexture();
-	if (baseTexture == nullptr) {
-		return;
-	}
-
-	const char* key = baseTexture->name.c_str();
+	if (!loaded || settings.enableMeshSupport == 0 || a_pass == nullptr || a_pass->geometry == nullptr) return;
+	const auto* name = MeshVariationTextureName(*a_pass->geometry);
+	if (!name) return;
+	const char* key = name->c_str();
 	const uint32_t generation = meshTextureGeneration.load(std::memory_order_acquire);
 	if (key != lastMeshTextureKey || generation != lastMeshTextureGeneration) {
-		lastMeshTextureResult = IsLandscapeDiffuseTexture(baseTexture->name);
+		lastMeshTextureResult = IsLandscapeDiffuseTexture(*name);
 		lastMeshTextureKey = key;
 		lastMeshTextureGeneration = generation;
 	}
