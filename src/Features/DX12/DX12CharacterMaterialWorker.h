@@ -64,7 +64,9 @@ namespace DX12Native
             std::shared_ptr<const DX12::PreparedMaterialSource> value;
         };
         // Owned immutable metadata only; no cached live-object dereferences.
-        static thread_local std::array<Entry, 1024> cache;
+        // Allocate the fixed-capacity cache at runtime rather than emitting 1024
+        // nontrivial TLS element initializers in every consuming translation unit.
+        static thread_local std::vector<Entry> cache(1024);
         const auto propertyId = reinterpret_cast<uintptr_t>(property);
         const auto materialId = reinterpret_cast<uintptr_t>(material);
         auto& entry = cache[(propertyId >> 4u) % cache.size()];
