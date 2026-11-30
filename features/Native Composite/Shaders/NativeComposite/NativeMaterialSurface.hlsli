@@ -207,6 +207,25 @@ struct NativeMaterialTriangle
     float bakedSnowCoverage;
 };
 
+void ApplyNativeSnowLayer(inout Sample result, NativeSnowSurface snow)
+{
+    const float snowCoverage = snow.coverage;
+    result.proceduralFlags |= ProceduralSnowEvaluated;
+    result.snowCoverage = snowCoverage;
+    if (snowCoverage >= 1.0)
+        result.proceduralFlags &= ~(ProceduralIceEvaluated | ProceduralIceDetailed);
+    if (snowCoverage <= 0.0) return;
+
+    if (result.authoredEnvironment.a == 1.0)
+        result.authoredEnvironment.rgb *= 1.0 - snowCoverage;
+    result.color.rgb = lerp(result.color.rgb, snow.diffuseReflectance, snowCoverage);
+    const float3 mixture = lerp(result.normal.xyz, snow.normal, snowCoverage);
+    result.normal.xyz = dot(mixture, mixture) > 1e-8 ? normalize(mixture) : snow.normal;
+    result.normal.w = lerp(result.normal.w, snow.roughness, snowCoverage);
+    result.f0 = lerp(result.f0, float4(snow.dielectricF0.xxx, 0.0), snowCoverage);
+    result.emission = lerp(result.emission, float4(0, 0, 0, 1), snowCoverage);
+}
+
 Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, NativeMaterialTriangle triData, uint instance, float3 weights, float3 rayObject, float3 rayOffsetX, float3 rayOffsetY, float rayScale, float viewDistance, float3x3 worldToObject, float3x3 objectToWorld, uint materialPolicy, bool warpFixEnabled, bool shadowEnabled, float mipBias, uint projectionRow, float3 worldPosition, float projectionNoise, RawRasterSurface raw, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
@@ -265,6 +284,15 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         result.emission=float4(0,0,0,1);
         result.proceduralFlags=ProceduralIceEvaluated |
             ((stationary && footprint>0.0)?ProceduralIceDetailed:0u);
+        if (triData.hasBakedSnow) {
+            NativeSnowSurface snow;
+            if (NativeEvaluateSnowSurface(triData.bakedSnowCoverage, worldPosition, ice.normal, footprint,
+                    1.0.xxx, true, snow)) {
+                if (!triData.rasterLocal)
+                    snow.normal = normalize(mul(snow.normal, objectToWorld));
+                ApplyNativeSnowLayer(result, snow);
+            }
+        }
         rawUsed=triData.rasterLocal;
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
         NativeSpecializedKnownMissing(specialized,NativeSpecializedKnownBits);
@@ -482,13 +510,13 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     bool proceduralSnow=false;
 #if defined(NATIVE_MATERIAL_PROJECTION)
     if(triData.hasBakedSnow) {
-        // Placement is sampled only from immutable geometry-local coverage.
-        // Screen footprint can filter appearance, but cannot alter coverage.
-        float3 position=worldPosition;
-        if(!triData.rasterLocal && triData.hasPositions)
-            position=triData.positions[0]*weights.x+triData.positions[1]*weights.y+triData.positions[2]*weights.z;
-        float footprint=NativeProceduralFootprint(rayOffsetX,rayOffsetY);
-        projectionApplied=NativeEvaluateSnowSurface(triData.bakedSnowCoverage,position,n,footprint,1.0.xxx,true,snow);
+        const float3 worldNormal = triData.rasterLocal ? n : normalize(mul(n, worldToObject));
+        const float footprint = triData.rasterLocal ? NativeProceduralFootprint(rayOffsetX, rayOffsetY) :
+            NativeProceduralFootprint(mul(objectToWorld, rayOffsetX), mul(objectToWorld, rayOffsetY));
+        projectionApplied = NativeEvaluateSnowSurface(triData.bakedSnowCoverage, worldPosition, worldNormal,
+            footprint, 1.0.xxx, true, snow);
+        if (projectionApplied && !triData.rasterLocal)
+            snow.normal = normalize(mul(snow.normal, objectToWorld));
         proceduralSnow=projectionApplied;
         projectionWeight=projectionApplied?snow.coverage:0.0;
     } else if (projectionRow!=0xffffffffu && (binding.flags&512u)==0u && triData.rasterLocal && raw.auxiliaryKind==2u) {
@@ -970,21 +998,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     // The ABI publishes one set of base parameters. This is explicitly
     // an approximation for fractional area coverage, exact at endpoints.
     float snowCoverage=proceduralSnow && projectionApplied ? snow.coverage : 0.0;
-    if(proceduralSnow && projectionApplied) {
-        result.proceduralFlags|=ProceduralSnowEvaluated;
-        result.snowCoverage=snowCoverage;
-        if(snowCoverage>=1.0) result.proceduralFlags&=~(ProceduralIceEvaluated|ProceduralIceDetailed);
-    }
-    if(snowCoverage>0.0) {
-        if(result.authoredEnvironment.a==1.0) result.authoredEnvironment.rgb*=1.0-snowCoverage;
-        float3 snowBase=snow.diffuseReflectance;
-        result.color.rgb=lerp(result.color.rgb,snowBase,snowCoverage);
-        float3 mixture=lerp(result.normal.xyz,snow.normal,snowCoverage);
-        result.normal.xyz=dot(mixture,mixture)>1e-8?normalize(mixture):snow.normal;
-        result.normal.w=lerp(result.normal.w,snow.roughness,snowCoverage);
-        result.f0=lerp(result.f0,float4(snow.dielectricF0.xxx,0.0),snowCoverage);
-        result.emission=lerp(result.emission,float4(0,0,0,1),snowCoverage);
-    }
+    if (proceduralSnow && projectionApplied) ApplyNativeSnowLayer(result, snow);
     if(proceduralIce || snowCoverage>=1.0) {
         result.authoredEnvironment=0.0;
         // Pure replacements have no exposed underlying specialized lobes.

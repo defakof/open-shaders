@@ -332,10 +332,8 @@ float3 ProbeRayOffset(float2 clip, float z, float3 centerWorld)
     if (!all(isfinite(w)) || abs(w.w)<1e-8) return 0.0;
     return w.xyz/w.w-centerWorld;
 }
-// Intersect only the raster-indicated primitive in its local space. This is
-// not a scene traversal and cannot establish that it was the closest TLAS hit.
-// A separate identity bit preserves that distinction through reconstruction.
-bool IntersectRasterCandidate(uint2 identity, float3 origin, float3 direction, float distance, float tolerance,
+// Use the visible raster point for baked snow so a depth mismatch cannot erase coverage.
+bool IntersectRasterCandidate(uint2 identity, float3 origin, float3 direction, float distance, float tolerance, bool useRasterPoint,
     out float2 bary, out float hitDistance, out float3x3 worldToObject, out float3x3 objectToWorld)
 {
     bary=0; hitDistance=0; worldToObject=(float3x3)0; objectToWorld=(float3x3)0;
@@ -358,6 +356,18 @@ bool IntersectRasterCandidate(uint2 identity, float3 origin, float3 direction, f
     float3 p0=asfloat(Geometry.Load3(offsets.x+ix.x*counts.z));
     float3 e1=asfloat(Geometry.Load3(offsets.x+ix.y*counts.z))-p0;
     float3 e2=asfloat(Geometry.Load3(offsets.x+ix.z*counts.z))-p0;
+    if (useRasterPoint) {
+        const float3 offset = rayOrigin + rayDirection * distance - p0;
+        const float3 face = cross(e1, e2);
+        const float areaSquared = dot(face, face);
+        if (!isfinite(areaSquared) || areaSquared <= 0.0) return false;
+        bary = float2(dot(cross(offset, e2), face), dot(cross(e1, offset), face)) / areaSquared;
+        if (!all(isfinite(bary))) return false;
+        const float3 weights = max(float3(1.0 - bary.x - bary.y, bary), 0.0);
+        bary = weights.yz / dot(weights, 1.0.xxx);
+        hitDistance = distance;
+        return true;
+    }
     float3 p=cross(rayDirection,e2);
     float det=dot(e1,p);
     if (!isfinite(det) || abs(det)<1e-12) return false;
@@ -1424,7 +1434,7 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
         float2 bakedBary; float bakedDistance; float3x3 w2o,o2w;
         projectionRow=0xffffffffu;
         // A failed snow lookup cannot invalidate the certified raster substrate.
-        if(IntersectRasterCandidate(mapped,worldPosition-viewRay,viewRay/distance,distance,max(2.0,distance*0.002),
+        if(IntersectRasterCandidate(mapped,worldPosition-viewRay,viewRay/distance,distance,max(2.0,distance*0.002),true,
             bakedBary,bakedDistance,w2o,o2w)) {
             tri.hasBakedSnow=NativeGeometrySnowCoverage(mapped.x,mapped.y,
                 float3(1.0-bakedBary.x-bakedBary.y,bakedBary),tri.bakedSnowCoverage);
@@ -1523,7 +1533,7 @@ bool TryPreparedNativeReceiver(RawRasterSurface visible,uint2 mapped,float3 orig
     if((binding.flags&512u)!=0u || ((visible.pixelDescriptor&(1u<<15u))!=0u && !baked)) return false;
     float2 bary; float hitDistance;
     float3x3 worldToObject,objectToWorld;
-    if(!IntersectRasterCandidate(mapped,origin,delta/distance,distance,tolerance,
+    if(!IntersectRasterCandidate(mapped,origin,delta/distance,distance,tolerance,baked,
         bary,hitDistance,worldToObject,objectToWorld)) return false;
     if((binding.flags&1024u)!=0u && NativeClassifyAlpha(mapped.x,mapped.y,bary,InstanceCount)!=NativeAlphaAccepted) return false;
     RawRasterSurface materialContext=visible;
@@ -1796,7 +1806,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     } else {
         uint2 candidate;
         if (!ReadRawRasterCandidate(pixel,z,HasRawInput,candidate,raw) ||
-            !IntersectRasterCandidate(candidate,origin,ray.Direction,distance,tolerance,bary,hitDistance,worldToObject,objectToWorld)) {
+            !IntersectRasterCandidate(candidate,origin,ray.Direction,distance,tolerance,false,bary,hitDistance,worldToObject,objectToWorld)) {
             unresolvedUntraced=true; return result;
         }
         instance=candidate.x; primitive=candidate.y; frontFace=raw.front;
