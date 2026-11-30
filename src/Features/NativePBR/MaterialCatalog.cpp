@@ -80,7 +80,7 @@ void NativePBR::MaterialCatalog::Load(bool a_verbose)
 				return false;
 			}
 			const MaterialCatalogSnapshot::IceMapping mapping{ value,
-				value >= 2u && a_config.value("retireOpaqueAppearance", false) };
+				value >= 2u };
 			const auto [it, inserted] = catalog->iceProfiles.try_emplace(Util::ToLowerAscii(a_editorId), mapping);
 			// Conflicts are unknown, not last-writer wins.
 			if (!inserted && it->second != mapping) {

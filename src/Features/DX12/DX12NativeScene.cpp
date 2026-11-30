@@ -120,13 +120,6 @@ void DX12NativeScene::DrawDevSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.UsesExclusiveMaterials()) {
 		DrawLightConsolidationSettings();
-		// Session-only comparison. Every submitted projection row captures its
-		// own appearance choice, so toggles cannot reinterpret in-flight SRVs.
-		int snowMode = int(NativePBR::projectedSnowAppearance.load(std::memory_order_relaxed)) - 1;
-		const char* snowModes[]{ "Original native projected textures", "Procedural snow (retain textures)", "Procedural snow (retire appearance textures)" };
-		if (ImGui::Combo("Experimental ordinary projected snow", &snowMode, snowModes, 3))
-			NativePBR::projectedSnowAppearance.store(uint32_t(snowMode + 1), std::memory_order_relaxed);
-		ImGui::TextUnformatted("Projected snow only; terrain and ice policies are independent.");
 		DrawMaterialDiscovery();
 		using namespace DX12Native::DiagnosticGates;
 		const auto gate = [](const char* label, Gate bit) {
@@ -2594,7 +2587,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			const bool specialSnow=NativePBR::IsSpecialSnowProjector(observation.descriptor);
 			if (!terrain && (ordinarySnow || specialSnow)) {
 				auto& input = inputs.back();
-				// Special routes retain appearance resources regardless of selector.
+				// Special routes retain their existing resource contract until their acquisition is verified.
 				const auto mode=specialSnow && snowAppearance==NativePBR::ProjectedSnowAppearance::ProceduralRetire?
 					NativePBR::ProjectedSnowAppearance::ProceduralRetain:snowAppearance;
 				input.samplerModes = NativePBR::PackProjectedSnowPolicy(input.samplerModes, mode);

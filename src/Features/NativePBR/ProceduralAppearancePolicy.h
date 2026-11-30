@@ -9,7 +9,7 @@ namespace NativePBR
 	enum class ProjectedSnowAppearance : uint32_t { Legacy = 1, ProceduralRetain = 2, ProceduralRetire = 3 };
 	inline constexpr uint32_t kProjectedSnowPolicyShift = 30u;
 	inline constexpr uint32_t kProjectedSnowPolicyMask = 3u << kProjectedSnowPolicyShift;
-	inline std::atomic<uint32_t> projectedSnowAppearance{ static_cast<uint32_t>(ProjectedSnowAppearance::ProceduralRetain) };
+	inline const std::atomic<uint32_t> projectedSnowAppearance{ static_cast<uint32_t>(ProjectedSnowAppearance::ProceduralRetire) };
 
 	inline constexpr bool IsOrdinarySnowProjector(uint32_t descriptor)
 	{

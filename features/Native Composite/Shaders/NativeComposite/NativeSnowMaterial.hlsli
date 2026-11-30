@@ -28,7 +28,7 @@ bool NativeEvaluateSnowSurface(float coverage,float3 stablePosition,
     if (!isfinite(coverage) || coverage<0.0 || coverage>1.0) return false;
     snow.coverage = coverage;
     if (coverage==0.0) return true;
-    if (!all(isfinite(geometricNormal)) || !all(isfinite(linearTint))) return false;
+    if (!all(isfinite(geometricNormal))) return false;
     float n2 = dot(geometricNormal,geometricNormal);
     if (!isfinite(n2) || n2<=1e-8) return false;
     float3 n = geometricNormal*rsqrt(n2);
@@ -61,7 +61,9 @@ bool NativeEvaluateSnowSurface(float coverage,float3 stablePosition,
         }
     }
     snow.normal=NativeProceduralNormal(n,gradient,0.15);
-    snow.diffuseReflectance=saturate((0.88+0.035*variation)*max(linearTint,0.0));
+    // One native snow reflectance for every authored placement. The legacy
+    // tint argument is retained at the existing call boundary, not used as appearance.
+    snow.diffuseReflectance=saturate(0.88+0.035*variation).xxx;
     // Avoid sharper unresolved grain lobes. This is a conservative roughness
     // approximation, not a fitted granular scattering model.
     snow.roughness=clamp(0.80+0.04*variation+0.04*(1.0-snow.octaveWeights.z),0.045,1.0);

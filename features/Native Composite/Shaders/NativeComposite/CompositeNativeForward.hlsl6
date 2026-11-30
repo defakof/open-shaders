@@ -49,11 +49,6 @@ float3 DecodeWaterRadiance(float3 c,uint encoding)
     if(encoding==3u) return max(AP1TosRGB(c),0.0);
     return max(c,0.0);
 }
-float3 WaterTint(float3 c)
-{
-    c=pow(max(c,0.0),clamp(1.6+WaterSettings2.y,0.1,4.0));
-    return max(lerp(dot(c,float3(0.2126,0.7152,0.0722)).xxx,c,WaterSettings2.z),0.0);
-}
 float3 WaterReceiver(uint2 pixel,float depth)
 {
     float2 uv=(float2(pixel)+0.5)/float2(Size);
@@ -96,33 +91,40 @@ void ComposeWater(uint2 pixel)
     Scene[pixel]=Opaque.Load(int3(pixel,0));
     uint2 identity=WaterIdentity.Load(int3(pixel,0));
     if(identity.x==0 || identity.x>=WaterMaterialCount) return;
-    WaterMaterial material=WaterMaterials[identity.x];
     float4 surface=Radiance.Load(int3(pixel,0));
-    float4 parameters=Transmission.Load(int3(pixel,0));
-    if(!all(isfinite(surface)) || !all(isfinite(parameters))) return;
+    if(!isfinite(surface.y) || surface.y<=0.0 || surface.y>=1.0) return;
     float3 receiver=WaterReceiver(pixel,surface.y);
-    uint packed=uint(surface.x);
-    float2 oct=float2(packed&4095u,packed>>12u)/4095.0*2.0-1.0;
-    float3 n=float3(oct,1.0-abs(oct.x)-abs(oct.y));
-    if(n.z<0.0) n.xy=(1.0-abs(n.yx))*float2(n.x>=0.0?1.0:-1.0,n.y>=0.0?1.0:-1.0);
-    n=normalize(n);
+    if(!all(isfinite(receiver)) || dot(receiver,receiver)<=1e-8) return;
     float3 v=normalize(-receiver);
     uint waterTechnique=(identity.y>>11u)&15u;
     bool underwater=waterTechnique==8u;
-    bool refracts=(identity.y&8u)!=0u && waterTechnique!=9u;
     bool interior=(identity.y&32u)!=0u;
-    if(underwater) n=-n;
-    float fresnel=lerp(saturate(material.shallowFresnel.w),1.0,pow(1.0-saturate(dot(n,v)),5.0));
-    fresnel=saturate(lerp(WaterSettings.z,WaterSettings.w,fresnel));
-    float2 uv=saturate(parameters.xy);
-    uint2 q=min(uint2(uv*float2(Size)),Size-1u);
-    float depth=OpaqueDepth.Load(int3(q,0));
-    // Refraction cannot reveal an opaque surface in front of the water.
-    if(!isfinite(depth) || (ReverseDepth?depth>surface.y:depth<surface.y)) q=pixel;
-    float3 background=DecodeWaterRadiance(Opaque.Load(int3(q,0)).rgb,1u);
-    float opacity=saturate(parameters.z*WaterSettings2.x);
-    float3 tint=lerp(WaterTint(material.shallowFresnel.rgb),WaterTint(material.deepAlpha.rgb),saturate(parameters.w));
-    float3 reflection=WaterTint(material.reflectionAmount.rgb);
+    // Match the native DXR/SSR flat-water receiver. Waves are a later extension.
+    float3 n=float3(0.0,0.0,underwater?-1.0:1.0);
+    static const float WaterIOR=1.333;
+    static const float WaterF0=((WaterIOR-1.0)/(WaterIOR+1.0))*((WaterIOR-1.0)/(WaterIOR+1.0));
+    // Neutral extinction in Skyrim world units; half transmission per 512 units.
+    static const float WaterHalfTransmissionDistance=512.0;
+    float fresnel=WaterF0+(1.0-WaterF0)*pow(1.0-saturate(dot(n,v)),5.0);
+    float depth=OpaqueDepth.Load(int3(pixel,0));
+    bool validBottom=isfinite(depth) && depth>0.0 && depth<1.0 &&
+        (ReverseDepth?depth<=surface.y:depth>=surface.y);
+    float3 background=0.0;
+    float pathLength=0.0;
+    if(underwater){
+        // Camera-to-surface distance is the submerged segment.
+        background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
+        pathLength=length(receiver);
+    } else if(validBottom){
+        float3 bottom=WaterReceiver(pixel,depth);
+        if(all(isfinite(bottom))){
+            // The already lit opaque prefix provides actual visible bottom color.
+            background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
+            pathLength=length(bottom-receiver);
+        }
+    }
+    float3 diffuse=background*exp2(-min(pathLength/WaterHalfTransmissionDistance,32.0));
+    float3 reflection=0.0;
     float3 reflectedDirection=reflect(-v,n);
     if(EnvironmentEncoding!=0u)
         reflection=DecodeWaterRadiance(WaterEnvironment.SampleLevel(WaterSampler,reflectedDirection,0).rgb,EnvironmentEncoding);
@@ -132,19 +134,13 @@ void ComposeWater(uint2 pixel)
         float4 rt=WaterReflection.Load(int3(rp,0));
         if(rt.a>0.0 && all(isfinite(rt))) reflection=DecodeWaterRadiance(rt.rgb,ReflectionEncoding);
     }
-    reflection*=max(material.reflectionAmount.w*WaterSettings.y,0.0);
-    float3 diffuse=refracts?lerp(background,tint,opacity):tint;
-    float3 specular=WaterPointSpecular(receiver+PositionAdjust.xyz,n,v,material.parameters.x)*fresnel;
+    float3 specular=WaterPointSpecular(receiver+PositionAdjust.xyz,n,v,256.0)*fresnel;
     if(!interior && !underwater && SunDirection.w!=0.0){
-        float sun=pow(saturate(dot(reflectedDirection,normalize(SunDirection.xyz))),max(material.parameters.y,1.0));
-        specular+=max(SunRadiance.rgb,0.0)*sun*max(WaterSettings2.w,0.0)*(1.0-exp(-max(material.parameters.w,0.0)));
+        float sun=pow(saturate(dot(reflectedDirection,normalize(SunDirection.xyz))),256.0);
+        specular+=max(SunRadiance.rgb,0.0)*sun*fresnel;
     }
     float3 result=lerp(diffuse,reflection,fresnel)+specular;
-    if(underwater){
-        float fog=saturate(length(receiver)/max(material.fog.y,1e-3))*saturate(material.fog.z);
-        result=lerp(result,WaterTint(material.deepAlpha.rgb),fog);
-    }
-    result=pow(max(result*WaterSettings.x,0.0),1.0/1.6);
+    result=pow(max(result,0.0),1.0/1.6);
     Scene[pixel]=float4(clamp(result,0.0,65504.0),1.0);
 }
 

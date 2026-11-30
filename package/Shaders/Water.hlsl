@@ -1213,6 +1213,17 @@ PS_OUTPUT main(PS_INPUT input)
 	float2 screenPosition = FrameBuffer::DynamicResolutionParams1.xy * (FrameBuffer::DynamicResolutionParams2.xy * input.HPosition.xy);
 
 #		if defined(SIMPLE) || defined(UNDERWATER) || defined(LOD) || defined(SPECULAR)
+#			if defined(FULL_NATIVE_INPUT) && !defined(VR)
+    // Native flat-water foundation: publish visibility and material identity
+    // before sampling any legacy wave, refraction or depth-control textures.
+    if(NativeWaterMode==0x57415452u){
+        // Preserve the existing two-12-bit octahedral + FP32 depth ABI.
+        psout.Lighting=float4(float(2048u+2048u*4096u),input.HPosition.z,0.0,0.0);
+        psout.NativeWaterParameters=0.0;
+        psout.NativeWaterIdentity=uint2(NativeWaterMaterialIndex,NativeWaterDescriptor);
+        return psout;
+    }
+#			endif
 	float3 viewDirection = normalize(input.WPosition.xyz);
 
 	float distanceFactor = saturate(lerp(FrameBuffer::FrameParams.w, 1, (length(input.WPosition.xyz) - 8192) / (WaterParams.x - 8192)));
@@ -1295,47 +1306,7 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float3 normal = waterData.normal;
 
-#			if defined(FULL_NATIVE_INPUT) && !defined(VR)
-    // The native compositor owns all color. FXC publishes receiver evidence
-    // and the refraction projection, never reads background radiance.
-    if(NativeWaterMode==0x57415452u){
-        float2 uv=FrameBuffer::DynamicResolutionParams2.xy*input.HPosition.xy*VPOSOffset.xy+VPOSOffset.zw;
-#				if defined(REFRACTIONS) && !defined(LOD) && !(defined(SPECULAR) && NUM_SPECULAR_LIGHTS != 0)
-        float4 projected=mul(transpose(TextureProj[eyeIndex]),float4(
-            VarAmounts.w*SharedData::csUtilitySettings.waterRefractionAmount*depthControl.y*normal.xy+input.MPosition.xy,input.MPosition.z,1));
-        if(abs(projected.w)>1e-6){
-            float2 candidate=float2(projected.x,projected.w-projected.y)/projected.w;
-            candidate=clamp(candidate,0.5*VPOSOffset.xy,1.0-0.5*VPOSOffset.xy);
-#					if defined(DEPTH) && !defined(VERTEX_ALPHA_DEPTH)
-            float2 p=FrameBuffer::DynamicResolutionParams1.xy*(candidate/VPOSOffset.xy);
-            float z=GetScreenDepthWater(p);
-            float distance=length(float3((candidate*2-1)*z/ProjData.xy,z));
-            float3 direction=-viewDirection*distance;
-            float angle=dot(direction,ReflectPlane[eyeIndex].xyz);
-            if(abs(angle)>1e-6){
-                float plane=1-ReflectPlane[eyeIndex].w/angle;
-                if(plane>=0){
-                    uv=candidate;
-                    distanceMul=saturate(plane*float4(length(direction).xx,abs(angle).xx)/max(FogParam.z,1e-6));
-                }
-            }
-#					else
-            uv=candidate;
-#					endif
-        }
-#				endif
-        // Two 12-bit octahedral coordinates fit exactly into an FP32 integer.
-        // Depth remains FP32; do not quantize it at far-water distances.
-        float3 oct=normal/max(dot(abs(normal),float3(1,1,1)),1e-6);
-        float2 encoded=oct.xy;
-        if(oct.z<0.0) encoded=(1.0-abs(encoded.yx))*float2(encoded.x>=0.0?1.0:-1.0,encoded.y>=0.0?1.0:-1.0);
-        uint2 packed=uint2(round(saturate(encoded*0.5+0.5)*4095.0));
-        psout.Lighting=float4(float(packed.x+packed.y*4096u),input.HPosition.z,0.0,0.0);
-        psout.NativeWaterParameters=float4(uv,distanceMul.x,distanceMul.y);
-        psout.NativeWaterIdentity=uint2(NativeWaterMaterialIndex,NativeWaterDescriptor);
-        return psout;
-    }
-#			endif
+
 
 #			if defined(SKYLIGHTING)
 	sh2 specularLobe = SphericalHarmonics::FauxSpecularLobe(normal, -viewDirection, 0.0);
