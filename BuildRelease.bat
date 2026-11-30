@@ -19,7 +19,9 @@ if "%preset%" == "ALL" echo TIP: use 'BuildDevFast.bat' for fast warm iteration 
 
 rem Ninja presets need cl.exe on PATH; bootstrap the VS x64 environment via
 rem vswhere. Prefix-matches any Dev-Fast* preset, not just the literal name.
+if /I "%configpreset%" == "Vol2-Tracy" goto :checkvsenv
 if NOT "%configpreset:~0,8%" == "Dev-Fast" goto :skipvsenv
+:checkvsenv
 where cl >nul 2>&1
 if NOT ERRORLEVEL 1 goto :skipvsenv
 echo Locating Visual Studio for the Ninja toolchain...
@@ -45,6 +47,13 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 :skipvsenv
+
+rem Use the VS-bundled tools when they are not already on PATH.
+if /I NOT "%configpreset%" == "Vol2-Tracy" goto :buildtoolsready
+if defined VSINSTALL set "PATH=%PATH%;%VSINSTALL%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%VSINSTALL%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+where cmake >nul 2>&1 || (echo ERROR: CMake not found & exit /b 1)
+where ninja >nul 2>&1 || (echo ERROR: Ninja not found & exit /b 1)
+:buildtoolsready
 
 rem Parallelize across projects too (MSBuild /m); Ninja is parallel by default.
 if not defined CMAKE_BUILD_PARALLEL_LEVEL set "CMAKE_BUILD_PARALLEL_LEVEL=%NUMBER_OF_PROCESSORS%"

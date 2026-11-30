@@ -163,6 +163,29 @@
             "inherits": "skyrim-ninja"
         },
         {
+            "name": "Vol2-Tracy",
+            "description": "Optimized native-rendering iteration: Ninja, Tracy, incremental AIO staging, no archives or LTO.",
+            "inherits": "skyrim-ninja",
+            "cacheVariables": {
+                "ENABLE_SKYRIM_AE": "ON",
+                "ENABLE_SKYRIM_SE": "ON",
+                "ENABLE_SKYRIM_VR": "ON",
+                "AUTO_PLUGIN_DEPLOYMENT": "OFF",
+                "ZIP_TO_DIST": "OFF",
+                "AIO_ZIP_TO_DIST": "OFF",
+                "AIO_STAGE_ONLY": "ON",
+                "AIO_INCLUDE_NON_AUTOUPLOAD": "ON",
+                "BUILD_SHADER_TESTS": "OFF",
+                "TRACY_SUPPORT": "ON",
+                "VCPKG_APPLOCAL_DEPS": "OFF",
+                "COMMONLIB_PREBUILT_MULTICONFIG": "ON",
+                "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "OFF",
+                "CMAKE_CXX_SCAN_FOR_MODULES": "OFF",
+                "SC_COMPILE_PDB": "ON",
+                "CMAKE_CXX_FLAGS_RELEASE": "/O2 /Ob3 /DNDEBUG"
+            }
+        },
+        {
             "name": "PR",
             "description": "CI builds for pull requests: mild optimization (/O2, no LTO), no compile-time debug info (public-symbols PDB only). Roughly halves CI build time vs the LTCG shipping path.",
             "inherits": "ALL",
@@ -238,6 +261,12 @@
         }
     ],
     "buildPresets": [
+        {
+            "name": "Vol2-Tracy",
+            "description": "Build optimized Tracy DLL and incremental AIO staging tree without packaging.",
+            "configurePreset": "Vol2-Tracy",
+            "targets": ["CommunityShaders", "AIO"]
+        },
         {
             "name": "Dev",
             "description": "Default build preset for developers, generate an AIO folder thats ready to copy",

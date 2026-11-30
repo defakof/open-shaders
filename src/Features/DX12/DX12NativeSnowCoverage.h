@@ -33,10 +33,10 @@ namespace DX12Native
 	using SnowCoverageCatalog=std::unordered_multimap<uint64_t,std::shared_ptr<const BakedSnowCoverage>>;
 	inline std::shared_ptr<const BakedSnowCoverage> FindBakedSnow(const SnowCoverageCatalog& catalog,const DX12::Shape& shape)
 	{
-		const auto [first,last]=catalog.equal_range(shape.identity);
-		if(first==last) return {};
+		const auto [first,rangeEnd]=catalog.equal_range(shape.identity);
+		if(first==rangeEnd) return {};
 		const auto signature=SnowSignature(shape);
-		for(auto it=first;it!=last;++it)
+		for(auto it=first;it!=rangeEnd;++it)
 			if(it->second->signature==signature) return it->second;
 		return {};
 	}
@@ -60,8 +60,8 @@ namespace DX12Native
 		{
 			if(!scope || !value || !value->identity || value->words.size()<2u || value->words[0]!=0u) return;
 			auto& catalog=scopes[scope];
-			const auto [first,last]=catalog.equal_range(value->identity);
-			for(auto it=first;it!=last;++it) if(it->second->signature==value->signature) return;
+			const auto [first,rangeEnd]=catalog.equal_range(value->identity);
+			for(auto it=first;it!=rangeEnd;++it) if(it->second->signature==value->signature) return;
 			catalog.emplace(value->identity,std::move(value));
 			++revision;
 		}

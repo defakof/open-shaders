@@ -70,6 +70,7 @@ option(
     "Zip the base mod and addons to a AIO 7z file in dist."
     ON
 )
+option(AIO_STAGE_ONLY "Prepare incremental AIO folder without archives or live deployment" OFF)
 option(TRACY_SUPPORT "Enable support for tracy profiler" OFF)
 option(
     NVPERF_SUPPORT
@@ -876,10 +877,10 @@ if(SKIP_RUNTIME_DOWNLOADS)
         ${STREAMLINE_RUNTIME_PAYLOAD_MISSING}
         ${STREAMLINE_RUNTIME_DX12_PAYLOAD_MISSING}
     )
-    if(_runtime_payload_missing AND AIO_ZIP_TO_DIST)
+    if(_runtime_payload_missing AND (AIO_ZIP_TO_DIST OR AIO_STAGE_ONLY))
         message(
             FATAL_ERROR
-            "SKIP_RUNTIME_DOWNLOADS is ON and the FidelityFX and Streamline runtime DLLs are not on disk, but AIO_ZIP_TO_DIST archives the shader tree without them. Reconfigure with -DSKIP_RUNTIME_DOWNLOADS=OFF to fetch them, or turn off AIO_ZIP_TO_DIST."
+            "SKIP_RUNTIME_DOWNLOADS is ON and the FidelityFX and Streamline runtime DLLs are not on disk, but AIO staging or packaging requires them. Reconfigure with -DSKIP_RUNTIME_DOWNLOADS=OFF to fetch them, or disable AIO staging and packaging."
         )
     endif()
     if(_runtime_payload_missing)
@@ -930,7 +931,7 @@ endif()
 # # Automatic AIO preparation (incremental copy system)
 # #######################################################################################################################
 
-if(AUTO_PLUGIN_DEPLOYMENT OR AIO_ZIP_TO_DIST)
+if(AUTO_PLUGIN_DEPLOYMENT OR AIO_ZIP_TO_DIST OR AIO_STAGE_ONLY)
     message("Preparing AIO package in ${AIO_DIR}")
 
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/CopyIfDifferent.cmake)
@@ -943,13 +944,13 @@ if(AUTO_PLUGIN_DEPLOYMENT OR AIO_ZIP_TO_DIST)
     # (Permission denied on Windows when one process has it open for write).
     file(
         GLOB_RECURSE _AIO_PACKAGE_FILES
-        LIST_DIRECTORIES FALSE
+        LIST_DIRECTORIES FALSE CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/package/*"
     )
     list(FILTER _AIO_PACKAGE_FILES EXCLUDE REGEX "/Tests/")
     list(FILTER _AIO_PACKAGE_FILES EXCLUDE REGEX "/Shaders/")
     foreach(_fpath IN LISTS AIO_LOCAL_FEATURE_PATHS)
-        file(GLOB_RECURSE _tmp LIST_DIRECTORIES FALSE "${_fpath}/*")
+        file(GLOB_RECURSE _tmp LIST_DIRECTORIES FALSE CONFIGURE_DEPENDS "${_fpath}/*")
         list(FILTER _tmp EXCLUDE REGEX "/Shaders/")
         list(APPEND _AIO_PACKAGE_FILES ${_tmp})
     endforeach()
@@ -1423,7 +1424,7 @@ if(AUTO_PLUGIN_DEPLOYMENT)
 endif()
 
 # A shipping DX12 archive must not silently omit native shader bytecode.
-if(AIO_ZIP_TO_DIST AND NOT NATIVE_SHADOW_DXC)
+if((AIO_ZIP_TO_DIST OR AIO_STAGE_ONLY) AND NOT NATIVE_SHADOW_DXC)
     message(
         FATAL_ERROR
         "Native DX12 AIO packaging requires dxc.exe (SM6.5 .dxil shader output)"
