@@ -31,8 +31,9 @@ namespace DX12Native
 	};
 	static std::vector<uint32_t> BuildHistoryDrawRemap(const NativePBR::RawInputFrame* now, const NativePBR::RawInputFrame* old)
 	{
-		if(!now || !old || !now->evidence->winnerCertified || !old->evidence->winnerCertified)
+		if(!now || !old || !now->evidence || !old->evidence || !now->evidence->winnerCertified || !old->evidence->winnerCertified)
 			return {0u,0u};
+		ZoneScopedN("NativeTemporal::DrawRemap");
 		const auto nc=uint32_t(now->drawRecords.size()), oc=uint32_t(old->drawRecords.size());
 		if(uint64_t(nc)+oc+2u>UINT32_MAX/4u) return {0u,0u};
 		std::vector<uint32_t> result(size_t(nc)+oc+2u,0u);
@@ -68,6 +69,9 @@ namespace DX12Native
 		if (now == old) return { 1u };
 		const auto& current = now->inputs->geometry;
 		const auto& previous = old->inputs->geometry;
+		ZoneScopedN("NativeTemporal::GeometryRemap");
+		// Material-only republication preserves immutable geometry order.
+		if (current == previous) return { 1u };
 		std::vector<uint32_t> result(current.size()+1u, UINT32_MAX);
 		result[0] = 0u;
 		std::unordered_map<uint64_t,uint32_t> oldRows;
@@ -158,7 +162,7 @@ namespace DX12Native
 		}
 		auto* device = backend.d3d12Device.get();
 		const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "NativeComposite" / "FullNativeReconstructionV2.dxil", 16 * VideoMemoryBudget::kMiB);
-		CD3DX12_DESCRIPTOR_RANGE depthRanges[9];
+		CD3DX12_DESCRIPTOR_RANGE depthRanges[11];
 		depthRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0);
 		depthRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, 1);
 		depthRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 9, 0, 2);
@@ -168,11 +172,14 @@ namespace DX12Native
 		depthRanges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 20, 0, 6);
 		depthRanges[7].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 21, 0, 7);
 		depthRanges[8].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 22, 0, 8);
+		// Visibility evidence uses the existing table: no extra root DWORDs.
+		depthRanges[9].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 23, 0, 9);
+		depthRanges[10].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 24, 0, 10);
 		CD3DX12_ROOT_PARAMETER parameters[21];
 		parameters[0].InitAsShaderResourceView(0);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
-		parameters[3].InitAsDescriptorTable(9, depthRanges);
+		parameters[3].InitAsDescriptorTable(11, depthRanges);
 		parameters[4].InitAsUnorderedAccessView(0);
 		parameters[5].InitAsConstants(23, 0);
 		parameters[6].InitAsShaderResourceView(4);
@@ -280,6 +287,17 @@ namespace DX12Native
 				history&&history->material&&history->material->scene==material->scene,
 				history&&history->material&&history->material->rasterMaterialRevision==material->rasterMaterialRevision,
 				history&&stamp.CanReuse(history->historyIdentity),stamp.reset);
+		if (gates & DiagnosticGates::TraceMask) {
+			logger::info("[NativeTemporal] frame={} predecessor={} extentMatch={} qualityMatch={} scopeMatch={} consecutive={} motionOrStationary={} jitterValid={} gateMatch={} producerSignal={} environmentMatch={}",
+				material->frame, history?history->frame:UINT32_MAX, history&&history->width==material->width&&history->height==material->height,
+				history&&history->quality==quality, history&&history->historyIdentity.scope==stamp.scope,
+				history&&stamp.frame-history->historyIdentity.frame==1u&&stamp.pluginFrame-history->historyIdentity.pluginFrame==1u,
+				history&&history->material&&(material->raster->motionValid||sameCamera(history->material->raster->camera,material->raster->camera)),
+				history&&history->material&&material->raster->jitter.valid&&history->material->raster->jitter.valid,
+				(gates&DiagnosticGates::DefaultMask)==(oldGates&DiagnosticGates::DefaultMask),
+				history&&history->readyFence&&ValidProducerSignal(history->readyValue,history->readyFence->GetCompletedValue()),
+				history&&stamp.SameEnvironmentContent(history->historyIdentity));
+		}
 		if (!historyValid && !compare) history.reset();
 
 		std::shared_ptr<FullNativeReconstructionFrame>* selected = nullptr;
@@ -333,7 +351,7 @@ namespace DX12Native
 				replacement->environmentRadiance = Eval::Buffer(device, radianceBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->historySignals = Eval::Buffer(device, historyBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->allocationBytes = sampleAllocation + maskAllocation + radianceAllocation + historyAllocation;
-				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 9,
+				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 11,
 					D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(replacement->depthDescriptors.put())));
 				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
@@ -400,22 +418,36 @@ namespace DX12Native
 			auto motionView = depthView;
 			motionView.Format = motion ? motion->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT;
 			device->CreateShaderResourceView(motion, &motionView, { cpu.ptr + SIZE_T(3) * increment });
-			const auto remap = BuildHistoryGeometryRemap(slot->material->scene.get(), previous ? previous->material->scene.get() : nullptr);
-			slot->historyGeometryRemap = Eval::Table(device,remap);
+			// No temporal reads in Raw or on a rejected predecessor; bind null SRVs
+			// rather than allocate two upload resources on every such frame.
+			const auto remap = historyValid ? BuildHistoryGeometryRemap(slot->material->scene.get(), previous->material->scene.get()) : std::vector<uint32_t>{};
+			slot->historyGeometryRemap=nullptr;
+			if (!remap.empty()) slot->historyGeometryRemap=Eval::Table(device,remap);
 			D3D12_SHADER_RESOURCE_VIEW_DESC remapView{};
 			remapView.Format = DXGI_FORMAT_R32_TYPELESS;
 			remapView.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 			remapView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			remapView.Buffer.NumElements = static_cast<UINT>(remap.size());
+			remapView.Buffer.NumElements = static_cast<UINT>(std::max<size_t>(1u, remap.size()));
 			remapView.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 			device->CreateShaderResourceView(slot->historyGeometryRemap.get(), &remapView, { cpu.ptr + SIZE_T(6) * increment });
 			const auto oldEvidence=previous ? previous->rasterEvidence : nullptr;
 			auto* oldIdentity=oldEvidence ? oldEvidence->planes[0]->resource.get() : nullptr;
 			device->CreateShaderResourceView(oldIdentity,&integerView,{cpu.ptr+SIZE_T(7)*increment});
-			const auto drawRemap=BuildHistoryDrawRemap(evidence.get(),oldEvidence.get());
-			slot->historyDrawRemap=Eval::Table(device,drawRemap);
-			remapView.Buffer.NumElements=static_cast<UINT>(drawRemap.size());
+			const auto drawRemap=historyValid ? BuildHistoryDrawRemap(evidence.get(),oldEvidence.get()) : std::vector<uint32_t>{};
+			slot->historyDrawRemap=nullptr;
+			if (!drawRemap.empty()) slot->historyDrawRemap=Eval::Table(device,drawRemap);
+			remapView.Buffer.NumElements=static_cast<UINT>(std::max<size_t>(2u, drawRemap.size()));
 			device->CreateShaderResourceView(slot->historyDrawRemap.get(),&remapView,{cpu.ptr+SIZE_T(8)*increment});
+			const auto visibility = [&](const DirectLightingFrame* frame) -> ID3D12Resource* {
+				return frame && frame->visibility && frame->width == slot->width && frame->height == slot->height &&
+					frame->visibilityRowPitch == slot->width * sizeof(uint32_t) ? frame->visibility.get() : nullptr;
+			};
+			auto* currentVisibility=historyValid ? visibility(slot->direct.get()) : nullptr;
+			auto* previousVisibility=historyValid ? visibility(previous->direct.get()) : nullptr;
+			const bool visibilityPair=currentVisibility && previousVisibility;
+			remapView.Buffer.NumElements=visibilityPair ? slot->width*slot->height : 1u;
+			device->CreateShaderResourceView(visibilityPair?currentVisibility:nullptr,&remapView,{cpu.ptr+SIZE_T(9)*increment});
+			device->CreateShaderResourceView(visibilityPair?previousVisibility:nullptr,&remapView,{cpu.ptr+SIZE_T(10)*increment});
 			const auto jitterDelta = previous ? HistoryJitterDelta(slot->material->raster->jitter, previous->material->raster->jitter) : PixelJitter{};
 			ID3D12DescriptorHeap* heaps[]{ slot->depthDescriptors.get() };
 			cmd->SetDescriptorHeaps(1, heaps);
@@ -444,6 +476,13 @@ namespace DX12Native
 			cmd->SetComputeRoot32BitConstants(18,4,specializedConstants,0);
 			cmd->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():address);
 			cmd->SetComputeRootShaderResourceView(20,previous&&oldMaterial->HasAuthoredEnvironment()?oldMaterial->authoredEnvironment->GetGPUVirtualAddress():address);
+			// These are change indicators, not whole-frame history invalidation.
+			const bool environmentChanged=historyValid && !stamp.SameEnvironmentContent(previous->historyIdentity);
+			const bool geometryChanged=historyValid && (stamp.geometryRevision!=previous->historyIdentity.geometryRevision ||
+				bool(slot->material->scene)!=bool(previous->material->scene) ||
+				(slot->direct && previous->direct && (slot->direct->staticVisibilityAvailable!=previous->direct->staticVisibilityAvailable ||
+					slot->direct->dynamicVisibilityAvailable!=previous->direct->dynamicVisibilityAvailable)));
+			const uint32_t historyChangeFlags=(environmentChanged?1u:0u)|(geometryChanged?2u:0u)|(visibilityPair?4u:0u);
 			const uint32_t constants[]{ slot->width, slot->height, slot->material->rowPitch,
 				slot->direct ? slot->direct->rowPitch : 0u, slot->indirect ? slot->indirect->rowPitch : 0u, available,
 				previous ? previous->material->rowPitch : 0u, historyValid ? 1u : 0u,
@@ -451,8 +490,8 @@ namespace DX12Native
 				(evidence && evidence->AllowsRasterEvaluation()) ? 1u : 0u, slot->completeLightingCoverage ? 1u : 0u,
 				slot->direct ? DirectLightingFrame::available : 0u, slot->indirect ? slot->indirect->available : 0u, quality, slot->frame,
 				motion ? 1u : 0u, std::bit_cast<uint32_t>(jitterDelta.x), std::bit_cast<uint32_t>(jitterDelta.y),
-				historyValid && previous && stamp.CanReuseIndirect(previous->historyIdentity) ? 1u : 0u,
-				historyValid && previous && stamp.SameEnvironmentContent(previous->historyIdentity) ? 1u : 0u, gates | (compare ? (1u << 19) : 0u) };
+				historyValid && slot->indirect && previous->indirect ? 1u : 0u,
+				historyChangeFlags, gates | (compare ? (1u << 19) : 0u) };
 			cmd->SetComputeRoot32BitConstants(5, 23, constants, 0);
 			const D3D12_RESOURCE_BARRIER begin[]{
 				CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),

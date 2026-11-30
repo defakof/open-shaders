@@ -32,6 +32,8 @@ Texture2D<float4> RasterParticipation : register(t13);
 ByteAddressBuffer HistoryGeometryRemap : register(t20);
 Texture2D<uint4> HistoryRasterIdentity : register(t21);
 ByteAddressBuffer HistoryDrawRemap : register(t22);
+ByteAddressBuffer CurrentDirectVisibility : register(t23);
+ByteAddressBuffer HistoryDirectVisibility : register(t24);
 RWByteAddressBuffer OwnershipMask : register(u1);
 RWByteAddressBuffer Reconstructed : register(u0);
 RWByteAddressBuffer EnvironmentRadiance : register(u2);
@@ -61,7 +63,7 @@ cbuffer ReconstructionConstants : register(b0)
     float JitterDeltaX;
     float JitterDeltaY;
     uint HasIndirectHistory;
-    uint SameEnvironmentRevision;
+    uint HistoryChangeFlags;
     uint DiagnosticGates;
 };
 
@@ -300,13 +302,27 @@ bool HistorySurfaceMatches(uint2 p, float4 base, float4 normal, float depth, out
         all(abs(base.rgb - oldBase.rgb) <= 0.02);
 }
 
-float3 AccumulateStationary(float3 current, uint valid, uint offset, float3 low, float3 high)
+// Existing aggregate evidence can prove a local change, not prove that all
+// individual light paths remain unchanged. Never read unsampled sparse pixels.
+bool DirectVisibilityChanged(uint2 p, uint2 oldPixel)
+{
+    if ((HistoryChangeFlags & 4u) == 0u || !NativeIsSampled(p, Size, QualityMode, FrameIndex) ||
+        !NativeIsSampled(oldPixel, Size, QualityMode, FrameIndex - 1u)) return false;
+    uint now = CurrentDirectVisibility.Load((p.y * Size.x + p.x) * 4u);
+    uint old = HistoryDirectVisibility.Load((oldPixel.y * Size.x + oldPixel.x) * 4u);
+    return now != 0u && old != 0u && now != old;
+}
+
+float3 AccumulateStationary(float3 current, uint valid, uint offset, float3 low, float3 high, bool changed)
 {
     if (valid == 0u) return current;
     float4 previous = Unpack(History.Load2(offset));
     if (!all(isfinite(previous)) || previous.a != float(valid)) return current;
     // Limit reuse on lighting changes rather than carrying stale highlights.
     float3 bound = max(abs(current) * 0.25, 0.002);
+    // Changed input publications require agreement with the fresh local
+    // signal even when neighborhood clamping is enabled.
+    if (changed && any(abs(previous.rgb - current) > bound)) return current;
     if (ShadowClampHistory(QualityMode)) previous.rgb = clamp(previous.rgb, low, high);
     else if (any(abs(previous.rgb - current) > bound)) return current;
     return lerp(previous.rgb, current, rcp(float(ShadowTemporalFrames(QualityMode))));
@@ -383,34 +399,36 @@ void main(uint3 id : SV_DispatchThreadID)
     uint2 oldPixel;
     if (HistorySurfaceMatches(id.xy, base, normal, depth, oldPixel)) {
         const uint oldOffset = (oldPixel.y * Size.x + oldPixel.x) * NativeHistoryStride;
+        const bool geometryChanged = (HistoryChangeFlags & 2u) != 0u;
+        const bool environmentChanged = (HistoryChangeFlags & 1u) != 0u;
+        const bool directVisibilityChanged = DirectVisibilityChanged(id.xy, oldPixel);
         #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         if(SpecializedMatches(id.xy,oldPixel,true,ContributionDirectDiffuse))
 #endif
-        directDiffuse = AccumulateStationary(directDiffuse, dd ? ContributionDirectDiffuse : 0u, oldOffset, ddLow, ddHigh);
+        if (!directVisibilityChanged) directDiffuse = AccumulateStationary(directDiffuse, dd ? ContributionDirectDiffuse : 0u, oldOffset, ddLow, ddHigh, geometryChanged);
         #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         if(SpecializedMatches(id.xy,oldPixel,true,ContributionDirectSpecular))
 #endif
-        directSpecular = AccumulateStationary(directSpecular, ds ? ContributionDirectSpecular : 0u, oldOffset + 8u, dsLow, dsHigh);
+        if (!directVisibilityChanged) directSpecular = AccumulateStationary(directSpecular, ds ? ContributionDirectSpecular : 0u, oldOffset + 8u, dsLow, dsHigh, geometryChanged);
         #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         if(SpecializedMatches(id.xy,oldPixel,true,ContributionTransmission))
 #endif
-        directTransmission = AccumulateStationary(directTransmission, dt ? ContributionTransmission : 0u, oldOffset + 16u, dtLow, dtHigh);
-        // A new source generation can change all three signals (including
-        // disappearance of the independently acquired sky). Reject old
-        // indirect samples; direct history remains independently eligible.
-        if (HasIndirectHistory != 0u && SameEnvironmentRevision != 0u) {
+        if (!directVisibilityChanged) directTransmission = AccumulateStationary(directTransmission, dt ? ContributionTransmission : 0u, oldOffset + 16u, dtLow, dtHigh, geometryChanged);
+        // Environment changes are not scene resets. Current validity and
+        // local radiance agreement determine each contribution independently.
+        if (HasIndirectHistory != 0u) {
             #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         if(SpecializedMatches(id.xy,oldPixel,true,ContributionIndirectDiffuse))
 #endif
-        indirectDiffuse = AccumulateStationary(indirectDiffuse, idiff ? ContributionIndirectDiffuse : 0u, oldOffset + 24u, idLow, idHigh);
+        indirectDiffuse = AccumulateStationary(indirectDiffuse, idiff ? ContributionIndirectDiffuse : 0u, oldOffset + 24u, idLow, idHigh, environmentChanged || geometryChanged);
             #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         if(SpecializedMatches(id.xy,oldPixel,true,ContributionIndirectSpecular))
 #endif
-        indirectSpecular = AccumulateStationary(indirectSpecular, ispec ? ContributionIndirectSpecular : 0u, oldOffset + 32u, isLow, isHigh);
+        indirectSpecular = AccumulateStationary(indirectSpecular, ispec ? ContributionIndirectSpecular : 0u, oldOffset + 32u, isLow, isHigh, environmentChanged || geometryChanged);
             #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         if(SpecializedMatches(id.xy,oldPixel,true,ContributionTransmission))
 #endif
-        indirectTransmission = AccumulateStationary(indirectTransmission, it ? ContributionTransmission : 0u, oldOffset + 40u, itLow, itHigh);
+        indirectTransmission = AccumulateStationary(indirectTransmission, it ? ContributionTransmission : 0u, oldOffset + 40u, itLow, itHigh, environmentChanged || geometryChanged);
         }
     }
     // Final color consumes these six current output signals even without temporal history.
