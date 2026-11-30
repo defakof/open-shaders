@@ -29,11 +29,12 @@ public:
 	void ClearShaderCache();
 
 private:
-	struct alignas(16) CompositeData
+	struct CompositeData
 	{
 		uint32_t sceneLinear;
 		uint32_t padding[3]{};
 	};
+	static_assert(sizeof(CompositeData) == 16);
 
 	bool PrepareResources(ID3D11UnorderedAccessView* a_output, bool native);
 
