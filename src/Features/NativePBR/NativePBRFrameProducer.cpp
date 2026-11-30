@@ -147,10 +147,10 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 					position.x=(minX+float(x)+0.5f)*cellSize;
 					position.y=(minY+float(y)+0.5f)*cellSize;
 					if(auto* cell=globals::game::tes->GetCell(position)) {
-						const float height=cell->GetExteriorWaterHeight();
+						const float waterHeight=cell->GetExteriorWaterHeight();
 						auto& row=wetness.waterCells[y*5u+x];
-						if(height<=-RE::NI_INFINITY) row[1]=2.0f;
-						else if(std::isfinite(height)) row={height,1.0f,0.0f,0.0f};
+						if(waterHeight<=-RE::NI_INFINITY) row[1]=2.0f;
+						else if(std::isfinite(waterHeight)) row={waterHeight,1.0f,0.0f,0.0f};
 					}
 				}
 			}
