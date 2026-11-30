@@ -47,7 +47,7 @@ float3 NativeAuthoredEnvironmentColor(float3 encoded,uint policy)
     uint code=(policy>>8u)&65535u;
     if(code!=0u) {
         float saturation=float(code-1u)/65534.0;
-        float luminance=dot(linear,float3(0.2126,0.7152,0.0722));
+        float luminance=dot(linear,float3(0.2125,0.7154,0.0721));
         linear=lerp(luminance.xxx,linear,saturation);
     }
     return linear;
