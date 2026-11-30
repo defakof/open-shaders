@@ -38,6 +38,20 @@ float3 SrgbToLinear(float3 v)
     v = max(v,0);
     return lerp(v/12.92, pow((v+0.055)/1.055,2.4), v>0.04045);
 }
+// Material policy bits 8..23 carry the immutable native conversion saturation
+// snapshot. Zero is the backwards-compatible identity conversion; otherwise
+// decode the UNORM16-minus-one value. No raster color or DX11 CB is consumed.
+float3 NativeAuthoredEnvironmentColor(float3 encoded,uint policy)
+{
+    float3 linear=pow(abs(encoded),1.6);
+    uint code=(policy>>8u)&65535u;
+    if(code!=0u) {
+        float saturation=float(code-1u)/65534.0;
+        float luminance=dot(linear,float3(0.2126,0.7152,0.0722));
+        linear=lerp(luminance.xxx,linear,saturation);
+    }
+    return linear;
+}
 #if defined(NATIVE_MATERIAL_PROJECTION)
 #include "NativeProjection.hlsli"
 #endif
@@ -515,7 +529,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 if(vf) convertedF0=saturate(convertedF0*raw.fresnelControls.y);
                 convertedRoughness=1.0-saturate(legacyPacked.g);
             } else if(cubeReady) {
-                float3 decoded=pow(abs(positiveX.rgb),1.6);
+                float3 decoded=NativeAuthoredEnvironmentColor(positiveX.rgb,materialPolicy);
                 convertedF0=marker?decoded:(vf?saturate(decoded*3.14159265*raw.fresnelScalars.z):1.0.xxx);
                 convertedRoughness=marker?saturate(positiveX.a):(vf?roughness:0.125);
             }
@@ -545,7 +559,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             if(directionReady) {
                 float3 direction=reflect(-normalize(viewWorld),normalize(reflectionNormal));
                 float4 authored=NativeAuthoredCubeDirection(cube,direction,mipBias,cubeWidth,cubeLevels);
-                float3 coefficient=pow(abs(authored.rgb),1.6)*strength;
+                float3 coefficient=NativeAuthoredEnvironmentColor(authored.rgb,materialPolicy)*strength;
                 if(all(isfinite(coefficient)) && all(coefficient<=65504.0))
                     result.authoredEnvironment=float4(coefficient,1.0);
                 else result.authoredEnvironment.a=-1.0;
