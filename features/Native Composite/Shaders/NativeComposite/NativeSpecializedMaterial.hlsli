@@ -12,7 +12,7 @@ static const uint SpecializedCoat=1u<<0u, SpecializedColoredCoat=1u<<1u,
     SpecializedFuzz=1u<<8u, SpecializedAnisotropy=1u<<9u, SpecializedTangent=1u<<10u,
     SpecializedGlint=1u<<11u, SpecializedEyeNormal=1u<<12u,
     SpecializedTransmission=1u<<13u, SpecializedSpecularControls=1u<<14u;
-static const uint SpecializedFoliageFlag=1u, SpecializedNegativeHandednessFlag=2u;
+static const uint SpecializedFoliageFlag=1u, SpecializedNegativeHandednessFlag=2u, SpecializedInterlayerRefractionFlag=4u;
 
 struct NativeSpecializedDirectory { uint ordinal; uint present; uint valid; };
 struct NativeSpecializedPayload {
@@ -152,6 +152,15 @@ void NativeSpecializedSetColoredCoat(inout NativeSpecializedEvaluation e,float3 
     e.payload.coatColorStrength.x=NativeSpecializedPackHalf2(color.xy);
     e.payload.coatColorStrength.y=(e.payload.coatColorStrength.y&0xffff0000u)|NativeSpecializedPackHalf2(float2(color.z,0.0));
     e.valid|=SpecializedColoredCoat;
+}
+// Partial refraction evidence: do not certify unprovided physical depth/thickness.
+void NativeSpecializedSetInterlayerRefraction(inout NativeSpecializedEvaluation e,float eta)
+{
+    NativeSpecializedMarkPresent(e,SpecializedInterlayer);
+    e.payload.flags&=~SpecializedInterlayerRefractionFlag;
+    if(!isfinite(eta)||eta<=0.0||eta>1.0||rcp(eta)>65504.0) return;
+    e.payload.interlayer.x=NativeSpecializedPackHalf2(float2(rcp(eta),0.0));
+    e.payload.flags|=SpecializedInterlayerRefractionFlag;
 }
 void NativeSpecializedSetInterlayer(inout NativeSpecializedEvaluation e,float ior,float depth,float displacement,float opticalThickness)
 {

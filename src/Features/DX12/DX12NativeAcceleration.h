@@ -174,6 +174,17 @@ namespace DX12Native
 			return &entry;
 		}
 
+		// Render-thread snapshot of authoritative geometry-owned material sources.
+		// GPU jobs receive immutable source values, never live engine pointers.
+		std::vector<std::shared_ptr<const DX12::PreparedMaterialSource>> GeometryMaterialSources() const
+		{
+			std::vector<std::shared_ptr<const DX12::PreparedMaterialSource>> sources;
+			sources.reserve(geometryMaterials.size());
+			for (const auto& [_, binding] : geometryMaterials)
+				if (binding.snapshot) sources.push_back(binding.snapshot);
+			return sources;
+		}
+
 		// Only engine scope/session transitions release source ownership.
 		// Acceleration Reset(), BLAS/TLAS rebuilds and GPU residency do not.
 		void ReleaseGeometryMaterials() { geometryMaterials.clear(); }

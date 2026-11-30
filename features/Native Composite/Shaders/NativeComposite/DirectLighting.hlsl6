@@ -36,6 +36,9 @@ ByteAddressBuffer SpecializedPool : register(t522);
 cbuffer SpecializedLightingInputs : register(b1) { uint SpecializedCapacity; uint SpecializedEnabled; };
 #endif
 RaytracingAccelerationStructure CharacterScene : register(t520);
+ByteAddressBuffer TerrainShadowRows : register(t523);
+StructuredBuffer<Binding> TerrainShadowBindings : register(t524);
+StructuredBuffer<MaterialRecord> TerrainShadowRecords : register(t525);
 
 cbuffer DirectInputs : register(b0)
 {
@@ -56,6 +59,7 @@ cbuffer DirectInputs : register(b0)
     uint QualityMode;
     uint FrameIndex;
     uint StaticVisibilityEnabled;
+    uint TerrainSourceCount,TerrainBindingCount,TerrainRecordCount;
 };
 
 float4 UnpackHalf4(uint2 value)
@@ -160,6 +164,67 @@ bool Reconstruct(uint2 pixel, out float3 world, out float3 cameraWorld)
 }
 
 #include "NativeHeightVisibility.hlsli"
+#include "NativeTerrainDisplacement.hlsli"
+
+bool NativePrepareTerrainShadow(NativeParallaxShadowSample shadow,uint offset,out NativeTerrainField field,out float weights[8],out float4 variation,out float tapWeight,out float reference)
+{
+    field=NativeEmptyTerrainField();
+    [unroll] for(uint i=0;i<8u;++i) weights[i]=0.0;
+    variation=0.0; tapWeight=0.0; reference=0.0;
+    if((shadow.textureAndMode&NativeTerrainShadowTag)==0u || (ParallaxShadows&2u)==0u ||
+       !all(isfinite(shadow.uv)) || !isfinite(shadow.height)) return false;
+    uint row=shadow.textureAndMode&0x00ffffffu;
+    uint policy=(shadow.textureAndMode>>24u)&5u;
+    if(row>=TerrainSourceCount || TerrainShadowRows.Load(row*48u+32u)!=6u) return false;
+#ifdef NATIVE_SPECIALIZED_V2_RUNTIME
+    uint terrainOffset=MaterialPitch*Size.y+offset;
+#else
+    uint terrainOffset=2u*MaterialPitch*Size.y+offset;
+#endif
+    uint4 packed=MaterialLobes.Load4(terrainOffset);
+    float4 w0=UnpackHalf4(packed.xy),w1=UnpackHalf4(packed.zw);
+    uint4 extra=MaterialLobes.Load4(terrainOffset+16u);
+    variation=UnpackHalf4(extra.xy);
+    tapWeight=asfloat(extra.z);
+    if(!all(isfinite(w0))||!all(isfinite(w1))||!all(isfinite(variation))||!isfinite(tapWeight)) return false;
+    [unroll] for(uint w=0;w<4u;++w) { weights[w]=w0[w]; weights[w+4u]=w1[w]; }
+    float sum=dot(w0,1.0)+dot(w1,1.0);
+    if(sum<=1e-6) return false;
+    field=NativeEmptyTerrainField();
+    [loop] for(uint i=0u;i<8u;++i) {
+        weights[i]/=sum;
+        if(weights[i]<=1e-6) continue;
+        uint bi=TerrainShadowRows.Load(row*48u+i*4u);
+        if(bi>=TerrainBindingCount) return false;
+        Binding binding=TerrainShadowBindings[bi];
+        if(binding.materialIndex>=TerrainRecordCount) return false;
+        NativeTerrainSetLayer(field,i,TerrainShadowRecords[binding.materialIndex],policy,shadow.tangentScale.w);
+    }
+    if(!field.complete || !all(isfinite(shadow.tangentScale)) || !all(isfinite(shadow.bitangentMip)) ||
+        dot(shadow.tangentScale.xyz,shadow.tangentScale.xyz)<1e-8 ||
+        dot(shadow.bitangentMip.xyz,shadow.bitangentMip.xyz)<1e-8) return false;
+    float unusedWeights[8]; bool valid;
+    reference=NativeTerrainEvaluate(field,shadow.uv,shadow.bitangentMip.w,variation,tapWeight,weights,0.0,unusedWeights,valid);
+    return valid;
+}
+
+float NativeDirectHeightVisibility(NativeParallaxShadowSample shadow,NativeTerrainField field,float weights[8],float4 variation,float tapWeight,float reference,bool terrainReady,float3 light,float viewDistance,float noise,bool directional)
+{
+    if((shadow.textureAndMode&NativeTerrainShadowTag)==0u)
+        return NativeHeightVisibility(shadow,light,viewDistance,noise);
+    if(!terrainReady || (!directional && viewDistance>=1024.0)) return 1.0;
+    float2 direction=float2(dot(normalize(shadow.tangentScale.xyz),light),dot(normalize(shadow.bitangentMip.xyz),light))*0.1;
+    uint taps=directional?(viewDistance<1024.0?4u:2u):1u;
+    float accumulated=0.0;
+    float unusedWeights[8]; bool valid;
+    [loop] for(uint i=0u;i<taps;++i) {
+        float height=NativeTerrainEvaluate(field,shadow.uv+direction/(float(i+1u)+noise),
+            shadow.bitangentMip.w,variation,tapWeight,weights,0.0,unusedWeights,valid);
+        if(!valid) return 1.0;
+        accumulated+=max(0.0,height-reference);
+    }
+    return 1.0-saturate(accumulated*(8.0/float(taps)));
+}
 
 uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
 {
@@ -198,6 +263,8 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
     if (ParallaxShadows!=0u) shadow=ReadNativeParallaxShadow(MaterialLobes,MaterialPitch*Size.y+offset);
 #endif
     float viewDistance=length(deltaView);
+    NativeTerrainField terrainField; float terrainWeights[8]; float4 terrainVariation; float terrainTapWeight,terrainReference;
+    bool terrainReady=NativePrepareTerrainShadow(shadow,offset,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference);
     // Stable interleaved gradient noise avoids temporal shimmer.
     float shadowNoise=frac(52.9829189*frac(dot(float2(pixel),float2(0.06711056,0.00583715))));
     float ndv = max(saturate(dot(n,view)), 1e-4);
@@ -223,9 +290,9 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
             if ((visibility & DirectOccluded) == 0u) {
                 ++contributing;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
-                AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(DirectionalRadiance.rgb,0.0),NativeHeightVisibility(shadow,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise),s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
+                AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(DirectionalRadiance.rgb,0.0),NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,true),s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
 #else
-                AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(DirectionalRadiance.rgb,0.0),NativeHeightVisibility(shadow,NativeBaseDirection(l,coat),viewDistance,shadowNoise), coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
+                AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(DirectionalRadiance.rgb,0.0),NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeBaseDirection(l,coat),viewDistance,shadowNoise,true), coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
 #endif
             }
         }
@@ -264,9 +331,9 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
         }
         ++contributing;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
-        AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(color.rgb,0.0)*attenuation,NativeHeightVisibility(shadow,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise),s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
+        AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(color.rgb,0.0)*attenuation,NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,false),s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
 #else
-        AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(color.rgb,0.0)*attenuation,NativeHeightVisibility(shadow,NativeBaseDirection(l,coat),viewDistance,shadowNoise), coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
+        AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(color.rgb,0.0)*attenuation,NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeBaseDirection(l,coat),viewDistance,shadowNoise,false), coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
 #endif
     }
     VisibilityEvidence.Store(visibilityOffset, evidence);

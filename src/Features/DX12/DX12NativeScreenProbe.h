@@ -188,7 +188,7 @@ namespace DX12Native
 
 		void QueueRasterPreparation(const GraphicsBackend& backend, const std::shared_ptr<Util::RuntimeTaskGate>& gate,
 			uint32_t scope, uint32_t frame, std::span<const Source> sources,
-			std::shared_ptr<const Eval> seed, std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalog)
+			std::shared_ptr<const Eval> seed, std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalog, const AccelerationWorker* geometryOwner)
 		{
 			ZoneScopedN("NativePBR::AdmitRasterPreparation");
 			if (!gate || !rasterAuthority || rasterJob) return;
@@ -210,6 +210,8 @@ namespace DX12Native
 				}
 			};
 			account(sources);
+			const auto ownedSources=geometryOwner ? geometryOwner->GeometryMaterialSources() : std::vector<Source>{};
+			const auto ownedRows=MapRasterSources(ownedSources,rasterSources);
 			if (rasterCacheScope == scope) account(rasterSources);
 			const auto admission=gate->TryReserveDetailed(Util::RuntimePreparationLane::Material, snapshotBytes);
 			TracyPlot("NativePBR::AdmittedSnapshotBytes", int64_t(gate->SnapshotBytes()));
@@ -247,14 +249,15 @@ namespace DX12Native
 				std::vector<uint8_t> visible(rasterSources.size(),0u);
 				for (const auto row:mapped)
 					if (row!=UINT32_MAX) visible[row]=1u;
+				for (const auto row:ownedRows)
+					if (row!=UINT32_MAX) visible[row]=1u;
 				// Preserve existing ordering independently of current draw order.
 				for (size_t row=0; row<rasterSources.size(); ++row)
 					if (visible[row]) append(rasterSources[row]);
 				for (size_t row=0; row<sources.size(); ++row)
 					if (mapped[row]==UINT32_MAX) append(sources[row]);
-				// Off-screen old rows have lower priority than new visible rows.
-				for (size_t row=0; row<rasterSources.size(); ++row)
-					if (!visible[row]) append(rasterSources[row]);
+				// Superseded, unowned rows need not occupy the next publication.
+				// Their GPU allocation remains fence-owned by the prior generation.
 			} else {
 				for (const auto& source:sources) append(source);
 			}
@@ -429,7 +432,7 @@ namespace DX12Native
 					NativePBR::SpecializedMaterial::ValidPublicationLayout(specializedVersion,width,height,rowPitch/kSampleStride,
 						specializedCapacity,allocation->directoryBytes,allocation->payloadBytes);
 			}
-			bool parallaxEnabled = false, parallaxShadows = false;
+			bool parallaxEnabled = false, parallaxShadows = false, terrainHeightShadows = false;
 			uint32_t materialPolicy = 0;
 			uint32_t rawInputDraws = 0;
 			std::shared_ptr<const NativePBR::RawInputFrame> rawRasterEvidence;
@@ -475,6 +478,9 @@ namespace DX12Native
 					!rawRasterEvidence || !rawRasterEvidence->Matches({frame, scope, 0, 0}, width, height) ||
 					!rawRasterEvidence->AllowsRasterEvaluation() || !rasterMaterialEvaluation)
 					return false;
+				if (terrainHeightShadows && !parallaxShadows) return false;
+				if (parallaxShadows && (!materialLobes || allocation->materialLobes.get()!=materialLobes.get() ||
+					materialLobes->GetDesc().Width < uint64_t(rowPitch)*height*(terrainHeightShadows?2u:1u))) return false;
 				// Secondary geometry can be absent; its validity is not primary
 				// material validity. Consumers must call HasSecondaryGeometry().
  				if (rasterMaterialEvaluation) {
@@ -612,7 +618,7 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,uint32_t materialPolicy=0,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr,
-			std::shared_ptr<Acquisition::Coordinator> authority=nullptr)
+			std::shared_ptr<Acquisition::Coordinator> authority=nullptr, const AccelerationWorker* geometryOwner=nullptr)
 		{
 			if (rasterAuthority != authority) {
 				Reset();
@@ -710,8 +716,10 @@ namespace DX12Native
 						// A job may have been queued for a different visible set.
 						// Never replace its predecessor if an unchanged currently
 						// visible source would lose its prepared row.
-						const auto before=MapRasterSources(sources,rasterSources);
-						const auto after=MapRasterSources(sources,preparedJob->sources);
+						auto protectedSources=geometryOwner ? geometryOwner->GeometryMaterialSources() : std::vector<Source>{};
+						protectedSources.insert(protectedSources.end(),sources.begin(),sources.end());
+						const auto before=MapRasterSources(protectedSources,rasterSources);
+						const auto after=MapRasterSources(protectedSources,preparedJob->sources);
 						uint32_t lost=0, lostBindings=0, lostRoleBindings=0;
 						const auto& oldEval=*rasterCache;
 						const auto& newEval=*preparedJob->result;
@@ -723,6 +731,17 @@ namespace DX12Native
 							lostBindings+=oldReady && !newReady;
 							if (before[n]<oldEval.bindingResidentRoles.size() && after[n]<newEval.bindingResidentRoles.size())
 								lostRoleBindings+=(oldEval.bindingResidentRoles[before[n]] & ~newEval.bindingResidentRoles[after[n]])!=0u;
+								if (before[n]<oldEval.rasterLandscapeBindingRows.size() && after[n]<newEval.rasterLandscapeBindingRows.size()) {
+									const auto& oldRow=oldEval.rasterLandscapeBindingRows[before[n]];
+									const auto& newRow=newEval.rasterLandscapeBindingRows[after[n]];
+									if(oldRow[8]==6u) for(uint32_t layer=0;layer<8u;++layer) {
+										const auto oi=oldRow[layer],ni=newRow[layer];
+										if(oi<oldEval.bindingResidentRoles.size()) {
+											const auto resident=ni<newEval.bindingResidentRoles.size()?newEval.bindingResidentRoles[ni]:0u;
+											lostRoleBindings+=(oldEval.bindingResidentRoles[oi]&~resident)!=0u;
+										}
+									}
+								}
 						}
 						// Retain the old generation on capacity-only regressions.
 						// Asset/format/read failures are not proof that the old revision is current.
@@ -766,7 +785,7 @@ namespace DX12Native
 									if (sources[i] && rasterRemap[i]==UINT32_MAX) return true;
 								return false;
 							}())
-						QueueRasterPreparation(backend,taskGate,scope,frame,sources,desiredSeed,catalog);
+						QueueRasterPreparation(backend,taskGate,scope,frame,sources,desiredSeed,catalog,geometryOwner);
 					if (trace) {
 						if (selectedRaster && selectedRaster->failedTextures) {
 							for (const auto& [reason,count]:selectedRaster->failureReasons)
@@ -808,8 +827,11 @@ namespace DX12Native
 				const uint32_t pitchPixels=(gridWidth+7u)&~7u;
 				const uint64_t bytes=uint64_t(pitchPixels)*gridHeight*kSampleStride;
 				const uint64_t identityBytes=uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kRayIdentityStride;
-				const uint64_t requestedShadowBytes=(materialPolicy & 7u) != 0u && parallaxShadowEnabled ?
+				const uint64_t meshShadowBytes=(materialPolicy & 7u) != 0u && parallaxShadowEnabled ?
 					uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kParallaxShadowStride : 0u;
+				const bool requestTerrainShadow=meshShadowBytes && (materialPolicy&5u)!=0u &&
+					selectedRaster && selectedRaster->hasRasterLandscape;
+				const uint64_t requestedShadowBytes=meshShadowBytes*(requestTerrainShadow?2u:1u);
 				const auto layout=NativePBR::SpecializedMaterial::Plan(gridWidth,gridHeight);
 				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX) {
 					failure="Screen material byte address range exceeded"; return;
@@ -876,6 +898,8 @@ namespace DX12Native
 					replacement->bytes=bytes; replacement->identityBytes=identityBytes;
 					replacement->requestedShadowBytes=requestedShadowBytes;
 					if(expand(replacement->materialLobes,requestedShadowBytes,false)) replacement->lobeBytes=requestedShadowBytes;
+					else if(requestTerrainShadow && expand(replacement->materialLobes,meshShadowBytes,false))
+						replacement->lobeBytes=meshShadowBytes;
 					if(layout.valid && expand(replacement->specializedDirectory,layout.directoryBytes,true)) {
 						replacement->specializedEnabled=true; replacement->directoryBytes=layout.directoryBytes;
 						if(expand(replacement->specializedPool,layout.payloadBytes,true)) {
@@ -886,7 +910,8 @@ namespace DX12Native
 					reusableOutput=std::move(replacement);
 				}
 				if(!fits(0)) { failure="Screen probe deferred by DXGI budget"; return; }
-				const bool shadowPlane=requestedShadowBytes && reusableOutput->lobeBytes==requestedShadowBytes;
+				const bool shadowPlane=meshShadowBytes && reusableOutput->lobeBytes>=meshShadowBytes;
+				const bool terrainShadowPlane=requestTerrainShadow && reusableOutput->lobeBytes==requestedShadowBytes;
 				auto slot=std::make_shared<Submission>();
 				slot->raster=std::move(raster); slot->scene=std::move(scene);
 				slot->scope = rawInputs ? rawInputs->stamp.scope : slot->scene->scope;
@@ -951,7 +976,7 @@ namespace DX12Native
 				}
 				slot->camera=Eval::Buffer(device,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
 				const Camera constants{slot->raster->camera.CameraProjInverse,slot->raster->camera.CameraViewInverse,
-					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,materialPolicy,parallaxWarpFixEnabled ? 1u : 0u,shadowPlane ? 1u : 0u,std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
+					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,materialPolicy,parallaxWarpFixEnabled ? 1u : 0u,(shadowPlane ? 1u : 0u)|(terrainShadowPlane ? 2u : 0u),std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
 					slot->rasterEvaluation ? slot->rasterEvaluation->instanceCount : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->recordCount : 0u, evaluation.recordCount,
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
@@ -1154,6 +1179,7 @@ namespace DX12Native
 					materialFrame->materialPolicy=materialPolicy;
 					materialFrame->parallaxEnabled=(materialPolicy & 7u)!=0u;
 					materialFrame->parallaxShadows=shadowPlane;
+					materialFrame->terrainHeightShadows=terrainShadowPlane;
 					materialFrame->rawInputDraws=pending->rawInputs ? pending->rawInputs->draws : 0u;
 					materialFrame->rawRasterEvidence=pending->rawInputs;
 					materialFrame->rasterMaterialEvaluation=pending->rasterEvaluation;

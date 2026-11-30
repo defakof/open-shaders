@@ -30,6 +30,7 @@ namespace DX12Native
 			float4 directionalDirection, directionalRadiance;
 			uint32_t foliageScatteringEnabled, characterCastersEnabled, quality, frame;
 			uint32_t staticVisibilityEnabled;
+			uint32_t terrainSourceCount, terrainBindingCount, terrainRecordCount;
 		};
 		static_assert(sizeof(Constants) <= 256);
 
@@ -106,7 +107,7 @@ namespace DX12Native
 		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, NativePBR::kGpuTextureDescriptorCapacity);
 		ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
 		ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 520);
-		CD3DX12_ROOT_PARAMETER parameters[16];
+		CD3DX12_ROOT_PARAMETER parameters[19];
 		parameters[0].InitAsDescriptorTable(1, &ranges[2]);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
@@ -123,13 +124,16 @@ namespace DX12Native
 		parameters[13].InitAsShaderResourceView(521);
 		parameters[14].InitAsShaderResourceView(522);
 		parameters[15].InitAsConstants(2,1);
+		parameters[16].InitAsShaderResourceView(523);
+		parameters[17].InitAsShaderResourceView(524);
+		parameters[18].InitAsShaderResourceView(525);
 		std::array<CD3DX12_STATIC_SAMPLER_DESC, 4> samplers;
 		for (uint32_t mode = 0; mode < 4; ++mode)
 			samplers[mode] = CD3DX12_STATIC_SAMPLER_DESC(mode, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
 				(mode & 2) ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
 				(mode & 1) ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
 				D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-		const CD3DX12_ROOT_SIGNATURE_DESC signature(16, parameters, UINT(samplers.size()), samplers.data());
+		const CD3DX12_ROOT_SIGNATURE_DESC signature(19, parameters, UINT(samplers.size()), samplers.data());
 		winrt::com_ptr<ID3DBlob> blob, errors;
 		winrt::com_ptr<ID3D12RootSignature> newRoot;
 		winrt::com_ptr<ID3D12PipelineState> newPipeline;
@@ -273,7 +277,10 @@ namespace DX12Native
 			slot->rejectedLightCount = rejectedCount;
 			const Constants constants{ raster.camera.CameraProjInverse, raster.camera.CameraViewInverse,
 				raster.camera.CameraPosAdjust, width, height, slot->material->rowPitch, lightCount,
-				0.0f, 0u, slot->staticVisibilityAvailable ? slot->material->scene->materialEvaluation->instanceCount : 0u, slot->material->parallaxShadows ? 1u : 0u, directional.direction, directional.radiance, foliageScatteringEnabled ? 1u : 0u, slot->characters ? 1u : 0u, slot->quality, slot->frame, slot->staticVisibilityAvailable ? 1u : 0u };
+				0.0f, 0u, slot->staticVisibilityAvailable ? slot->material->scene->materialEvaluation->instanceCount : 0u, (slot->material->parallaxShadows ? 1u : 0u)|(slot->material->terrainHeightShadows ? 2u : 0u), directional.direction, directional.radiance, foliageScatteringEnabled ? 1u : 0u, slot->characters ? 1u : 0u, slot->quality, slot->frame, slot->staticVisibilityAvailable ? 1u : 0u,
+				slot->material->rasterMaterialEvaluation->rasterSourceCount,
+				slot->material->rasterMaterialEvaluation->instanceCount,
+				slot->material->rasterMaterialEvaluation->recordCount };
 			slot->directionalIncluded = directional.direction.w != 0.0f;
 			slot->directional = directional;
 			slot->lightCount = lightCount;
@@ -324,6 +331,9 @@ namespace DX12Native
 			command->SetComputeRootShaderResourceView(14, slot->material->specializedPool->GetGPUVirtualAddress());
 			const uint32_t specializedConstants[]{slot->material->specializedCapacity,specialized?1u:0u};
 			command->SetComputeRoot32BitConstants(15,2,specializedConstants,0);
+			command->SetComputeRootShaderResourceView(16,slot->material->rasterMaterialEvaluation->rasterLandscapeRows->GetGPUVirtualAddress());
+			command->SetComputeRootShaderResourceView(17,slot->material->rasterMaterialEvaluation->bindings->GetGPUVirtualAddress());
+			command->SetComputeRootShaderResourceView(18,slot->material->rasterMaterialEvaluation->records->GetGPUVirtualAddress());
 			if (!fresh) {
 				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 				command->ResourceBarrier(1, &counterStart);

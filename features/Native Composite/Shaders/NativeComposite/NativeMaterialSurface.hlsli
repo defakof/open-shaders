@@ -672,8 +672,10 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         if(isfinite(strength)&&isfinite(coatRoughness)&&isfinite(material.coat.z))
             NativeSpecializedSetCoat(specialized,strength,clamp(coatRoughness,0.045,1.0),saturate(material.coat.z));
         if((authored&4u)!=0u) NativeSpecializedSetColoredCoat(specialized,coatColor);
-        if(coatValid && ((authored&16u)==0u || material.textures[3].x<NativeTextureIndexLimit))
+        if(coatValid && ((authored&16u)==0u || material.textures[3].x<NativeTextureIndexLimit)) {
             NativeSpecializedSetCoatNormal(specialized,triData.rasterLocal?coatNormal:mul(coatNormal,worldToObject));
+            if(interlayerActive) NativeSpecializedSetInterlayerRefraction(specialized,eta);
+        }
 #endif
         if (!coatValid || !all(isfinite(coatColor)) || !isfinite(strength) ||
             !isfinite(coatRoughness) || !isfinite(material.coat.z)) {
@@ -683,7 +685,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             coat.colorStrength=float4(coatColor,strength);
             coat.f0Colored=float4(saturate(material.coat.z).xxx,(material.properties.x & 4u) != 0u ? 1.0 : 0.0);
             if (interlayerActive) coat.subsurface.w=2.0+eta;
-            // V2 interlayer remains unavailable until depth and optical thickness are sourced.
+            // Effective refraction is published separately; optical depth remains unavailable.
         }
     }
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER

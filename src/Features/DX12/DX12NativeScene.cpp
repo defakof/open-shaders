@@ -25,6 +25,7 @@
 #include "Features/SnowDeformation.h"
 #include "Features/LODBlending.h"
 #include "Features/TerrainVariation.h"
+#include "Features/TerrainHelper.h"
 
 #include "../LightLimitFix/ShadowCasterMath.h"
 #include "../LightLimitFix/Common.h"
@@ -828,7 +829,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 			raster.Capture(*backend, Util::GetCurrentSceneDepthSRV(false), &world->camera, frame, motion, world->jitter);
 		}
 		if (!GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(), backend->d3d11Device.get())) return;
-		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame), acquisition);
+		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame), acquisition, &acceleration);
 	}
 	const auto material = globals::features::nativePBR.Get(frame);
 	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
@@ -1580,6 +1581,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 					scalars.rasterLandscapeDisableVertexColors = globals::features::lodBlending.loaded && globals::features::lodBlending.settings.DisableTerrainVertexColors;
 					const auto& variation=globals::features::terrainVariation;
 					scalars.rasterLandscapeVariationFlags=variation.loaded ? (1u|(variation.settings.enableLODTerrainTilingFix?2u:0u)) : 0u;
+					scalars.rasterLandscapeTerrainHelper=globals::features::terrainHelper.loaded && globals::features::terrainHelper.enabled;
 					const auto path = [](const RE::NiSourceTexture* texture) -> std::string {
 						if (!texture) return {};
 						const char* name = texture->name.c_str();

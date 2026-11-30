@@ -20,7 +20,9 @@ namespace NativePBR::SpecializedMaterial
     };
     inline constexpr uint32_t FoliageFlag = 1u;
     inline constexpr uint32_t NegativeHandednessFlag = 2u;
-    inline constexpr uint32_t KnownFlags = FoliageFlag | NegativeHandednessFlag;
+    // Authored effective refraction IOR is valid independently of unprovided optical depth.
+    inline constexpr uint32_t InterlayerRefractionFlag = 4u;
+    inline constexpr uint32_t KnownFlags = FoliageFlag | NegativeHandednessFlag | InterlayerRefractionFlag;
 
     struct Directory
     {

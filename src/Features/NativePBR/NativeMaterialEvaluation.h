@@ -57,6 +57,8 @@ namespace DX12Native
 		std::vector<std::shared_ptr<const Texture>> poolTextures;
 		winrt::com_ptr<ID3D12Resource> records, bindings, rasterLandscapeRows;
 		uint32_t rasterSourceCount = 0;
+		bool hasRasterLandscape=false;
+		std::vector<std::array<uint32_t,12>> rasterLandscapeBindingRows;
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 		uint64_t revision = 0, textureBytes = 0;
 		uint32_t recordCount = 0;
@@ -335,7 +337,9 @@ namespace DX12Native
 			std::vector<NativePBR::GpuTextureLocations> recipeLocations(prepared.recipes.size());
 			for (auto& locations : recipeLocations)
 				for (auto& location : locations) location = { NativePBR::kGpuMissingTexture, 0 };
-			for (const bool specialized : { false, true }) {
+			// Retain valid previously acquired roles before new allocations consume the pool.
+			for (uint32_t pass=0; pass<4u; ++pass) {
+				const bool specialized=(pass&1u)!=0u, reuseOnly=pass<2u;
 				for (size_t recipeIndex = 0; recipeIndex < prepared.recipes.size(); ++recipeIndex) {
 					const auto& recipe = prepared.recipes[recipeIndex];
 					auto& locations = recipeLocations[recipeIndex];
@@ -348,18 +352,23 @@ namespace DX12Native
 							if ((base & (1u << i)) && locations[i][0] == NativePBR::kGpuMissingTexture) baseReady = false;
 						if (!baseReady) {
 							for (size_t i = 0; i < locations.size(); ++i)
-								if (requested & (1u << i)) ++result->specializedBlockedByBase;
+								if (!reuseOnly && (requested & (1u << i))) ++result->specializedBlockedByBase;
 							continue;
 						}
 					}
 					for (size_t role = 0; role < locations.size(); ++role) {
 						if (!(requested & (1u << role))) continue;
-						if (specialized) {
+						if (specialized && !reuseOnly) {
 							++result->specializedRequested;
 							++result->specializedRoleRequested[role];
 						}
+						if (locations[role][0]!=NativePBR::kGpuMissingTexture) {
+							if (specialized && !reuseOnly) { ++result->specializedResident; ++result->specializedRoleResident[role]; }
+							continue;
+						}
 						const auto& request = recipe.textures[role];
 						const auto& path = request.canonicalPath;
+						if (reuseOnly && !previous.contains(path) && !indices.contains(path)) continue;
 						const bool allowBc4 = NativePBR::GpuIndependentAcceptsRedOnlyTexture(recipe, static_cast<NativePBR::TextureRole>(role)) &&
 							request.interpretation == NativePBR::TextureInterpretation::DataLinear;
 						if (path.empty() || failed.contains(path) || (!allowBc4 && invalidBc4.contains(path))) continue;
@@ -403,6 +412,7 @@ namespace DX12Native
 								rejectBc4();
 								continue;
 							}
+							if (reuseOnly && !texture) continue;
 							std::string reason;
 							bool incompatibleBc4 = false;
 							if (!texture) {
@@ -454,7 +464,7 @@ namespace DX12Native
 							continue;
 						}
 						locations[role] = { NativePBR::GpuTextureDescriptorIndex(found->second, request.interpretation), 0 };
-						if (specialized) {
+						if (specialized && !reuseOnly) {
 							++result->specializedResident;
 							++result->specializedRoleResident[role];
 						}
@@ -513,7 +523,7 @@ namespace DX12Native
 				if (source.rasterTechniqueLimited) capability.issues |= NativePBR::ScreenUnknownMetadata;
 				constexpr uint32_t coat = uint32_t(PBRFlags::TwoLayer);
 				constexpr uint32_t interlayer = uint32_t(PBRFlags::InterlayerParallax);
-				constexpr uint32_t supportedCoat = coat | uint32_t(PBRFlags::ColoredCoat) | uint32_t(PBRFlags::CoatNormal) | interlayer;
+				// Coat admission is independent of unrelated authored lobes.
 				const auto authoredMap = [&](NativePBR::TextureRole role) {
 					return !recipe.textures[static_cast<size_t>(role)].canonicalPath.empty();
 				};
@@ -521,7 +531,7 @@ namespace DX12Native
 					return (recordTable[it->second].controls[0] & NativePBR::TextureRoleBit(role)) != 0;
 				};
 				// Native displacement is evaluated before shading. Admit only resident tangent-space height fields.
-				const bool layeredHeight = (capability.activeFlags & interlayer) &&
+				const bool layeredHeight = (recipe.parameters.pbrFlags & interlayer) &&
 					recipe.parameters.kind == NativePBR::MaterialKind::Mesh && recipe.parameters.displacementScale > 0.0f;
 				// Original raster projection and displacement can coexist. Keep the
 				// secondary route conservative until its projection parity is verified.
@@ -567,15 +577,16 @@ namespace DX12Native
 						capability.issues |= NativePBR::ScreenPbrFeatures;
 					} else capability.issues &= ~(NativePBR::ScreenPbrFeatures | NativePBR::ScreenFeatureTextures);
 				}
-				const bool coatReady = (capability.activeFlags & coat) && !(capability.activeFlags & ~supportedCoat) &&
+				const bool coatReady = (capability.activeFlags & coat) &&
 					(!authoredMap(NativePBR::TextureRole::Features0) || residentMap(NativePBR::TextureRole::Features0)) &&
 					(!authoredMap(NativePBR::TextureRole::Features1) || residentMap(NativePBR::TextureRole::Features1)) &&
 					(!(capability.activeFlags & uint32_t(PBRFlags::CoatNormal)) || residentMap(NativePBR::TextureRole::Features1));
-				if (coatReady && (!(capability.activeFlags & interlayer) || (displacementAllowed && layeredHeight && residentMap(NativePBR::TextureRole::Displacement)))) {
+				if (coatReady) {
 					binding.flags |= MaterialFrameContract::kCoatReadyBinding;
-					if (layeredHeight) binding.flags |= MaterialFrameContract::kParallaxReadyBinding;
-					// Projection and displacement still retain their own independent limitations.
-					capability.issues &= ~(NativePBR::ScreenPbrFeatures | NativePBR::ScreenFeatureTextures);
+					if (layeredHeight && displacementAllowed && residentMap(NativePBR::TextureRole::Displacement)) binding.flags |= MaterialFrameContract::kParallaxReadyBinding;
+					// Only clear the legacy aggregate limitation for a coat-only recipe.
+					if (!(capability.activeFlags & ~(coat | uint32_t(PBRFlags::ColoredCoat) | uint32_t(PBRFlags::CoatNormal) | interlayer)))
+						capability.issues &= ~(NativePBR::ScreenPbrFeatures | NativePBR::ScreenFeatureTextures);
 				}
 				if (capability.issues == NativePBR::ScreenProjection && !(flags & (uint64_t(1) << 12)))
 					binding.flags |= MaterialFrameContract::kSecondaryProjectionBinding;
@@ -692,6 +703,8 @@ namespace DX12Native
 							// Terrain coordinates are the fixed world landscape, not a mover.
 							material.nativeStationaryIceCoordinates=material.nativeIceProfile>=2u;
 							material.legacyMaterial = true;
+							if (source.rasterLandscapeTerrainHelper)
+								material.texturePaths[4] = source.rasterLandscapePbrPaths[layer][1];
 							material.clampMode = uint32_t(source.clampMode);
 							material.uvOffsetScale[0] = material.uvOffsetScale[1] = source.uvTransform;
 							material.texturePaths[0] = paths[0];
@@ -749,7 +762,19 @@ namespace DX12Native
 				result->compiledRasterSources = uint32_t(materials.size()) - reusedSources;
 				TracyPlot("NativePBR::CompiledRasterSources", int64_t(result->compiledRasterSources));
 				TracyPlot("NativePBR::ReusedRasterSources", int64_t(reusedSources));
+				// The landscape parent is not a material record; propagate each real layer's retry demand.
+				for (size_t i=0; i<landscapeRows.size(); ++i) {
+					const auto& row=landscapeRows[i];
+					if (row[8]!=6u) continue;
+					result->hasRasterLandscape=true;
+					for (uint32_t layer=0; layer<8u; ++layer) {
+						const auto bi=row[layer];
+						if (bi<result->bindingNeedsTextureRetry.size())
+							result->bindingNeedsTextureRetry[i]|=result->bindingNeedsTextureRetry[bi];
+					}
+				}
 				result->rasterLandscapeRows = Table(device, landscapeRows);
+				result->rasterLandscapeBindingRows=std::move(landscapeRows);
 			}
 			return result;
 		}

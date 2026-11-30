@@ -11,6 +11,7 @@
 #define NATIVE_MATERIAL_PROJECTION
 #include "NativeMaterialSurface.hlsli"
 #undef NATIVE_MATERIAL_PROJECTION
+#include "NativeTerrainDisplacement.hlsli"
 // The representative probe is an external FP32 publication. Never
 // expose local Sample fields through this structured UAV.
 struct RepresentativeMaterialSample { float4 color; float4 normal; float4 f0; float4 emission; };
@@ -183,7 +184,7 @@ float2 NativeTerrainLodHash(float2 p)
 }
 // Six authored base layers and up to two borrowed seam layers. Original LOD,
 // snow and displacement inputs are consumed; advanced terrain lobes remain limited.
-Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float distance,float3 worldPosition,float3 worldDx,float3 worldDy,float noise,
+Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float distance,float3 worldPosition,float3 worldDx,float3 worldDy,float noise,bool warpValid,float3 warpDx,float3 warpDy,float3 warpNx,float3 warpNy,
     out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
 {
     NATIVE_SPECIALIZED_INIT
@@ -245,54 +246,71 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         float2 grid=asfloat(ProjectionRecords.Load(int3(1,terrainRow,0))).xy;
         NativeTerrainLattice((originalUV*0.010416667+grid)*float2(1,-1)+float2(0,1),raw);
     }
-    // March a single weighted height field, not eight independently shifted UVs.
-    // Only resident authored displacement contributes; flat layers retain weight.
-    uint heightIndex[8], heightMode[8];
-    float heightMip[8], heightScale[8];
-    float weightedScale=0.0;
-    [loop] for (uint k=0u;k<8u;++k) {
-        heightIndex[k]=0xffffffffu; heightMode[k]=0u; heightMip[k]=0.0; heightScale[k]=0.0;
-        if (weights[k]<=1e-6) continue;
-        uint bi=k<4u ? row0[k] : row1[k-4u];
-        bool snowLayer=terrainSnowReady && (snowMask&(1u<<k))!=0u;
-        // Missing snow appearance is not a reason to lose terrain geometry.
-        // Known resident displacement below is still evaluated. No invented
-        // displacement is produced for unavailable recipes.
-        if (bi>=RasterBindingCount) { if(snowLayer) continue; result.color.a=SurfaceMissingTextures; return result; }
-        Binding binding=RasterMaterialBindings[bi];
-        if (binding.materialIndex>=RasterRecordCount) { if(snowLayer) continue; result.color.a=SurfaceMissingTextures; return result; }
-        MaterialRecord material=RasterMaterialRecords[binding.materialIndex];
-        if ((MaterialPolicy&1u)!=0u && material.textures[2].x<NativeTextureIndexLimit &&
-            isfinite(material.base.z) && material.base.z>0.0) {
-            heightIndex[k]=material.textures[2].x; heightMode[k]=material.properties.z;
-            float shadowMip;
-            heightMip[k]=NativeParallaxMarchMip(heightIndex[k],raw.dx,raw.dy,distance,raw.valid,MaterialMipBias,shadowMip);
-            heightScale[k]=min(material.base.z,8.0)*weights[k]/total;
-            weightedScale+=heightScale[k];
+    NativeTerrainField field=NativeEmptyTerrainField();
+    float curvatureScale=1.0,flatten=0.0;
+    if(warpValid) {
+        float fragmentSize=length(max(abs(warpDx),abs(warpDy)));
+        float3 flat=-cross(warpDx,warpDy);
+        if(fragmentSize>1e-8 && dot(flat,flat)>1e-12) {
+            float curvature=sqrt(length(max(abs(warpNx-raw.normal),abs(warpNy-raw.normal)))/fragmentSize);
+            curvatureScale=saturate(1.0-curvature);
+            flatten=saturate(1.0-dot(raw.normal,normalize(flat)))+curvature;
         }
     }
-    if (weightedScale>1e-6) {
-        float3 view=normalize(-viewRay);
-        float3 viewTS=float3(dot(view,raw.tangent),dot(view,raw.bitangent),dot(view,raw.normal));
-        if (all(isfinite(viewTS)) && viewTS.z>0.0) {
-            float2 travel=viewTS.xy/max(viewTS.z*0.7+0.3,0.001)*0.1*weightedScale;
-            float previous=1.0, previousHeight=1.0;
-            [loop] for (uint step=1u;step<=16u;++step) {
-                float bound=1.0-float(step)/16.0;
-                float2 candidate=raw.uv+travel*(bound-0.5);
-                float height=0.0;
-                [unroll] for (uint j=0u;j<8u;++j) {
-                    if (heightIndex[j]!=0xffffffffu)
-                        height+=saturate(NativeTerrainHeight(heightIndex[j],candidate,heightMode[j],heightMip[j],0u,raw))*heightScale[j]/weightedScale;
-                }
-                if (height>=bound) {
-                    float d0=previous-previousHeight,d1=bound-height;
-                    float hit=abs(d0-d1)>1e-6 ? lerp(previous,bound,saturate(d0/(d0-d1))) : bound;
-                    float2 shifted=raw.uv+travel*(saturate(hit)-0.5);
-                    if (all(isfinite(shifted))) raw.uv=shifted;
-                    break;
-                }
-                previous=bound; previousHeight=height;
+    float originalWeights[8], blendedWeights[8];
+    float mip=0.0;
+    bool legacyOnly=true, mipKnown=false;
+    [loop] for(uint k=0u;k<8u;++k) {
+        originalWeights[k]=weights[k]/total;
+        if(originalWeights[k]<=1e-6) continue;
+        uint bi=k<4u?row0[k]:row1[k-4u];
+        if(bi>=RasterBindingCount) { field.complete=false; continue; }
+        Binding binding=RasterMaterialBindings[bi];
+        if(binding.materialIndex>=RasterRecordCount) { field.complete=false; continue; }
+        MaterialRecord material=RasterMaterialRecords[binding.materialIndex];
+        if(!mipKnown && material.textures[0].x<NativeTextureIndexLimit) {
+            mip=NativeTerrainBaseMip(material.textures[0].x,raw.dx,raw.dy,MaterialMipBias);
+            mipKnown=true;
+        }
+        legacyOnly=legacyOnly&&((material.controls.y&(1u<<9u))!=0u);
+        NativeTerrainSetLayer(field,k,material,MaterialPolicy,curvatureScale);
+    }
+    float4 offsets=float4(raw.terrainOffset1,raw.terrainOffset2);
+    float tapWeight=raw.terrainVariation?raw.terrainTapWeight:-1.0;
+    float3 view=normalize(-viewRay);
+    float3 viewTS=float3(dot(view,raw.tangent),dot(view,raw.bitangent),dot(view,raw.normal));
+    bool heightValid=field.complete;
+    float2 displaced=NativeTerrainMarch(field,raw.uv,viewTS,distance,mip,flatten,curvatureScale,offsets,tapWeight,
+        originalWeights,legacyOnly,(MaterialPolicy&8u)!=0u,blendedWeights,heightValid);
+    if(heightValid) {
+        raw.uv=displaced;
+        // Preserve engine-authoritative snow coverage independent of height residency.
+        if(terrainSnowReady) {
+            float snowShare=0.0,remaining=0.0;
+            [unroll] for(uint i=0u;i<8u;++i) {
+                if((snowMask&(1u<<i))!=0u) snowShare+=originalWeights[i];
+                else remaining+=blendedWeights[i];
+            }
+            [unroll] for(uint i=0u;i<8u;++i)
+                blendedWeights[i]=(snowMask&(1u<<i))!=0u?originalWeights[i]:
+                    (remaining>1e-6?blendedWeights[i]*(1.0-snowShare)/remaining:originalWeights[i]);
+        }
+        [unroll] for(uint i=0u;i<8u;++i) weights[i]=blendedWeights[i]*total;
+        if((ParallaxShadowEnabled&2u)!=0u && raw.materialOrdinal<=0x00ffffffu &&
+           NativeTerrainMaxWeightedScale(field,blendedWeights)>0.01) {
+            float shadowWeights[8]; bool referenceValid;
+            float shadowMip=min(mip,2.0);
+            float reference=NativeTerrainEvaluate(field,raw.uv,shadowMip,offsets,tapWeight,blendedWeights,0.0,shadowWeights,referenceValid);
+            if(referenceValid) {
+                shadow.uv=raw.uv;
+                shadow.textureAndMode=NativeTerrainShadowTag|((MaterialPolicy&5u)<<24u)|(raw.materialOrdinal-1u);
+                shadow.height=reference;
+                shadow.tangentScale=float4(normalize(raw.tangent),curvatureScale);
+                shadow.bitangentMip=float4(normalize(raw.bitangent),shadowMip);
+                shadow.terrainWeights0=float4(blendedWeights[0],blendedWeights[1],blendedWeights[2],blendedWeights[3]);
+                shadow.terrainWeights1=float4(blendedWeights[4],blendedWeights[5],blendedWeights[6],blendedWeights[7]);
+                shadow.terrainOffsets=offsets;
+                shadow.terrainTapWeight=tapWeight;
             }
         }
     }
@@ -967,7 +985,7 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     if (preparedRow>=RasterPreparedSourceCount) { result.color.a=(DiagnosticGates & 0x30000u)!=0u ? -25.0 : SurfaceMissingTextures; return result; }
     raw.materialOrdinal=preparedRow+1u;
     if (raw.auxiliaryKind==1u)
-        return EvaluateRasterLandscape(raw,viewRay,distance,worldPosition,worldDx,worldDy,noise,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        return EvaluateRasterLandscape(raw,viewRay,distance,worldPosition,worldDx,worldDy,noise,warpValid,warpPositionX,warpPositionY,warpNormalX,warpNormalY,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
     Binding binding=RasterMaterialBindings[raw.materialOrdinal-1u];
     if (binding.materialIndex==0xffffffffu) {
         if ((binding.flags&SurfaceMissingBaseTexturesBinding)!=0u) result.color.a=SurfaceMissingTextures;
@@ -1131,6 +1149,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
             uint prepared=RasterMaterialLookup.Load((visible.materialOrdinal-1u)*4u);
             if(prepared<RasterPreparedSourceCount) {
                 if(visible.auxiliaryKind==1u) {
+                    needsWarp=(MaterialPolicy&5u)!=0u && ParallaxWarpFixEnabled!=0u;
                     // Only terrain rows with classified snow or ice need
                     // extra world gradients; inspect their existing bindings.
                     uint address=prepared*48u;
@@ -1377,6 +1396,11 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
             if (!HasEvaluatedNativeBase(result.color.a)) shadow=(NativeParallaxShadowSample)0;
             MaterialLobes.Store4(shadowOffset,uint4(asuint(shadow.uv),shadow.textureAndMode,asuint(shadow.height)));
             MaterialLobes.Store4(shadowOffset+16u,uint4(PackHalf4(shadow.tangentScale),PackHalf4(shadow.bitangentMip)));
+            if ((ParallaxShadowEnabled&2u)!=0u && (shadow.textureAndMode&NativeTerrainShadowTag)!=0u) {
+                uint terrainOffset=shadowOffset+((GridSize.x+7u)&~7u)*GridSize.y*NativeParallaxShadowStride;
+                MaterialLobes.Store4(terrainOffset,uint4(PackHalf4(shadow.terrainWeights0),PackHalf4(shadow.terrainWeights1)));
+                MaterialLobes.Store4(terrainOffset+16u,uint4(PackHalf4(shadow.terrainOffsets),asuint(shadow.terrainTapWeight),0u));
+            }
         }
         ScreenOutput.Store4(offset,uint4(PackHalf4(result.color),PackHalf4(result.normal)));
         ScreenOutput.Store4(offset+16u,uint4(PackHalf4(result.f0),PackHalf4(result.emission)));

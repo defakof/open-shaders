@@ -37,6 +37,10 @@ NativeSpecializedLighting ReadSpecializedLighting(ByteAddressBuffer directory, B
     }
     if(NativeSpecializedAvailable(d,SpecializedCoatNormal)) s.coatNormal=NativeSpecializedUnpackOct(pool.Load(o+8u));
     if(NativeSpecializedAvailable(d,SpecializedInterlayer)) s.interlayer=float4(NativeSpecializedUnpackHalf2(pool.Load(o+16u)),NativeSpecializedUnpackHalf2(pool.Load(o+20u)));
+    else if((d.present&SpecializedInterlayer)!=0u && (pool.Load(o+92u)&SpecializedInterlayerRefractionFlag)!=0u && NativeSpecializedAvailable(d,SpecializedCoatNormal)) {
+        s.interlayer.x=NativeSpecializedUnpackHalf2(pool.Load(o+16u)).x;
+        if(isfinite(s.interlayer.x)&&s.interlayer.x>=1.0) s.flags|=SpecializedInterlayerRefractionFlag;
+    }
     if(NativeSpecializedAvailable(d,SpecializedSSS)) {
         float2 bo=NativeSpecializedUnpackHalf2(pool.Load(o+28u));
         s.sssColor=float3(NativeSpecializedUnpackHalf2(pool.Load(o+24u)),bo.x); s.opacity=saturate(bo.y);
@@ -79,7 +83,8 @@ bool NativeSpecializedTransmissionValid(NativeSpecializedLighting s)
 }
 float3 NativeSpecializedBaseDirection(float3 direction,NativeSpecializedLighting s)
 {
-    return NativeLobeAvailable(s,SpecializedInterlayer|SpecializedCoatNormal) && s.interlayer.x>0.0 ?
+    return NativeLobeAvailable(s,SpecializedCoatNormal) &&
+        (NativeLobeAvailable(s,SpecializedInterlayer) || (s.flags&SpecializedInterlayerRefractionFlag)!=0u) && s.interlayer.x>0.0 ?
         NativeRefractDirection(direction,s.coatNormal,min(1.0,rcp(s.interlayer.x))) : direction;
 }
 PBR::FuzzLayer ResolveSpecializedFuzz(NativeSpecializedLighting s,float roughness,float3 n,float3 view,bool cacheLTC)

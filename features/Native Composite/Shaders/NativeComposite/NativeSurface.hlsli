@@ -11,10 +11,13 @@ struct NativeParallaxShadowSample {
     float height;
     float4 tangentScale;
     float4 bitangentMip;
+    float4 terrainWeights0,terrainWeights1,terrainOffsets;
+    float terrainTapWeight;
 };
+static const uint NativeTerrainShadowTag=0x80000000u;
 NativeParallaxShadowSample ReadNativeParallaxShadow(ByteAddressBuffer lobes, uint offset)
 {
-    NativeParallaxShadowSample sample;
+    NativeParallaxShadowSample sample=(NativeParallaxShadowSample)0;
     uint4 header=lobes.Load4(offset);
     sample.uv=asfloat(header.xy);
     sample.textureAndMode=header.z;
