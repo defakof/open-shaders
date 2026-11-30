@@ -97,13 +97,17 @@ namespace NativeCubemaps::Policy
         uint64_t geometry=0,material=0,environmentEpoch=0,environmentRevision=0;
         float radius=0;
         bool reset=true;
-        constexpr bool CanReuse(const WaterHistoryIdentity& old) const
+        constexpr bool CanReproject(const WaterHistoryIdentity& old) const
         {
             return !reset && engineFrame-old.engineFrame==1u && pluginFrame-old.pluginFrame==1u &&
                 camera && camera==old.camera && scope && scope==old.scope &&
                 width && height && outWidth && outHeight && width==old.width && height==old.height &&
                 outWidth==old.outWidth && outHeight==old.outHeight && quality==old.quality && encoding==old.encoding &&
-                geometry==old.geometry && material==old.material && radius==old.radius &&
+                radius==old.radius;
+        }
+        constexpr bool CanReuse(const WaterHistoryIdentity& old) const
+        {
+            return CanReproject(old) && geometry==old.geometry && material==old.material &&
                 environmentEpoch==old.environmentEpoch && environmentRevision==old.environmentRevision;
         }
     };

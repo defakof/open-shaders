@@ -42,7 +42,8 @@ cbuffer Constants : register(b0)
     uint TokenCount;
     float EmitterRadius;
     uint HasHistory;
-    uint2 Padding;
+    uint StaticEnabled;
+    uint HistoryChanged;
     row_major float4x4 PreviousViewProjection;
     float4 PreviousPositionAdjust;
     float4 SecondarySunDirection,SecondarySunRadiance;
@@ -81,7 +82,8 @@ float4 Fallback(float3 direction)
 {
     if(HasSky==0u)return 0;
     float3 c=Sky.SampleLevel(ClampClamp,direction,0).rgb;
-    return all(isfinite(c))?float4(clamp(c,0,65504),1):0;
+    // Distinguish environment from static hit and dynamic hit in history.
+    return all(isfinite(c))?float4(clamp(c,0,65504),3):0;
 }
 float4 Trace(uint2 receiver,float3 world,float3 incident)
 {
@@ -93,14 +95,18 @@ float4 Trace(uint2 receiver,float3 world,float3 incident)
     RayDesc ray;
     ray.Origin=world+normal*0.5;ray.Direction=direction;ray.TMin=0.5;ray.TMax=3.402823e38;
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,ray);
-    while(query.Proceed()){
-        if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE&&
-           AcceptAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),InstanceCount))
-            query.CommitNonOpaqueTriangleHit();
+    bool staticHit=false;
+    float distance=ray.TMax;
+    [branch] if(StaticEnabled!=0u){
+        query.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,ray);
+        while(query.Proceed()){
+            if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE&&
+               AcceptAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),InstanceCount))
+                query.CommitNonOpaqueTriangleHit();
+        }
+        staticHit=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
+        if(staticHit)distance=query.CommittedRayT();
     }
-    const bool staticHit=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
-    float distance=staticHit?query.CommittedRayT():ray.TMax;
     if(CharacterEnabled!=0u && distance>ray.TMin){
         ray.TMax=distance;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> character;
@@ -121,7 +127,7 @@ float4 Trace(uint2 receiver,float3 world,float3 incident)
             return dynamicFallback;
         }
     }
-    if(!staticHit)return Fallback(direction);
+    [branch] if(!staticHit)return Fallback(direction);
     float3 hitPosition=ray.Origin+direction*distance;
     float3 secondary;
     if(ShadeNativeSecondary(query.CommittedInstanceID(),query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics(),
@@ -152,7 +158,7 @@ float4 Accumulate(float4 current,float3 world,float3 lo,float3 hi)
 {
     // The water receiver can be stationary while the reflected actor moves.
     // Preserve the dynamic-hit tag internally; never reuse that history.
-    if(HasHistory==0u||current.a!=1.0)return current;
+    if(HasHistory==0u||(current.a!=1.0&&current.a!=3.0))return current;
     float4 clip=mul(PreviousViewProjection,float4(world-PreviousPositionAdjust.xyz,1));
     if(!all(isfinite(clip))||abs(clip.w)<1e-5)return current;
     float2 uv=clip.xy/clip.w*float2(0.5,-0.5)+0.5;
@@ -163,7 +169,10 @@ float4 Accumulate(float4 current,float3 world,float3 lo,float3 hi)
     float oldDepth=PreviousRaw.Load(int3(p,0));
     if(!isfinite(oldDepth)||abs(oldDepth-depth)>0.0005)return current;
     float4 prior=PreviousResult.Load(int3(min(uint2(uv*float2(OutputSize)),OutputSize-1u),0));
-    if(!all(isfinite(prior))||prior.a!=1.0)return current;
+    if(!all(isfinite(prior))||prior.a!=current.a)return current;
+    // Changed source publications require current local radiance agreement.
+    float3 bound=max(abs(current.rgb)*0.25,0.002);
+    if((HistoryChanged!=0u||!ShadowClampHistory(Quality))&&any(abs(prior.rgb-current.rgb)>bound))return current;
     if(ShadowClampHistory(Quality))prior.rgb=clamp(prior.rgb,lo,hi);
     return lerp(prior,current,1.0/float(ShadowTemporalFrames(Quality)));
 }
@@ -189,7 +198,7 @@ void main(uint3 id:SV_DispatchThreadID)
     }
     bool direct=NativeIsSampled(p,OutputSize,Quality,Frame)&&!ShadowFilterDirectSamples(Quality);
     int radius=int(ShadowReconstructionRadius(Quality));
-    float4 sum=0;float total=0;bool dynamicHit=false;
+    float4 sum=0;float total=0;float sourceTag=0.0;bool mixedSources=false;
     float3 lo=65504.0,hi=0.0;
     [loop]for(int y=-radius;y<=radius;++y)[loop]for(int x=-radius;x<=radius;++x){
         int2 q=int2(p)+int2(x,y);
@@ -199,11 +208,13 @@ void main(uint3 id:SV_DispatchThreadID)
         float w=1.0/(1.0+float(x*x+y*y));
         float4 sample=Sparse[q];
         if(!all(isfinite(sample))||sample.a<=0.0)continue;
-        dynamicHit=dynamicHit||sample.a>1.0;
+        if(sourceTag==0.0)sourceTag=sample.a;
+        else if(sourceTag!=sample.a)mixedSources=true;
         sum+=float4(sample.rgb,1.0)*w;total+=w;lo=min(lo,sample.rgb);hi=max(hi,sample.rgb);
     }
     float4 current=direct?Sparse[p]:(total>0?sum/total:Fallback(reflect(direction,float3(0,0,1))));
-    if(!direct&&dynamicHit&&current.a>0.0)current.a=2.0;
+    // Mixed and dynamic sources are displayable but never temporal evidence.
+    if(!direct&&total>0.0)current.a=mixedSources?4.0:sourceTag;
     if(total<=0){lo=current.rgb;hi=current.rgb;}
     Result[p]=Accumulate(current,world,lo,hi);
 }

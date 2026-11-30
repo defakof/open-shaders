@@ -26,14 +26,18 @@ bool SecondaryVisible(float3 world,float3 n,float3 direction,float distance,uint
     ray.TMin=bias;
     ray.TMax=distance-bias*3.0;
     if(ray.TMax<=ray.TMin)return true;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,ray);
-    while(q.Proceed()){
-        if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE&&
-           AcceptAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),instanceCount))
-            q.CommitNonOpaqueTriangleHit();
+    // A zero static instance count is the missing/empty static scene contract.
+    // Dynamic secondary shading remains valid independently of static visibility.
+    [branch] if(instanceCount!=0u){
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,ray);
+        while(q.Proceed()){
+            if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE&&
+               AcceptAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),instanceCount))
+                q.CommitNonOpaqueTriangleHit();
+        }
+        if(q.CommittedStatus()!=COMMITTED_NOTHING)return false;
     }
-    if(q.CommittedStatus()!=COMMITTED_NOTHING)return false;
     if(characters!=0u){
         RayQuery<RAY_FLAG_FORCE_OPAQUE|RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> c;
         c.TraceRayInline(CharacterScene,RAY_FLAG_NONE,0xff,ray);

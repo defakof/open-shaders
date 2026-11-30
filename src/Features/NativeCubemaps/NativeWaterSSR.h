@@ -37,6 +37,7 @@ namespace NativeCubemaps
         winrt::com_ptr<ID3D11PixelShader> previousShader;
         winrt::com_ptr<ID3D11ShaderResourceView> previousView;
         uint64_t submissions=0, rejected=0, historySubmissions=0;
+        uint64_t missingMaterial=0,missingStatic=0,missingCharacters=0,missingDirect=0,missingEnvironment=0,unavailableSources=0;
         std::string failure;
     };
 }
