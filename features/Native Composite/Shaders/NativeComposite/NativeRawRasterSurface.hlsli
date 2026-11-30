@@ -13,6 +13,8 @@ struct RawRasterSurface
     bool borrowedLandscape;
     float packedSnow;
     // Local evaluator state only; never part of the four ABI v6 attachments.
+    // Material-frame policy; local evaluator state only, not raster MRT data.
+    float4 fresnelControls, fresnelScalars;
     bool terrainVariation;
     float2 terrainOffset1,terrainOffset2;
     float terrainTapWeight;

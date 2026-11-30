@@ -1157,7 +1157,7 @@ float GetSnowParameterY(float texProjTmp, float alpha)
 #	if defined(NATIVE_PBR_INPUT) && defined(DEFERRED) && defined(ENVMAP) && !defined(PARALLAX) && !defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(SPARKLE) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
 #		define NATIVE_CM_COVERAGE
 #	endif
-#	if defined(EMAT) || defined(NATIVE_CM_COVERAGE)
+#	if defined(EMAT) && !(defined(NATIVE_PBR_INPUT) && defined(DEFERRED))
 #		include "ExtendedMaterials/ExtendedMaterials.hlsli"
 #	endif
 
@@ -1318,32 +1318,39 @@ bool UseSkylightingShadowVisibility()
 
 #	if defined(NATIVE_PBR_INPUT) && defined(DEFERRED)
 #		include "Common/NativeInputCoverage.hlsli"
+#		include "Common/NativeExtendedMaterialMath.hlsli"
 
 // Legacy complex environment masks can displace the *coverage* lookup.
 // Explicit PARALLAX and TruePBR displacement instead retain original-UV
 // alpha in the baseline. This helper performs only the legacy cutout UV
 // calculation, never material radiance or shading.
 #		if defined(DO_ALPHA_TEST) && defined(NATIVE_CM_COVERAGE)
+float NativeCoverageHeight(Texture2D<float4> tex,SamplerState samp,float2 uv,float mip,bool varied,float2 a,float2 b,float weight)
+{
+    float first=tex.SampleLevel(samp,uv+(varied?a:0.0.xx),mip).a;
+    if(!varied) return first;
+    return NativeExtendedMaterialMath::HeightBlend(first,tex.SampleLevel(samp,uv+b,mip).a,weight);
+}
+#			define NATIVE_MESH_MARCH_NAME NativeCoverageMarch
+#			define NATIVE_MESH_MARCH_ARGUMENTS Texture2D<float4> tex, SamplerState samp, bool varied, float2 a, float2 b, float weight
+#			define NATIVE_MESH_MARCH_SAMPLE(UV,MIP) NativeCoverageHeight(tex,samp,UV,MIP,varied,a,b,weight)
+#			include "Common/NativeMeshParallaxMarch.hlsli"
 float2 NativeComplexCoverageUV(PS_INPUT input, uint eyeIndex, bool frontFace)
 {
 	float2 uv=input.TexCoord0.xy;
 	if (!SharedData::extendedMaterialSettings.EnableComplexMaterial) return uv;
-	const float epsilon=4.0/255.0;
 	float4 coarse=TexEnvMaskSampler.SampleLevel(SampEnvMaskSampler,uv,15.0);
-	bool grayscale=abs(coarse.x-coarse.y)<epsilon && abs(coarse.y-coarse.z)<epsilon && abs(coarse.x-coarse.z)<epsilon;
-	bool heightOnly=all(coarse.xyz<epsilon) && coarse.w>epsilon && coarse.w<1.0-epsilon;
-	if (!(coarse.w<1.0-epsilon && (!grayscale || heightOnly))) return uv;
-	StochasticOffsets offsets=(StochasticOffsets)0;
+	if (!NativeExtendedMaterialMath::IsComplexMask(coarse)) return uv;
+	float2 a=0.0,b=0.0; float weight=1.0;
 #			if defined(TERRAIN_VARIATION_MESH)
 	const bool applyMeshTV=(Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::TVMeshVariation)!=0;
-	if (applyMeshTV) offsets=ComputeStochasticOffsetsMesh(uv,input.Position.xy);
-	float h=applyMeshTV ? StochasticEffect(TexEnvMaskSampler,SampEnvMaskSampler,uv,offsets).w :
-		TexEnvMaskSampler.Sample(SampEnvMaskSampler,uv).w;
+	if (applyMeshTV) NativeExtendedMaterialMath::Variation(uv,1.0,a,b,weight);
 #			else
 	const bool applyMeshTV=false;
-	float h=TexEnvMaskSampler.Sample(SampEnvMaskSampler,uv).w;
 #			endif
-	if (!(h>epsilon && h<1.0-epsilon)) return uv;
+	float h0=TexEnvMaskSampler.SampleBias(SampEnvMaskSampler,uv+a,SharedData::MipBias).a;
+	float h=applyMeshTV?NativeExtendedMaterialMath::HeightBlend(h0,TexEnvMaskSampler.SampleBias(SampEnvMaskSampler,uv+b,SharedData::MipBias).a,weight):h0;
+	if (!NativeExtendedMaterialMath::HasLocalHeight(h)) return uv;
 	float3 viewPosition=mul(FrameBuffer::CameraView[eyeIndex],float4(input.WorldPosition.xyz,1.0)).xyz;
 	float3 viewDirection=-normalize(input.WorldPosition.xyz);
 	float3x3 basis=float3x3(input.TBN0,input.TBN1,input.TBN2);
@@ -1357,30 +1364,19 @@ float2 NativeComplexCoverageUV(PS_INPUT input, uint eyeIndex, bool frontFace)
 #			endif
 	basis=transpose(basis);
 	basis[0]=normalize(basis[0]); basis[1]=normalize(basis[1]); basis[2]=normalize(basis[2]);
-	DisplacementParams parameters;
-	parameters.DisplacementScale=1.0;
-	parameters.DisplacementOffset=0.0;
-	parameters.HeightScale=1.0;
-	parameters.FlattenAmount=0.0;
+	float flattenAmount=0.0;
 #			if !defined(MODELSPACENORMALS)
 	if (SharedData::extendedMaterialSettings.EnableParallaxWarpingFix) {
-		float3 normal=basis[2];
-		float3 fdx=ddx(input.WorldPosition.xyz), fdy=ddy(input.WorldPosition.xyz);
-		float fragmentSize=length(max(abs(fdx),abs(fdy)));
-		float3 flat=-cross(fdx,fdy);
-		if (fragmentSize>1e-8 && dot(flat,flat)>1e-12) {
-			float curvature=length(max(abs(ddx(normal)),abs(ddy(normal))))/fragmentSize;
-			float bend=saturate(1.0-dot(normal,normalize(flat))+curvature);
-			float facing=saturate(dot(normal,viewDirection));
-			parameters.FlattenAmount=saturate(saturate(1.0-2.0*facing)*bend/max(facing,0.0625));
-		}
+		float3 n=basis[2];
+		flattenAmount=NativeExtendedMaterialMath::ObjectFlatten(n,n+ddx(n),n+ddy(n),
+			ddx(input.WorldPosition.xyz),ddy(input.WorldPosition.xyz),viewDirection);
 	}
 #			endif
-	float noise=Random::InterleavedGradientNoise(Stereo::EyeStableNoiseCoord(input.Position.xy,SharedData::BufferDim.xy),SharedData::FrameCount);
-	float mip=ExtendedMaterials::GetMipLevel(uv,TexEnvMaskSampler);
-	float2 height=float2(0.5,0.0);
-	return ExtendedMaterials::GetParallaxCoords(viewPosition.z,uv,mip,viewDirection,basis,noise,
-		TexEnvMaskSampler,SampTerrainParallaxSampler,3,parameters,applyMeshTV,offsets,height);
+	uint width,height;
+	TexEnvMaskSampler.GetDimensions(width,height);
+	float mip=NativeExtendedMaterialMath::BaseMip(ddx(uv),ddy(uv),float2(width,height),SharedData::MipBias,true);
+	return NativeCoverageMarch(uv,mul(basis,viewDirection),1.0,mip,flattenAmount,1.0,
+		TexEnvMaskSampler,SampTerrainParallaxSampler,applyMeshTV,a,b,weight);
 }
 #		endif
 
@@ -1430,7 +1426,8 @@ PS_OUTPUT main(PS_INPUT input, uint primitive : SV_PrimitiveID, bool frontFace :
 	sampledAlpha = TexColorSampler.SampleBias(SampColorSampler, alphaUV, SharedData::MipBias).a;
 #					if defined(TERRAIN_VARIATION_MESH) && !defined(LANDSCAPE) && !(defined(EMAT) && defined(PARALLAX))
 	[branch] if ((Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::TVMeshVariation) != 0) {
-		StochasticOffsets coverageOffset = ComputeStochasticOffsetsMesh(uv, input.Position.xy);
+		StochasticOffsets coverageOffset;
+		NativeExtendedMaterialMath::Variation(uv,1.0,coverageOffset.offset1,coverageOffset.offset2,coverageOffset.tap1Weight);
 		sampledAlpha = StochasticEffectBias(TexColorSampler, SampColorSampler, alphaUV, coverageOffset, SharedData::MipBias, false, false).a;
 	}
 #					endif

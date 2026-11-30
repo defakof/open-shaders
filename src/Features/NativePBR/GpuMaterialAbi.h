@@ -52,6 +52,10 @@ namespace NativePBR
 	inline constexpr uint32_t kGpuLegacyComplexMask = 1u << 8;
 	inline constexpr uint32_t kGpuLegacyMaterial = 1u << 9;
 	inline constexpr uint32_t kGpuLegacyHeightAlpha = 1u << 10;
+	inline constexpr uint32_t kGpuLegacySpecularEvidence = 1u << 11;
+	inline constexpr uint32_t kGpuLegacyEnvironmentEvidence = 1u << 12;
+	inline constexpr uint32_t kGpuLegacyMultilayer = 1u << 13;
+	inline constexpr uint32_t kGpuLegacyLayerEvidence = 1u << 14;
 	// Previously reserved controls.y bits; the 304-byte record layout is unchanged.
 	inline constexpr uint32_t kGpuAuthoredRoleShift = 16u;
 	inline constexpr uint32_t kGpuAuthoredRoleMask = 0x7fu << kGpuAuthoredRoleShift;
@@ -111,7 +115,7 @@ namespace NativePBR
 		request(TextureRole::Displacement, SupportsOpaqueParallax(recipe) ||
 			(active & uint32_t(PBRFlags::InterlayerParallax)) != 0 ||
 			((active & uint32_t(PBRFlags::Fuzz)) != 0 && recipe.parameters.fuzzRoughnessTexture));
-		request(TextureRole::Features0, (active & (uint32_t(PBRFlags::Subsurface) | uint32_t(PBRFlags::TwoLayer))) != 0);
+		request(TextureRole::Features0, recipe.parameters.legacy.multilayerDeclared || (active & (uint32_t(PBRFlags::Subsurface) | uint32_t(PBRFlags::TwoLayer))) != 0);
 		request(TextureRole::Features1, (active & (uint32_t(PBRFlags::Fuzz) | uint32_t(PBRFlags::TwoLayer))) != 0);
 		return result;
 	}
@@ -245,6 +249,20 @@ namespace NativePBR
 		result.subsurfaceColor = { source.subsurfaceColor[0], source.subsurfaceColor[1], source.subsurfaceColor[2], 0 };
 		result.fuzzColor = { source.fuzzColor[0], source.fuzzColor[1], source.fuzzColor[2], 0 };
 		result.thinSurface = { source.thinSurfaceParameters[0], source.thinSurfaceParameters[1], source.thinSurfaceParameters[2], 0 };
+		// These fields have no authored specialized-PBR meaning in legacy records.
+		// Their interpretation is explicitly discriminated by controls.y below.
+		if(source.legacyMaterial) {
+			if(source.legacy.specular) {
+				const auto& v=*source.legacy.specular;
+				result.coatColor={v[0],v[1],v[2],v[3]};
+				result.fuzzColor[1]=v[4];
+			}
+			if(source.legacy.environmentScale) {
+				result.fuzzColor[0]=*source.legacy.environmentScale;
+				result.fuzzColor[2]=source.legacy.environmentUsesMask?1.0f:0.0f;
+			}
+			if(source.legacy.multilayer) result.subsurfaceColor=*source.legacy.multilayer;
+		}
 		result.glint = { source.glint.screenScale, source.glint.microfacetDensity, source.glint.roughness, source.glint.randomness };
 		result.projectedGlint = { source.projectedGlint.screenScale, source.projectedGlint.microfacetDensity, source.projectedGlint.roughness, source.projectedGlint.randomness };
 		result.properties = { source.pbrFlags, source.nifThinSurfaceFlags, source.clampMode, a_recipe.issues };
@@ -256,6 +274,10 @@ namespace NativePBR
 			(source.legacyComplexMask && ActiveOpaquePbrFlags(a_recipe) == 0u ? kGpuLegacyComplexMask : 0u) |
 			(source.legacyMaterial ? kGpuLegacyMaterial : 0u) |
 			(source.legacyHeightAlpha ? kGpuLegacyHeightAlpha : 0u) |
+			(source.legacyMaterial && source.legacy.specular ? kGpuLegacySpecularEvidence : 0u) |
+			(source.legacyMaterial && source.legacy.environmentScale ? kGpuLegacyEnvironmentEvidence : 0u) |
+			(source.legacyMaterial && source.legacy.multilayerDeclared ? kGpuLegacyMultilayer : 0u) |
+			(source.legacyMaterial && source.legacy.multilayer ? kGpuLegacyLayerEvidence : 0u) |
 			((GpuAuthoredTextureRoles(a_recipe) << kGpuAuthoredRoleShift) & kGpuAuthoredRoleMask) |
 			(source.textureSetParametersResolved ? kGpuResolvedParameters : 0u) |
 			((source.nativeIceProfile <= 5u ? source.nativeIceProfile : 0u) << kGpuIceProfileShift) |

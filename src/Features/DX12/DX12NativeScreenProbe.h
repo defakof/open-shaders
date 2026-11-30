@@ -8,6 +8,7 @@
 #include "DX12GpuRetirement.h"
 #include "DX12MaterialFrameContract.h"
 #include "Features/NativePBR/NativeRawInputCapture.h"
+#include "Features/NativePBR/NativeFresnelPolicy.h"
 #include "Features/NativePBR/SpecializedMaterialAbi.h"
 #include "../../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Utils/FileSystem.h"
@@ -45,8 +46,12 @@ namespace DX12Native
 			float mipBias;
 			uint32_t projectionRows, projectionFrame, hasRawInput, quality, transformCount, rasterBindingCount, rasterRecordCount, sceneRecordCount, rasterSourceCount, hasSecondaryScene, hasRasterRayMapping, rasterPreparedSourceCount;
 			uint32_t diagnosticRayProbe, diagnosticGates;
+			uint32_t fresnelPadding;
+			NativePBR::FresnelPolicy fresnel;
 		};
-		static_assert(sizeof(Camera) <= 256);
+		static_assert(offsetof(Camera,fresnel)==240);
+		static_assert(sizeof(Camera)==272);
+		static constexpr uint32_t kCameraBytes=(sizeof(Camera)+255u)&~255u;
 		struct OutputAllocation
 		{
 			winrt::com_ptr<ID3D12Resource> resource, rayIdentity, materialLobes, specializedDirectory, specializedPool;
@@ -100,6 +105,7 @@ namespace DX12Native
 		struct RasterPreparation
 		{
 			uint32_t scope = 0, queuedFrame = 0, budgetRejected = 0;
+			uint64_t retirementRevision=0;
 			uint64_t revision = 0;
 			std::vector<Source> sources, requestedSources;
 			std::shared_ptr<const Eval> seed, previous;
@@ -133,7 +139,9 @@ namespace DX12Native
 		std::weak_ptr<Util::RuntimeTaskGate> blockedRasterGate;
 		uint64_t blockedRasterGeneration = 0;
 		uint32_t rasterCacheScope = 0, lastRasterFailure = UINT32_MAX;
-		static constexpr size_t kMaxRasterPreparationSources = 32768;
+		uint64_t publishedRetirementRevision=0;
+		// Layer indices are 32-bit. Memory and scheduler admission, not an
+		// arbitrary geometry-binding count, constrain the prepared batch.
 		static constexpr uint64_t kMaxRasterSnapshotBytes = 32ull * VideoMemoryBudget::kMiB;
 
 		// Source identities are immutable snapshots, not frame-local ordinals.
@@ -192,8 +200,10 @@ namespace DX12Native
 		{
 			ZoneScopedN("NativePBR::AdmitRasterPreparation");
 			if (!gate || !rasterAuthority || rasterJob) return;
+			const uint64_t retirement=geometryOwner?geometryOwner->MaterialRetirementRevision():0u;
 			if (failedRasterPreparation && failedRasterPreparation->scope == scope &&
-				failedRasterPreparation->catalog == catalog && failedRasterPreparation->seed == seed && !rasterRetryPermission.admitted) {
+				failedRasterPreparation->catalog == catalog && failedRasterPreparation->seed == seed &&
+				failedRasterPreparation->retirementRevision==retirement && !rasterRetryPermission.admitted) {
 				const auto mapped = MapRasterSources(sources, failedRasterPreparation->requestedSources);
 				if (std::ranges::none_of(mapped, [](uint32_t row) { return row == UINT32_MAX; })) return;
 			}
@@ -212,6 +222,7 @@ namespace DX12Native
 			account(sources);
 			const auto ownedSources=geometryOwner ? geometryOwner->GeometryMaterialSources() : std::vector<Source>{};
 			const auto ownedRows=MapRasterSources(ownedSources,rasterSources);
+			account(ownedSources);
 			if (rasterCacheScope == scope) account(rasterSources);
 			const auto admission=gate->TryReserveDetailed(Util::RuntimePreparationLane::Material, snapshotBytes);
 			TracyPlot("NativePBR::AdmittedSnapshotBytes", int64_t(gate->SnapshotBytes()));
@@ -230,12 +241,13 @@ namespace DX12Native
 			job->snapshotMemory = admission.snapshotOwnership;
 			job->requestedSources.assign(sources.begin(), sources.end());
 			job->scope=scope; job->queuedFrame=frame; job->revision=++nextRasterRevision; job->catalog=std::move(catalog);
+			job->retirementRevision=retirement;
 			job->seed=std::move(seed); job->previous=rasterCache;
 			uint64_t bytes=0;
 			std::unordered_set<const DX12::PreparedMaterialSource*> unique;
 			const auto append=[&](const Source& source) {
 				if (!source || unique.contains(source.get())) return;
-				if (job->sources.size()>=kMaxRasterPreparationSources) { ++job->budgetRejected; return; }
+				if (job->sources.size()>=size_t(UINT32_MAX)/8u) { ++job->budgetRejected; return; }
 				const auto size=source->ByteSize();
 				if (size>kMaxRasterSnapshotBytes-bytes) { ++job->budgetRejected; return; }
 				bytes+=size; unique.insert(source.get()); job->sources.push_back(source);
@@ -261,6 +273,10 @@ namespace DX12Native
 			} else {
 				for (const auto& source:sources) append(source);
 			}
+			// Admit off-screen geometry with a new source revision after current
+			// resident and visible dependencies, using the same scheduler budget.
+			for(size_t i=0;i<ownedSources.size();++i)
+				if(!reuse || ownedRows[i]==UINT32_MAX) append(ownedSources[i]);
 			static std::atomic<uint64_t> nextBatchIdentity{1};
 			job->authority = rasterAuthority;
 			Acquisition::Status request;
@@ -434,6 +450,7 @@ namespace DX12Native
 			}
 			bool parallaxEnabled = false, parallaxShadows = false, terrainHeightShadows = false;
 			uint32_t materialPolicy = 0;
+			NativePBR::FresnelPolicy fresnel;
 			uint32_t rawInputDraws = 0;
 			std::shared_ptr<const NativePBR::RawInputFrame> rawRasterEvidence;
 			std::shared_ptr<const Eval> rasterMaterialEvaluation;
@@ -529,6 +546,7 @@ namespace DX12Native
 			CancelRasterPreparation(); failedRasterPreparation.reset(); rasterCache.reset(); rasterCatalog.reset(); rasterSources.clear();
 			unavailableRaster.reset(); unavailableSeed.reset();
 			rasterCacheScope=0; lastRasterFailure=UINT32_MAX;
+			publishedRetirementRevision=0;
 			if (rasterAuthority && rasterResidencyTicket) (void)rasterAuthority->Cancel(rasterResidencyTicket);
 			if (rasterAuthority && rasterRetryPermission.ticket) (void)rasterAuthority->Cancel(rasterRetryPermission.ticket);
 			rasterResidencyTicket = {}; rasterRetryPermission = {};
@@ -618,7 +636,7 @@ namespace DX12Native
 			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,uint32_t materialPolicy=0,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr,
-			std::shared_ptr<Acquisition::Coordinator> authority=nullptr, const AccelerationWorker* geometryOwner=nullptr)
+			std::shared_ptr<Acquisition::Coordinator> authority=nullptr, const AccelerationWorker* geometryOwner=nullptr, NativePBR::FresnelPolicy fresnel={})
 		{
 			if (rasterAuthority != authority) {
 				Reset();
@@ -779,7 +797,9 @@ namespace DX12Native
 						std::ranges::any_of(rasterRemap,[&](uint32_t row) {
 							return row<selectedRaster->bindingNeedsTextureRetry.size() && selectedRaster->bindingNeedsTextureRetry[row]!=0u;
 						});
-					if (!selectedRaster || !CompatibleTextureNamespace(selectedRaster.get(),desiredSeed.get()) || retryIncomplete ||
+					const bool ownershipRetired=geometryOwner && !preparedJob &&
+						geometryOwner->MaterialRetirementRevision()!=publishedRetirementRevision;
+					if (!selectedRaster || !CompatibleTextureNamespace(selectedRaster.get(),desiredSeed.get()) || retryIncomplete || ownershipRetired ||
 						[&] {
 								for (size_t i=0; i<sources.size(); ++i)
 									if (sources[i] && rasterRemap[i]==UINT32_MAX) return true;
@@ -829,8 +849,13 @@ namespace DX12Native
 				const uint64_t identityBytes=uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kRayIdentityStride;
 				const uint64_t meshShadowBytes=(materialPolicy & 7u) != 0u && parallaxShadowEnabled ?
 					uint64_t(pitchPixels)*gridHeight*MaterialFrameContract::kParallaxShadowStride : 0u;
-				const bool requestTerrainShadow=meshShadowBytes && (materialPolicy&5u)!=0u &&
-					selectedRaster && selectedRaster->hasRasterLandscape;
+				// The optional tail plane is shared by terrain weights and mesh
+				// variation witnesses; only one representation is used per receiver.
+				const bool requestTerrainShadow=meshShadowBytes &&
+					(((materialPolicy&5u)!=0u && selectedRaster && selectedRaster->hasRasterLandscape) ||
+					 (rawInputs && std::ranges::any_of(rawInputs->drawRecords,[](const auto& draw) {
+						 return (draw.extraFeatureDescriptor&(1u<<10u))!=0u;
+					 })));
 				const uint64_t requestedShadowBytes=meshShadowBytes*(requestTerrainShadow?2u:1u);
 				const auto layout=NativePBR::SpecializedMaterial::Plan(gridWidth,gridHeight);
 				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX) {
@@ -974,7 +999,7 @@ namespace DX12Native
 					slot->readback=Eval::Buffer(device,kTimestampOffset+16,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
 					slot->timing.Initialize(device,backend.commandQueue.get());
 				}
-				slot->camera=Eval::Buffer(device,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+				slot->camera=Eval::Buffer(device,kCameraBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
 				const Camera constants{slot->raster->camera.CameraProjInverse,slot->raster->camera.CameraViewInverse,
 					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,materialPolicy,parallaxWarpFixEnabled ? 1u : 0u,(shadowPlane ? 1u : 0u)|(terrainShadowPlane ? 2u : 0u),std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
 					slot->rasterEvaluation ? slot->rasterEvaluation->instanceCount : 0u,
@@ -982,7 +1007,7 @@ namespace DX12Native
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
 					slot->scene ? 1u : 0u, mappedScene ? 1u : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->rasterSourceCount : 0u,
-					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u};
+					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u, 0u, fresnel};
 				void* mapped=nullptr; const D3D12_RANGE noRead{};
 				Eval::Check(slot->camera->Map(0,&noRead,&mapped));
 				std::memcpy(mapped,&constants,sizeof(constants)); slot->camera->Unmap(0,nullptr);
@@ -1160,6 +1185,7 @@ namespace DX12Native
 					rasterCache=pending->rasterEvaluation;
 					rasterCatalog=preparedJob->catalog;
 					rasterCacheScope=preparedJob->scope;
+					publishedRetirementRevision=preparedJob->retirementRevision;
 					rasterSources=std::move(preparedJob->sources);
 					rasterJob.reset();
 					lastRasterFailure=UINT32_MAX;
@@ -1177,6 +1203,7 @@ namespace DX12Native
 					materialFrame->specializedCapacity=pending->output->specializedCapacity;
 					materialFrame->specializedAllocationBytes=pending->output->specializedAllocationBytes;
 					materialFrame->materialPolicy=materialPolicy;
+					materialFrame->fresnel=fresnel;
 					materialFrame->parallaxEnabled=(materialPolicy & 7u)!=0u;
 					materialFrame->parallaxShadows=shadowPlane;
 					materialFrame->terrainHeightShadows=terrainShadowPlane;

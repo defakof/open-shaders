@@ -10,6 +10,7 @@
 #include "Features/NativeIBL/NativeIBL.h"
 #include "Features/NativePBR/NativePBRFrameProducer.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/NativeLegacyMaterialCapture.h"
 #include "Features/NativePBR/ProceduralAppearancePolicy.h"
 #include "Features/NativePBR/MaterialCatalog.h"
 #include "DX12PreparedMaterialFrame.h"
@@ -817,6 +818,11 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	// Evaluate after the opaque boundary so the raw FXC publication and final
 	// depth belong to the same frame. The early hook only establishes readiness.
 	if (!opaqueReady) return;
+	// Infrequent ownership sweep, not a frame-age eviction. Engine references
+	// determine lifetime; visibility never participates in the decision.
+	if(frame%120u==0u) acceleration.RetireUnownedGeometryMaterials([&](uintptr_t key) {
+		proceduralPlacementWitnesses.erase(key);
+	});
 	const auto world = GetWorldFrame(frame, globals::state->frameCount);
 	if (!world) { if (frame % 120u == 0u) logger::warn("[D01] frame={} NativePBR rejected: missing current world camera pluginFrame={}", frame, globals::state->frameCount); return; }
 	const float2 viewport{ float(world->width), float(world->height) };
@@ -1471,6 +1477,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::TryReuseOrd
 	live.authoredShaderFlags = NativePBR::ReadAuthoredFlags(*property);
 	++draws.nifParameterReads;
 	NativePBR::ReadNifParameters(*property, live.nifThinSurface, live.nifFuzz);
+	live.legacy = NativePBR::CaptureLegacyMaterial(*material,live.authoredShaderFlags.value_or(flags));
 	live.alpha = material->materialAlpha;
 	live.clampMode = material->textureClampMode;
 	++draws.materialUvReads;
@@ -1553,6 +1560,7 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 			const auto* material = static_cast<const RE::BSLightingShaderMaterialBase*>(property->material);
 			materialIdentity = reinterpret_cast<uintptr_t>(material);
 			if (!witness.material) {
+				scalars.legacy = NativePBR::CaptureLegacyMaterial(*material,scalars.authoredShaderFlags.value_or(scalars.observedShaderFlags));
 				scalars.alpha = material->materialAlpha;
 				scalars.clampMode = material->textureClampMode;
 			}

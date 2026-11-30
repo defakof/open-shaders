@@ -2,6 +2,9 @@
 
 #include "Utils/UI.h"
 #include "Globals.h"
+#include "Features/VanillaFresnel.h"
+#include <cmath>
+#include <algorithm>
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/D3D.h"
@@ -96,11 +99,25 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 	const auto stamp = rawInputs->stamp;
 	auto projected = projection ? projection->GetSubmitted(stamp) : nullptr;
 	const auto extended = GetExtendedMaterialSettings();
+	FresnelPolicy fresnel{};
+	const auto& vanilla=globals::features::vanillaFresnel;
+	if (vanilla.loaded && vanilla.settings.Enable) {
+		const auto& settings=vanilla.settings;
+		const auto finite=[](float value,float fallback,float low,float high) {
+			return std::isfinite(value)?std::clamp(value,low,high):fallback;
+		};
+		fresnel.controls={1.0f,finite(settings.ComplexMaterialF0Multiplier,1.0f,0.0f,16.0f),
+			finite(settings.MinF0,0.02f,0.0f,1.0f),finite(settings.RoughnessMultiplier,1.0f,0.0f,16.0f)};
+		fresnel.scalars={finite(settings.BaseF0Multiplier,0.32f,0.0f,16.0f),
+			finite(settings.SpecularRoughnessBlend,1.0f,0.0f,1.0f),
+			finite(settings.CubemapToF0Multiplier,1.0f,0.0f,16.0f),
+			settings.EnableEyeSpecialHandling?1.0f:0.0f};
+	}
 	const bool collectCoverage = globals::state && globals::state->IsDeveloperMode() && frame % kDeveloperCoverageInterval == 0;
 	probe->Dispatch(backend, std::move(raster), std::move(scene), frame, width, height, true, true, collectCoverage,
 		extended.Mask(), extended.warp != 0, extended.shadows != 0,
 		globals::state->GetMaterialMipBias(Util::GetTemporal()), std::move(projected), std::move(rawInputs), quality,
-		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition), geometryOwner);
+		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition), geometryOwner, fresnel);
 }
 
 bool NativePBR::FrameProducer::PublishProjection(const GraphicsBackend& backend, DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,

@@ -15,6 +15,7 @@ struct NativeParallaxShadowSample {
     float terrainTapWeight;
 };
 static const uint NativeTerrainShadowTag=0x80000000u;
+static const uint NativeMeshVariationShadowTag=1u<<20u;
 NativeParallaxShadowSample ReadNativeParallaxShadow(ByteAddressBuffer lobes, uint offset)
 {
     NativeParallaxShadowSample sample=(NativeParallaxShadowSample)0;

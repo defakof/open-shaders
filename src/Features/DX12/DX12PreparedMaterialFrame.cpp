@@ -70,8 +70,8 @@ namespace DX12Native
 		const uint32_t iceProfile = catalog && !source.textureSetEditorId.empty() ? catalog->FindIceProfile(source.textureSetEditorId) : 0u;
 		const bool legacyEnvironment = !pbr && (flags & kEnvironmentMapping) != 0;
 		const bool legacyParallax = !pbr && (flags & kParallax) != 0;
-		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax && iceProfile < 2u) return {};
-		const bool multilayer = !pbr && HasFlag(flags, F::kMultiLayerParallax);
+		const bool multilayer = !pbr && (HasFlag(flags, F::kMultiLayerParallax) || source.legacy.multilayerDeclared);
+		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax && !multilayer && iceProfile < 2u) return {};
 		const uint64_t liveFlags = flags | source.observedShaderFlags;
 		// Only an explicitly opted-in raster recipe with a captured opaque
 		// geometry witness may omit appearance resources. Preserve alpha,
@@ -85,7 +85,6 @@ namespace DX12Native
 			!HasFlag(liveFlags, F::kTreeAnim) && !HasFlag(liveFlags, F::kGlowMap) &&
 			!(liveFlags & ((1ull << 12u) | kParallax)) &&
 			(!legacyEnvironment || multilayer);
-		if (multilayer && !earlyIce) return {};
 		if (secondaryIceWitness && !earlyIce && !source.authoredShaderFlags) return {};
 		if (HasFlag(liveFlags, F::kLODLandscape) || HasFlag(liveFlags, F::kMultiTextureLandscape) ||
 			HasFlag(liveFlags, F::kRefraction) || HasFlag(liveFlags, F::kTempRefraction) ||
@@ -108,6 +107,9 @@ namespace DX12Native
 				material.texturePaths[role] = source.texturePaths[slots[role]];
 		} else {
 			material.legacyMaterial = true;
+			material.legacy = source.legacy;
+			material.legacy.multilayerDeclared = multilayer;
+			if(multilayer) material.texturePaths[5] = source.legacy.layerPath;
 			material.legacyComplexMask = legacyEnvironment;
 			material.texturePaths[0] = source.texturePaths[0];
 			material.texturePaths[1] = source.texturePaths[1];

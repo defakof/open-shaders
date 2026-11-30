@@ -2,6 +2,7 @@
 
 #include "Globals.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/NativeLegacyMaterialCapture.h"
 #include "RE/B/BGSMaterialObject.h"
 #include "RE/B/BGSMovableStatic.h"
 #include "RE/B/BSGeometry.h"
@@ -277,6 +278,7 @@ namespace DX12
 			NativePBR::ReadNifParameters(*property, source->nifThinSurface, source->nifFuzz);
 			source->vertexStride = extracted.stride;
 			source->vertexCount = extracted.vertexCount;
+			source->legacy = NativePBR::CaptureLegacyMaterial(*material,source->authoredShaderFlags.value_or(source->observedShaderFlags));
 			source->alpha = material->materialAlpha;
 			source->clampMode = material->textureClampMode;
 			source->uvTransform = { material->texCoordOffset[0].x, material->texCoordOffset[0].y,

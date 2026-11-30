@@ -1,4 +1,5 @@
 #pragma once
+#include "NativeLegacyMaterialParameters.h"
 
 #include <array>
 #include <algorithm>
@@ -67,6 +68,7 @@ namespace NativePBR
 		// slot 5 is a vanilla complex/environment mask, not a PBR RMAOS map.
 		bool legacyComplexMask = false;
 		bool legacyMaterial = false, legacyHeightAlpha = false;
+		LegacyMaterialParameters legacy;
 		std::array<std::array<float, 4>, 2> uvOffsetScale{ { { 0, 0, 1, 1 }, { 0, 0, 1, 1 } } };
 		float materialAlpha = 1.0f;
 		float roughnessScale = 1.0f, displacementScale = 1.0f, specularLevel = 0.04f;
@@ -112,7 +114,7 @@ namespace NativePBR
 			a_data.coatStrength, a_data.coatRoughness, a_data.coatSpecularLevel, a_data.subsurfaceOpacity,
 			a_data.fuzzWeight, a_data.subsurfaceBalance, a_data.fuzzRoughness,
 			a_data.projectedRoughness, a_data.projectedSpecularLevel };
-		if (!floats(scalars) || a_data.landscapeTileCount > a_data.landscapeTiles.size())
+		if (!a_data.legacy.IsFinite() || !floats(scalars) || a_data.landscapeTileCount > a_data.landscapeTiles.size())
 			return false;
 		for (const auto& tile : a_data.landscapeTiles)
 			if (!finite(tile.roughnessScale) || !finite(tile.displacementScale) || !finite(tile.specularLevel) || !glint(tile.glint))

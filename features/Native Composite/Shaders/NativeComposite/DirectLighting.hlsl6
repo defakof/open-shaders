@@ -262,6 +262,18 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
 #else
     if (ParallaxShadows!=0u) shadow=ReadNativeParallaxShadow(MaterialLobes,MaterialPitch*Size.y+offset);
 #endif
+    if((shadow.textureAndMode&NativeMeshVariationShadowTag)!=0u &&
+       (shadow.textureAndMode&NativeTerrainShadowTag)==0u) {
+        if((ParallaxShadows&2u)!=0u) {
+#ifdef NATIVE_SPECIALIZED_V2_RUNTIME
+            uint variationOffset=MaterialPitch*Size.y+offset;
+#else
+            uint variationOffset=2u*MaterialPitch*Size.y+offset;
+#endif
+            shadow.terrainOffsets=asfloat(MaterialLobes.Load4(variationOffset));
+            shadow.terrainTapWeight=asfloat(MaterialLobes.Load(variationOffset+16u));
+        } else shadow=(NativeParallaxShadowSample)0;
+    }
     float viewDistance=length(deltaView);
     NativeTerrainField terrainField; float terrainWeights[8]; float4 terrainVariation; float terrainTapWeight,terrainReference;
     bool terrainReady=NativePrepareTerrainShadow(shadow,offset,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference);

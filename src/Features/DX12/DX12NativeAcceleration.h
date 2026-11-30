@@ -185,15 +185,34 @@ namespace DX12Native
 			return sources;
 		}
 
-		// Only engine scope/session transitions release source ownership.
-		// Acceleration Reset(), BLAS/TLAS rebuilds and GPU residency do not.
-		void ReleaseGeometryMaterials() { geometryMaterials.clear(); }
+		// Release only when our reference is the last remaining geometry owner.
+		// A culled, occluded, temporarily untraced or off-screen geometry is not
+		// retired. Submitted GPU jobs own their independent immutable snapshots.
+		template<class OnRetire>
+		void RetireUnownedGeometryMaterials(OnRetire&& onRetire)
+		{
+			for(auto it=geometryMaterials.begin();it!=geometryMaterials.end();) {
+				const auto& geometry=it->second.geometry;
+				if(geometry && geometry->parent==nullptr && geometry->GetRefCount()==1u) {
+					onRetire(reinterpret_cast<uintptr_t>(it->first));
+					it=geometryMaterials.erase(it);
+					++materialRetirementRevision;
+				} else ++it;
+			}
+		}
+		uint64_t MaterialRetirementRevision() const { return materialRetirementRevision; }
+		// Engine scope/session transitions also invalidate all owned sources.
+		void ReleaseGeometryMaterials() {
+			if(!geometryMaterials.empty()) ++materialRetirementRevision;
+			geometryMaterials.clear();
+		}
 
 		/** @brief True when the matching whole-cell build exceeded available DXGI budget. */
 		bool WholeCellBudgetDeferred(uint64_t revision) const;
 
 	private:
 		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
+		uint64_t materialRetirementRevision=0;
 		struct State;
 		void RequestImpl(std::shared_ptr<const DX12::Grid> a_grid, bool staged);
 		static void TrySchedule(const std::shared_ptr<State>& a_state);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Feature.h"
+#include "Features/NativePBR/NativeLegacyMaterialParameters.h"
 #include "NativeCasterSource.h"
 #include "RE/B/BSTEvent.h"
 #include "RE/P/PositionPlayerEvent.h"
@@ -73,6 +74,7 @@ namespace DX12
 		std::string rasterMaterialObjectEditorId; // reference-local override
 		uint32_t vertexStride = 0, vertexCount = 0;
 		uint32_t uvOffset = UINT32_MAX, normalOffset = UINT32_MAX, tangentOffset = UINT32_MAX, colorOffset = UINT32_MAX;
+		NativePBR::LegacyMaterialParameters legacy;
 		float alpha = 1.0f;
 		int32_t clampMode = -1;
 		std::array<float, 4> uvTransform{};
@@ -106,7 +108,7 @@ namespace DX12
 		bool operator==(const PreparedMaterialSource&) const = default;
 		uint64_t ByteSize() const
 		{
-			uint64_t bytes = sizeof(PreparedMaterialSource) + vertexBytes.size() + textureSetEditorId.size() + rasterMaterialObjectEditorId.size() +
+			uint64_t bytes = sizeof(PreparedMaterialSource) + legacy.layerPath.size() + vertexBytes.size() + textureSetEditorId.size() + rasterMaterialObjectEditorId.size() +
 				discoveryTxstPlugin.size() + discoveryMeshPath.size() + discoveryShapeName.size();
 			for (const auto& path : texturePaths)
 				bytes += path.size();

@@ -49,6 +49,7 @@ cbuffer Constants : register(b0)
     uint SecondaryLightCount,SecondaryFoliage;
     uint SecondaryMaterialControls,SecondaryProjectionRows;
     uint CharacterVertexCount,CharacterTriangleCount,CharacterPartCount,CharacterMoverCount;
+    float4 NativeFresnelControls,NativeFresnelScalars;
 };
 #include "NativeSecondaryReflection.hlsli"
 cbuffer DispatchPhase : register(b1) { uint Phase; };

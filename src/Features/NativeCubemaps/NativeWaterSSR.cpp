@@ -31,8 +31,10 @@ namespace
         float4 secondarySunDirection,secondarySunRadiance;
         uint32_t secondaryLightCount,secondaryFoliage,secondaryMaterialControls,secondaryProjectionRows;
         uint32_t characterVertices,characterTriangles,characterParts,characterMovers;
+        NativePBR::FresnelPolicy fresnel;
     };
-    static_assert(sizeof(Constants)==480);
+    static_assert(offsetof(Constants,fresnel)==480);
+    static_assert(sizeof(Constants)==512);
     constexpr UINT kTextureOffset=7;
     constexpr UINT kHistoryOffset=kTextureOffset+NativePBR::kGpuTextureDescriptorCapacity;
     constexpr UINT kProjectionOffset=kHistoryOffset+3;
@@ -309,7 +311,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             direct->directional.direction,direct->directional.radiance,
             direct->lightCount,uint32_t(direct->foliageScattering),
             (material.materialPolicy<<2u)|(uint32_t(material.parallaxShadows)<<1u),projection?projection->rowCount:0u,
-            actor?actor->vertices:0u,actor?actor->triangles:0u,actor?actor->parts:0u,characterView.moverCount};
+            actor?actor->vertices:0u,actor?actor->triangles:0u,actor?actor->parts:0u,characterView.moverCount,material.fresnel};
         void* mapped=nullptr;const D3D12_RANGE noRead{};
         DX::ThrowIfFailed(slot->constants->Map(0,&noRead,&mapped));
         std::memcpy(mapped,&constants,sizeof(constants));slot->constants->Unmap(0,nullptr);

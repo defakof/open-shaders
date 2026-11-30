@@ -183,13 +183,16 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     // rough reflection rays. Primary raster gradients remain unchanged.
     float lod=clamp(log2(max(1.0,distance*max(footprint,0.001)/16.0)),0.0,8.0);
     bool rawUsed;NativeCoatSample coat;NativeParallaxShadowSample height;
+    RawRasterSurface materialContext=(RawRasterSurface)0;
+    materialContext.fresnelControls=NativeFresnelControls;
+    materialContext.fresnelScalars=NativeFresnelScalars;
     float3 tangent=normalize(cross(rayDirection,abs(rayDirection.z)<0.99?float3(0,0,1):float3(0,1,0)));
     float3 bitangent=cross(rayDirection,tangent);
     float footprintWorld=max(0.01,distance*max(footprint,0.001)*0.01);
     float noise=NativeEmitterRandom(NativeEmitterHash(pixel.x^NativeEmitterHash(pixel.y)^frame),0x68bc21ebu);
     Sample s=EvaluateMaterial(instanceCount,instance,primitive,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
-        materialControls>>2u,(materialControls&(1u<<7u))!=0u,(materialControls&2u)!=0u,lod,projectionRow,world,noise,(RawRasterSurface)0,rawUsed,coat,height);
+        materialControls>>2u,(materialControls&(1u<<7u))!=0u,(materialControls&2u)!=0u,lod,projectionRow,world,noise,materialContext,rawUsed,coat,height);
     return ShadeNativeSecondarySurface(s,coat,height,worldToObject,front,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }
@@ -267,11 +270,14 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
     float footprintWorld=max(0.01,distance*max(footprint,0.001)*0.01);
     float noise=NativeEmitterRandom(NativeEmitterHash(pixel.x^NativeEmitterHash(pixel.y)^frame),0x68bc21ebu);
     bool rawUsed;NativeCoatSample coat;NativeParallaxShadowSample height;
+    RawRasterSurface materialContext=(RawRasterSurface)0;
+    materialContext.fresnelControls=NativeFresnelControls;
+    materialContext.fresnelScalars=NativeFresnelScalars;
     Sample s=EvaluateMaterialTriangle(binding,material,triData,0u,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),
         mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
         materialControls>>2u,(materialControls&(1u<<7u))!=0u,
-        (materialControls&2u)!=0u,lod,0xffffffffu,world,noise,(RawRasterSurface)0,rawUsed,coat,height);
+        (materialControls&2u)!=0u,lod,0xffffffffu,world,noise,materialContext,rawUsed,coat,height);
     return ShadeNativeSecondarySurface(s,coat,height,worldToObject,front,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }

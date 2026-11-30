@@ -2,6 +2,7 @@
 #define NATIVE_MATERIAL_SURFACE_HLSLI
 #include "NativeSurface.hlsli"
 #include "NativeRawRasterSurface.hlsli"
+#include "Common/NativeExtendedMaterialMath.hlsli"
 #include "NativeIceMaterial.hlsli"
 #ifndef NATIVE_PROCEDURAL_ICE
 #define NATIVE_PROCEDURAL_ICE 1
@@ -58,21 +59,11 @@ bool NativeTriangleDifferential(float3 ray, float3 rayOffset, float rayScale,
 // Extended Materials' object warp fix: preserve height scale and flatten the
 // view-ray slope only at bent, grazing surfaces. Use world-space derivatives
 // so instance scale does not change the curvature calculation.
-float NativeParallaxFlatten(float3 normal, float3 normalX, float3 normalY,
-    float3 positionX, float3 positionY, float3 viewWorld)
+float NativeParallaxFlatten(float3 normal,float3 normalX,float3 normalY,float3 positionX,float3 positionY,float3 viewWorld)
 {
-    float fragmentSize=length(max(abs(positionX),abs(positionY)));
-    float3 flat=-cross(positionX,positionY);
-    if (!isfinite(fragmentSize) || fragmentSize<=0.0 || !all(isfinite(flat)) ||
-        dot(flat,flat)<=0.0 || !all(isfinite(normal)) || !all(isfinite(normalX)) ||
-        !all(isfinite(normalY)) || !all(isfinite(viewWorld))) return 0.0;
-    float curvature=length(max(abs(normalX-normal),abs(normalY-normal)))/fragmentSize;
-    float smoothness=saturate(1.0-dot(normal,normalize(flat)));
-    float facing=saturate(dot(normal,viewWorld));
-    float bend=saturate(smoothness+curvature);
-    return saturate(saturate(1.0-2.0*facing)*bend/max(facing,0.0625));
+    return NativeExtendedMaterialMath::ObjectFlatten(normal,normalX,normalY,positionX,positionY,viewWorld);
 }
-float NativeParallaxMarchMip(uint textureIndex, float2 dx, float2 dy, float viewDistance, bool validGradients, float mipBias, out float shadowMip)
+float NativeParallaxMarchMip(uint textureIndex, float2 dx, float2 dy, float viewDistance, bool validGradients, float mipBias, bool complexHeight, out float shadowMip)
 {
     uint width,height,layers,levels;
 #if defined(NATIVE_CHARACTER_REFLECTION)
@@ -81,54 +72,24 @@ float NativeParallaxMarchMip(uint textureIndex, float2 dx, float2 dy, float view
     else
 #endif
         Textures[NonUniformResourceIndex(textureIndex)].GetDimensions(0u,width,height,layers,levels);
-    float baseMip=0.0;
-    if (validGradients) {
-        float2 dxSize=dx*float2(width,height), dySize=dy*float2(width,height);
-        // Extended Materials uses the shorter gradient for its height footprint.
-        float footprint=min(dot(dxSize,dxSize),dot(dySize,dySize));
-        if (isfinite(footprint)) baseMip=max(0.5*log2(max(footprint,1.0)),0.0);
-    }
-    // Match Extended Materials::ComputeParallaxMarchMip, using the native hit distance.
-    baseMip=floor(max(baseMip+mipBias,0.0));
+    float baseMip=NativeExtendedMaterialMath::BaseMip(validGradients?dx:0.0.xx,validGradients?dy:0.0.xx,
+        float2(width,height),mipBias,complexHeight);
+    // The protected baseline passes its base height mip directly to the march.
     shadowMip=min(baseMip,float(max(levels,1u)-1u));
-    float marchMip=baseMip+1.0+min(2.0,baseMip*0.5);
-    float farFloor=lerp(0.0,3.0,saturate((viewDistance-512.0)/1536.0));
-    return min(floor(max(marchMip,farFloor)),float(max(levels,1u)-1u));
+    return shadowMip;
 }
 float NativeHeightChannel(float4 value, bool alphaHeight) { return alphaHeight ? value.a : value.r; }
-float2 NativeParallaxUV(uint textureIndex, uint mode, float2 coords, float3 viewTS, float scale, float mip, float flattenAmount, float heightMultiplier, bool alphaHeight)
+float NativeMeshHeight(uint index,float2 uv,uint mode,float mip,bool alphaHeight,RawRasterSurface raw)
 {
-    if (!isfinite(scale) || scale<=0.0 || !all(isfinite(viewTS)) || viewTS.z<=0.0) return coords;
-    float2 slope=viewTS.xy/max(viewTS.z*0.7+0.3+flattenAmount,0.001);
-    float maxHeight=0.1*scale;
-    // Preserve bounded work even for extreme authored scales.
-    uint steps=(uint(clamp(scale*16.0,4.0,16.0))+2u)&~3u;
-    float stepSize=rcp(float(steps));
-    float2 travel=slope*maxHeight;
-    float previousBound=1.0, previousHeight=1.0;
-    float bound=1.0, height=1.0;
-    bool hit=false;
-    [loop] for (uint k=1u;k<=steps;++k) {
-        bound=1.0-float(k)*stepSize;
-        float2 uv=coords+travel*(bound-0.5);
-        height=saturate(NativeHeightChannel(TexLevel(textureIndex,uv,mode,mip),alphaHeight))*heightMultiplier;
-        if (height>=bound) { hit=true; break; }
-        previousBound=bound; previousHeight=height;
-    }
-    if (!hit) return coords;
-    float start=previousBound;
-    float fineStep=stepSize/float(steps);
-    [loop] for (uint j=1u;j<=steps;++j) {
-        bound=start-float(j)*fineStep;
-        height=saturate(NativeHeightChannel(TexLevel(textureIndex,coords+travel*(bound-0.5),mode,mip),alphaHeight))*heightMultiplier;
-        if (height>=bound) break;
-        previousBound=bound; previousHeight=height;
-    }
-    float d0=previousBound-previousHeight, d1=bound-height;
-    float contact=abs(d0-d1)>1e-6 ? lerp(previousBound,bound,saturate(d0/(d0-d1))) : bound;
-    float2 result=coords+travel*(saturate(contact)-0.5);
-    return all(isfinite(result)) ? result : coords;
+    if(!raw.terrainVariation) return NativeHeightChannel(TexLevel(index,uv,mode,mip),alphaHeight);
+    float a=NativeHeightChannel(TexLevel(index,uv+raw.terrainOffset1,mode,mip),alphaHeight);
+    float b=NativeHeightChannel(TexLevel(index,uv+raw.terrainOffset2,mode,mip),alphaHeight);
+    return NativeExtendedMaterialMath::HeightBlend(a,b,raw.terrainTapWeight);
 }
+#define NATIVE_MESH_MARCH_NAME NativeMeshMarch
+#define NATIVE_MESH_MARCH_ARGUMENTS uint textureIndex, uint mode, bool alphaHeight, RawRasterSurface raw
+#define NATIVE_MESH_MARCH_SAMPLE(UV,MIP) NativeMeshHeight(textureIndex,UV,mode,MIP,alphaHeight,raw)
+#include "Common/NativeMeshParallaxMarch.hlsli"
 float4 NativeSurfaceGradTex(uint index, float2 uv, uint mode, RawRasterSurface raw, float mipBias)
 {
     if (!raw.valid) {
@@ -313,22 +274,24 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     t = normalize(t);
     b = cross(n,t)*(dot(cross(n,t),b)<0.0 ? -1.0 : 1.0);
     float2 originalUV=uv;
+    if(raw.valid && raw.auxiliaryKind!=1u && (raw.extraFeatureDescriptor&(1u<<10u))!=0u) {
+        NativeExtendedMaterialMath::Variation(originalUV,1.0,raw.terrainOffset1,raw.terrainOffset2,raw.terrainTapWeight);
+        raw.terrainVariation=true;
+    }
     const bool legacyMaterial=(material.controls.y & (1u<<9u))!=0u;
     const bool legacyMask=(material.controls.y & (1u<<8u))!=0u;
     const bool alphaHeight=(material.controls.y & (1u<<10u))!=0u;
     bool complexMask=false;
     if ((materialPolicy&2u)!=0u && legacyMask && material.textures[1].x!=0xffffffffu) {
-        const float epsilon=4.0/255.0;
         float4 coarse=TexLevel(material.textures[1].x,uv,material.properties.z,15.0);
-        bool grayscale=abs(coarse.x-coarse.y)<epsilon && abs(coarse.x-coarse.z)<epsilon && abs(coarse.y-coarse.z)<epsilon;
-        bool heightOnly=all(coarse.xyz<epsilon)&&coarse.a>epsilon&&coarse.a<1.0-epsilon;
-        complexMask=coarse.a<1.0-epsilon&&(!grayscale||heightOnly);
+        complexMask=NativeExtendedMaterialMath::IsComplexMask(coarse);
     }
     bool complexHeight=complexMask;
     if (alphaHeight && complexMask && material.textures[2].x!=0xffffffffu) {
-        const float epsilon=4.0/255.0;
-        float h=NativeSurfaceTex(material.textures[2].x,uv,material.properties.z,raw,mipBias).a;
-        complexHeight=isfinite(h) && h>epsilon && h<1.0-epsilon;
+        float h=NativeSurfaceGradTex(material.textures[2].x,uv+(raw.terrainVariation?raw.terrainOffset1:0.0.xx),material.properties.z,raw,mipBias).a;
+        if(raw.terrainVariation)
+            h=NativeExtendedMaterialMath::HeightBlend(h,NativeSurfaceGradTex(material.textures[2].x,uv+raw.terrainOffset2,material.properties.z,raw,mipBias).a,raw.terrainTapWeight);
+        complexHeight=NativeExtendedMaterialMath::HasLocalHeight(h);
     }
     bool interlayer=(binding.flags & SurfaceCoatReadyBinding)!=0u && (material.properties.x & 8u)!=0u;
     float3 entryNormal=n;
@@ -372,9 +335,14 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         float2 dy=baryY.x*uv1+baryY.y*uv2;
         float shadowMip;
         if (raw.valid) { dx=raw.dx; dy=raw.dy; }
-        float mip=NativeParallaxMarchMip(material.textures[2].x,dx,dy,viewDistance,raw.valid || (validX && validY),mipBias,shadowMip);
+        float mip=NativeParallaxMarchMip(material.textures[2].x,dx,dy,viewDistance,raw.valid || (validX && validY),mipBias,alphaHeight,shadowMip);
         float flattenAmount=0.0;
-        if (warpFixEnabled && validX && validY) {
+        if (warpFixEnabled && triData.rasterLocal) {
+            // Raster-local witnesses are position/normal derivatives, not
+            // triangle vertices. Do not feed them through barycentric math.
+            flattenAmount=NativeParallaxFlatten(n,triData.normals[1],triData.normals[2],
+                triData.positions[1],triData.positions[2],normalize(-rayObject));
+        } else if (warpFixEnabled && validX && validY) {
             float3 normal1=triangleNormal[1]-triangleNormal[0];
             float3 normal2=triangleNormal[2]-triangleNormal[0];
             float3 interpolatedNormal=weights.x*triangleNormal[0]+weights.y*triangleNormal[1]+weights.z*triangleNormal[2];
@@ -387,12 +355,12 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 flattenAmount=NativeParallaxFlatten(normalize(normalWorld),normalize(normalX),normalize(normalY),
                     mul(objectToWorld,positionX),mul(objectToWorld,positionY),normalize(viewWorld));
         }
-        uv=NativeParallaxUV(material.textures[2].x,material.properties.z,uv,viewTS,material.base.z,mip,flattenAmount,interlayerActive ? 0.5 : 1.0,alphaHeight);
+        uv=NativeMeshMarch(uv,viewTS,material.base.z,mip,flattenAmount,interlayerActive ? 0.5 : 1.0,material.textures[2].x,material.properties.z,alphaHeight,raw);
         if (shadowEnabled && material.base.z>0.0 && material.base.z<=65504.0 && isfinite(material.base.z) &&
             viewTS.z>0.0 && all(isfinite(uv))) {
             float3 worldTangent=mul(t,worldToObject);
             float3 worldBitangent=mul(b,worldToObject);
-            float height=NativeHeightChannel(TexLevel(material.textures[2].x,uv,material.properties.z,shadowMip),alphaHeight);
+            float height=NativeMeshHeight(material.textures[2].x,uv,material.properties.z,shadowMip,alphaHeight,raw);
             if (all(isfinite(worldTangent)) && all(isfinite(worldBitangent)) && isfinite(height) &&
                 dot(worldTangent,worldTangent)>0.0 && dot(worldBitangent,worldBitangent)>0.0) {
                 shadow.uv=uv;
@@ -401,6 +369,11 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 shadow.height=saturate(height)*(interlayerActive ? 0.5 : 1.0);
                 if (interlayerActive) shadow.textureAndMode|=1u<<18u;
                 if (alphaHeight) shadow.textureAndMode|=1u<<19u;
+                if(raw.terrainVariation) {
+                    shadow.textureAndMode|=NativeMeshVariationShadowTag;
+                    shadow.terrainOffsets=float4(raw.terrainOffset1,raw.terrainOffset2);
+                    shadow.terrainTapWeight=raw.terrainTapWeight;
+                }
                 shadow.tangentScale=float4(normalize(worldTangent),material.base.z);
                 shadow.bitangentMip=float4(normalize(worldBitangent),shadowMip);
             }
@@ -471,14 +444,68 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     float metallic = saturate(packed.g);
     float roughness = clamp(packed.r,0.045,1.0);
     float3 f0 = lerp(saturate(packed.a).xxx,base,metallic);
+    // Legacy reflectance is converted once into the native material contract.
+    // Keep full base color: both native direct and indirect BRDFs apply (1-metal).
+    // The existing recipe specular level is not engine SpecularColor/Shininess
+    // evidence. Exact legacy specular and cubemap conversion still require it.
+    const bool vf=legacyMaterial && raw.fresnelControls.x>0.5 &&
+        all(isfinite(raw.fresnelControls)) && all(isfinite(raw.fresnelScalars));
+    const float minF0=vf?saturate(raw.fresnelControls.z):0.0;
+    const bool specularEvidence=legacyMaterial && (material.controls.y&(1u<<11u))!=0u;
+    const float gloss=saturate(normalTexel.a);
+    if(vf && specularEvidence) {
+        float shininess=max(material.coatColor.w,0.0);
+        float roughShininess=pow(2.0/(shininess+2.0),0.25);
+        float roughSpecular=(1.0-gloss)*(1.0-gloss);
+        roughness=lerp(roughShininess,roughSpecular,saturate(raw.fresnelScalars.y)*(1.0-gloss));
+        f0=saturate(gloss*max(material.coatColor.xyz,0.0)/3.14159265);
+    }
+    if(vf) f0=max(minF0.xxx,saturate(f0*raw.fresnelScalars.x));
     if (legacyMask) {
-        const float strength=saturate(legacyPacked.r);
-        if (complexMask && legacyPacked.g>4.0/255.0) {
+        const bool environmentEvidence=(material.controls.y&(1u<<12u))!=0u;
+        const float strength=saturate(environmentEvidence?material.fuzzColor.x*(material.fuzzColor.z>0.5?legacyPacked.r:gloss):legacyPacked.r);
+        if (complexMask && legacyPacked.g>NativeExtendedMaterialMath::MaskEpsilon) {
             metallic=saturate(legacyPacked.b);
-            roughness=clamp(1.0-legacyPacked.g,0.045,1.0);
-            f0=lerp(float3(0.04,0.04,0.04),lerp(float3(1,1,1),base,metallic),strength);
+            roughness=clamp(1.0-saturate(legacyPacked.g),0.045,1.0);
+            float3 complexF0=lerp(1.0.xxx,base,metallic);
+            if(vf) complexF0=saturate(complexF0*raw.fresnelControls.y);
+            f0=lerp(f0,complexF0,strength);
         } else {
-            f0=lerp(f0,float3(1,1,1),strength);
+            // Native environment-mask conversion; authored cubemap radiance
+            // is not present in this recipe and must not be fabricated.
+            f0=lerp(f0,1.0.xxx,strength);
+        }
+    }
+    if(vf) {
+        f0=max(minF0.xxx,f0);
+        if(raw.valid && (raw.extraDescriptor&(1u<<31u))!=0u && raw.fresnelScalars.w>0.5) {
+            f0=0.027.xxx; roughness=0.1;
+        }
+        roughness=clamp(roughness*raw.fresnelControls.w,0.045,1.0);
+    }
+    // The original multilayer technique contributes diffuse appearance at a
+    // refracted inner-layer UV. Only execute when both authored parameters and
+    // the actual bound layer image have been acquired.
+    bool layerLimited=false;
+    if(legacyMaterial && (material.controls.y&(1u<<13u))!=0u) {
+        uint layerTexture=material.textures[2].z;
+        float4 params=material.subsurfaceColor;
+        layerLimited=(material.controls.y&(1u<<14u))==0u || layerTexture>=NativeTextureIndexLimit ||
+            !all(isfinite(params)) || dot(rayObject,rayObject)<1e-8;
+        if(!layerLimited) {
+            float3 v=normalize(-rayObject);
+            float3 viewTS=float3(dot(t,v),dot(b,v),dot(n,v));
+            float3 layerNormal=params.y*(normalTexel.xyz*2.0+float3(-1,-1,-2))+float3(0,0,1);
+            float3 projection=-layerNormal*(2.0*dot(-viewTS,layerNormal))-viewTS;
+            float layerValue=params.x*NativeSurfaceTex(layerTexture,uv,material.properties.z,raw,mipBias).a;
+            float2 layerUV=uv*params.zw+0.0009765625*layerValue*projection.xy/max(abs(projection.z),1e-5);
+            RawRasterSurface layerRaw=raw;
+            layerRaw.dx*=params.zw; layerRaw.dy*=params.zw;
+            // Original multilayer samples its authored layer directly.
+            layerRaw.terrainVariation=false;
+            float3 layerColor=NativeSurfaceTex(layerTexture,layerUV,material.properties.z,layerRaw,mipBias).rgb;
+            if(all(isfinite(layerColor))) base=lerp(base,layerColor,saturate(dot(normal,v))*(1.0-saturate(baseTexel.a)));
+            else layerLimited=true;
         }
     }
     float3 emission = 0;
@@ -494,6 +521,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     // Unsupported general projection retains its previous limited status.
     result.color = float4(base,projectionRow!=0xffffffffu && !proceduralSnow ? SurfaceFeatureLimited : SurfaceEvaluatedBase);
 #endif
+    if(layerLimited) result.color.a=SurfaceFeatureLimited;
     result.normal = float4(normal,roughness);
     result.f0 = float4(f0,metallic);
     result.emission = float4(emission,saturate(packed.b));

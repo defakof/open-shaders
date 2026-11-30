@@ -70,6 +70,8 @@ cbuffer ProbeCamera : register(b1)
     uint RasterPreparedSourceCount;
     uint DiagnosticRayProbe;
     uint DiagnosticGates;
+    uint FresnelPadding;
+    float4 NativeFresnelControls, NativeFresnelScalars;
 };
 RWByteAddressBuffer ProbeCounts : register(u1);
 RWByteAddressBuffer ScreenOutput : register(u2);
@@ -285,7 +287,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     if(heightValid) {
         raw.uv=displaced;
         // Preserve engine-authoritative snow coverage independent of height residency.
-        if(terrainSnowReady) {
+        if(snowMask!=0u) {
             float snowShare=0.0,remaining=0.0;
             [unroll] for(uint i=0u;i<8u;++i) {
                 if((snowMask&(1u<<i))!=0u) snowShare+=originalWeights[i];
@@ -1140,6 +1142,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
     const bool traced = NativeIsSampled(pixel, ViewSize, QualityMode, ProjectionFrame);
     uint2 rasterMapped;
     RawRasterSurface visible=ReadRawVisibilityDiagnostic(pixel,z,HasRawInput,rasterMapped,rasterRejection);
+    visible.fresnelControls=NativeFresnelControls;
+    visible.fresnelScalars=NativeFresnelScalars;
     if (DiagnosticRayProbe != 0x44585031u && visible.valid) {
         float3 dx=0.0,dy=0.0;
         bool needsMaterialFootprint=visible.auxiliaryKind==2u;
@@ -1194,7 +1198,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         }
         float3 warpPositionX=0.0,warpPositionY=0.0,warpNormalX=visible.normal,warpNormalY=visible.normal;
         bool warpValid=false;
-        if (needsWarp && all(GridSize==ViewSize)) {
+        if (needsWarp) {
             bool x=ProbeWarpNeighbor(pixel,int2(1,0),visible,w.xyz/w.w,warpPositionX,warpNormalX);
             bool y=ProbeWarpNeighbor(pixel,int2(0,1),visible,w.xyz/w.w,warpPositionY,warpNormalY);
             warpValid=x && y && dot(cross(warpPositionX,warpPositionY),cross(warpPositionX,warpPositionY))>1e-12;
@@ -1295,6 +1299,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         if (!traced) { unresolvedUntraced=true; return result; }
         raw.valid = false;
     }
+    raw.fresnelControls=NativeFresnelControls;
+    raw.fresnelScalars=NativeFresnelScalars;
     Binding binding = Bindings[instance];
     if (binding.materialIndex >= SceneRecordCount) {
         result.color.a = (binding.flags & SurfaceMissingBaseTexturesBinding) != 0u ?
@@ -1393,13 +1399,19 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
 #else
             uint shadowOffset=((GridSize.x+7u)&~7u)*GridSize.y*NativeMaterialLobeStride+ordinal*NativeParallaxShadowStride;
 #endif
-            if (!HasEvaluatedNativeBase(result.color.a)) shadow=(NativeParallaxShadowSample)0;
+            if (!HasEvaluatedNativeBase(result.color.a) ||
+                ((shadow.textureAndMode&NativeMeshVariationShadowTag)!=0u && (ParallaxShadowEnabled&2u)==0u))
+                shadow=(NativeParallaxShadowSample)0;
             MaterialLobes.Store4(shadowOffset,uint4(asuint(shadow.uv),shadow.textureAndMode,asuint(shadow.height)));
             MaterialLobes.Store4(shadowOffset+16u,uint4(PackHalf4(shadow.tangentScale),PackHalf4(shadow.bitangentMip)));
             if ((ParallaxShadowEnabled&2u)!=0u && (shadow.textureAndMode&NativeTerrainShadowTag)!=0u) {
                 uint terrainOffset=shadowOffset+((GridSize.x+7u)&~7u)*GridSize.y*NativeParallaxShadowStride;
                 MaterialLobes.Store4(terrainOffset,uint4(PackHalf4(shadow.terrainWeights0),PackHalf4(shadow.terrainWeights1)));
                 MaterialLobes.Store4(terrainOffset+16u,uint4(PackHalf4(shadow.terrainOffsets),asuint(shadow.terrainTapWeight),0u));
+            } else if((ParallaxShadowEnabled&2u)!=0u && (shadow.textureAndMode&NativeMeshVariationShadowTag)!=0u) {
+                uint variationOffset=shadowOffset+((GridSize.x+7u)&~7u)*GridSize.y*NativeParallaxShadowStride;
+                MaterialLobes.Store4(variationOffset,asuint(shadow.terrainOffsets));
+                MaterialLobes.Store4(variationOffset+16u,uint4(asuint(shadow.terrainTapWeight),0u,0u,0u));
             }
         }
         ScreenOutput.Store4(offset,uint4(PackHalf4(result.color),PackHalf4(result.normal)));

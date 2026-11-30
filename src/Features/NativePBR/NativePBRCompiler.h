@@ -298,7 +298,8 @@ namespace NativePBR
 		for (size_t index = 0; index < result.textures.size(); ++index) {
 			auto& texture = result.textures[index];
 			texture.role = static_cast<TextureRole>(index);
-			texture.interpretation = texture.role == TextureRole::BaseColor || texture.role == TextureRole::Emission ?
+			texture.interpretation = texture.role == TextureRole::BaseColor || texture.role == TextureRole::Emission ||
+				(material.legacyMaterial && material.legacy.multilayerDeclared && texture.role==TextureRole::Features0) ?
 			                             TextureInterpretation::ColorSrgb :
 			                             TextureInterpretation::DataLinear;
 			if (texture.role == TextureRole::Rmaos)

@@ -35,8 +35,10 @@ namespace DX12Native
             uint32_t secondaryLightCount, secondaryFoliage, skyAvailable, secondaryMaterialControls;
             uint32_t secondaryProjectionRows, characterVertices, characterTriangles, characterParts;
             uint32_t characterMovers, materialLobePitch, characterPadding[2]{};
+            NativePBR::FresnelPolicy fresnel;
         };
-        static_assert(sizeof(Constants) == 544);
+        static_assert(offsetof(Constants,fresnel)==544);
+        static_assert(sizeof(Constants)==576);
         constexpr uint64_t kSHBytes = 48;
         constexpr UINT kCharacterTextureOffset = 6 + NativePBR::kGpuTextureDescriptorCapacity + kProjectedTextureCapacity;
         constexpr UINT kSceneDescriptor = kCharacterTextureOffset + NativePBR::kGpuTextureDescriptorCapacity;
@@ -400,7 +402,7 @@ namespace DX12Native
                 slot->ssrDirect && slot->ssrDirect->foliageScattering ? 1u : 0u,
                 slot->skySH ? 1u : 0u,
                 (slot->material->materialPolicy<<2u) | (uint32_t(slot->material->parallaxShadows)<<1u),
-                projection?projection->rowCount:0u, actor?actor->vertices:0u, actor?actor->triangles:0u, actor?actor->parts:0u, characterView.moverCount, slot->material->materialLobeRowPitch };
+                projection?projection->rowCount:0u, actor?actor->vertices:0u, actor?actor->triangles:0u, actor?actor->parts:0u, characterView.moverCount, slot->material->materialLobeRowPitch, {}, slot->material->fresnel };
             void* mapped = nullptr; const D3D12_RANGE noRead{};
             Eval::Check(slot->constants->Map(0, &noRead, &mapped));
             std::memcpy(mapped, &constants, sizeof(constants)); slot->constants->Unmap(0, nullptr);

@@ -85,6 +85,7 @@ cbuffer IndirectInputs : register(b0)
     uint CharacterMoverCount;
     uint MaterialLobePitch;
     uint2 CharacterPadding;
+    float4 NativeFresnelControls,NativeFresnelScalars;
 };
 #include "NativeSecondaryReflection.hlsli"
 
