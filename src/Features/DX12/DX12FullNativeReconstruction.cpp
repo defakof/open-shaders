@@ -18,6 +18,50 @@ namespace DX12Native
 	// Only immutable shape identity plus unchanged geometry can map instance
 	// ordinals across independently published acceleration generations.
 	// Header 1 = same immutable scene, 0 = explicit remap, UINT32_MAX = absent.
+	// Canonical classes compare the full original indexed draw range, not
+	// draw ordinals. Only lifetime-owned static topology tokens are admitted.
+	using HistoryDrawKey = std::array<uint64_t, 9>;
+	struct HistoryDrawHash {
+		size_t operator()(const HistoryDrawKey& key) const noexcept
+		{
+			size_t result=0;
+			for(auto value:key) result ^= std::hash<uint64_t>{}(value)+size_t(0x9e3779b9u)+(result<<6u)+(result>>2u);
+			return result;
+		}
+	};
+	static std::vector<uint32_t> BuildHistoryDrawRemap(const NativePBR::RawInputFrame* now, const NativePBR::RawInputFrame* old)
+	{
+		if(!now || !old || !now->evidence->winnerCertified || !old->evidence->winnerCertified)
+			return {0u,0u};
+		const auto nc=uint32_t(now->drawRecords.size()), oc=uint32_t(old->drawRecords.size());
+		if(uint64_t(nc)+oc+2u>UINT32_MAX/4u) return {0u,0u};
+		std::vector<uint32_t> result(size_t(nc)+oc+2u,0u);
+		result[0]=nc; result[1]=oc;
+		std::unordered_map<HistoryDrawKey,uint32_t,HistoryDrawHash> classes;
+		classes.reserve(oc);
+		const auto key=[](const NativePBR::RawInputFrame& frame,const NativePBR::RasterDrawRecord& draw) -> std::optional<HistoryDrawKey> {
+			if(!draw.geometryOrdinal || draw.geometryOrdinal>frame.historyGeometryIdentities.size() ||
+				!draw.indexed || draw.instanceCount!=1u || draw.firstInstance || draw.reserved ||
+				!draw.primitiveCount || !draw.indexCount) return {};
+			const auto identity=frame.historyGeometryIdentities[draw.geometryOrdinal-1u];
+			if(!identity) return {};
+			return HistoryDrawKey{identity, draw.primitiveCount,draw.primitiveBase,draw.indexCount,
+				draw.startIndex,draw.indexBufferByteOffset,draw.indexElementBytes,uint32_t(draw.baseVertex),draw.vertexDescriptor};
+		};
+		for(uint32_t i=0;i<oc;++i) {
+			if(auto k=key(*old,old->drawRecords[i])) {
+				const auto [it,inserted]=classes.try_emplace(*k,i+1u);
+				result[size_t(nc)+2u+i]=it->second;
+			}
+		}
+		for(uint32_t i=0;i<nc;++i) {
+			if(auto k=key(*now,now->drawRecords[i])) {
+				if(auto it=classes.find(*k);it!=classes.end()) result[2u+i]=it->second;
+			}
+		}
+		return result;
+	}
+
 	static std::vector<uint32_t> BuildHistoryGeometryRemap(const TopLevel* now, const TopLevel* old)
 	{
 		if (!now || !old || !now->inputs || !old->inputs) return { UINT32_MAX };
@@ -86,6 +130,7 @@ namespace DX12Native
 			if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
 				slot->historyInput.reset();
 				slot->historyGeometryRemap=nullptr;
+				slot->historyDrawRemap=nullptr;
 			}
 		}
 		for (auto& slot : slots) {
@@ -113,7 +158,7 @@ namespace DX12Native
 		}
 		auto* device = backend.d3d12Device.get();
 		const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "NativeComposite" / "FullNativeReconstructionV2.dxil", 16 * VideoMemoryBudget::kMiB);
-		CD3DX12_DESCRIPTOR_RANGE depthRanges[7];
+		CD3DX12_DESCRIPTOR_RANGE depthRanges[9];
 		depthRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0);
 		depthRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, 1);
 		depthRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 9, 0, 2);
@@ -121,11 +166,13 @@ namespace DX12Native
 		depthRanges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12, 0, 4);
 		depthRanges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 13, 0, 5);
 		depthRanges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 20, 0, 6);
+		depthRanges[7].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 21, 0, 7);
+		depthRanges[8].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 22, 0, 8);
 		CD3DX12_ROOT_PARAMETER parameters[21];
 		parameters[0].InitAsShaderResourceView(0);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
-		parameters[3].InitAsDescriptorTable(7, depthRanges);
+		parameters[3].InitAsDescriptorTable(9, depthRanges);
 		parameters[4].InitAsUnorderedAccessView(0);
 		parameters[5].InitAsConstants(23, 0);
 		parameters[6].InitAsShaderResourceView(4);
@@ -286,7 +333,7 @@ namespace DX12Native
 				replacement->environmentRadiance = Eval::Buffer(device, radianceBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->historySignals = Eval::Buffer(device, historyBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->allocationBytes = sampleAllocation + maskAllocation + radianceAllocation + historyAllocation;
-				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 7,
+				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 9,
 					D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(replacement->depthDescriptors.put())));
 				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
@@ -362,6 +409,13 @@ namespace DX12Native
 			remapView.Buffer.NumElements = static_cast<UINT>(remap.size());
 			remapView.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 			device->CreateShaderResourceView(slot->historyGeometryRemap.get(), &remapView, { cpu.ptr + SIZE_T(6) * increment });
+			const auto oldEvidence=previous ? previous->rasterEvidence : nullptr;
+			auto* oldIdentity=oldEvidence ? oldEvidence->planes[0]->resource.get() : nullptr;
+			device->CreateShaderResourceView(oldIdentity,&integerView,{cpu.ptr+SIZE_T(7)*increment});
+			const auto drawRemap=BuildHistoryDrawRemap(evidence.get(),oldEvidence.get());
+			slot->historyDrawRemap=Eval::Table(device,drawRemap);
+			remapView.Buffer.NumElements=static_cast<UINT>(drawRemap.size());
+			device->CreateShaderResourceView(slot->historyDrawRemap.get(),&remapView,{cpu.ptr+SIZE_T(8)*increment});
 			const auto jitterDelta = previous ? HistoryJitterDelta(slot->material->raster->jitter, previous->material->raster->jitter) : PixelJitter{};
 			ID3D12DescriptorHeap* heaps[]{ slot->depthDescriptors.get() };
 			cmd->SetDescriptorHeaps(1, heaps);
@@ -412,7 +466,7 @@ namespace DX12Native
 				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(motion, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 				cmd->ResourceBarrier(1, &barrier);
 			}
-			for (auto* resource : { evidenceTexture, evidenceDepth, participation }) {
+			for (auto* resource : { evidenceTexture, evidenceDepth, participation, oldIdentity!=evidenceTexture?oldIdentity:nullptr }) {
 				if (!resource) continue;
 				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 				cmd->ResourceBarrier(1, &barrier);
@@ -434,7 +488,7 @@ namespace DX12Native
 				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 				cmd->ResourceBarrier(1, &barrier);
 			}
-			for (auto* resource : { evidenceTexture, evidenceDepth, participation }) {
+			for (auto* resource : { evidenceTexture, evidenceDepth, participation, oldIdentity!=evidenceTexture?oldIdentity:nullptr }) {
 				if (!resource) continue;
 				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
 				cmd->ResourceBarrier(1, &barrier);

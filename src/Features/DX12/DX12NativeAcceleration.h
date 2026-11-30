@@ -151,6 +151,8 @@ namespace DX12Native
 		{
 			RE::NiPointer<RE::BSGeometry> geometry;
 			uintptr_t property = 0, material = 0;
+			DX12::CasterSource historyTopology{};
+			uint64_t historyIdentity = 0;
 			DX12::PreparedMaterialSource scalars;
 			std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
 			std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
@@ -200,6 +202,21 @@ namespace DX12Native
 				} else ++it;
 			}
 		}
+		// A live geometry owner has a persistent history token independent of
+		// draw order, TLAS generation and subcell residency. Invalidate on loss
+		// of the immutable topology witness; never certify posed/dynamic data.
+		void ObserveHistoryTopology(GeometryMaterialBinding& binding, const DX12::CasterSource& source)
+		{
+			if (!source.Valid()) {
+				binding.historyTopology = {};
+				binding.historyIdentity = 0;
+				return;
+			}
+			if (!binding.historyIdentity || binding.historyTopology != source) {
+				binding.historyTopology = source;
+				binding.historyIdentity = ++nextHistoryIdentity;
+			}
+		}
 		uint64_t MaterialRetirementRevision() const { return materialRetirementRevision; }
 		// Engine scope/session transitions also invalidate all owned sources.
 		void ReleaseGeometryMaterials() {
@@ -212,7 +229,7 @@ namespace DX12Native
 
 	private:
 		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
-		uint64_t materialRetirementRevision=0;
+		uint64_t materialRetirementRevision=0, nextHistoryIdentity=0;
 		struct State;
 		void RequestImpl(std::shared_ptr<const DX12::Grid> a_grid, bool staged);
 		static void TrySchedule(const std::shared_ptr<State>& a_state);

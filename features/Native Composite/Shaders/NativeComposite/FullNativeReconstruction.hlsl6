@@ -30,6 +30,8 @@ Texture2D<float2> Motion : register(t11);
 Texture2D<uint4> RasterRawDepth : register(t12);
 Texture2D<float4> RasterParticipation : register(t13);
 ByteAddressBuffer HistoryGeometryRemap : register(t20);
+Texture2D<uint4> HistoryRasterIdentity : register(t21);
+ByteAddressBuffer HistoryDrawRemap : register(t22);
 RWByteAddressBuffer OwnershipMask : register(u1);
 RWByteAddressBuffer Reconstructed : register(u0);
 RWByteAddressBuffer EnvironmentRadiance : register(u2);
@@ -256,20 +258,33 @@ bool HistorySurfaceMatches(uint2 p, float4 base, float4 normal, float depth, out
     oldPixel = uint2(oldPosition);
     uint2 currentIdentity = ReadRayIdentity(p);
     uint2 previousIdentity = HistoryRayIdentity.Load2(oldPixel.y * HistoryRayIdentityPitch + oldPixel.x * 8u);
-    // Instance ordinals are local to each immutable scene. Compare the
-    // remapped stable geometry and primitive, not the frame-local ordinal.
-    if (!ValidRayIdentity(currentIdentity) || !ValidRayIdentity(previousIdentity) ||
-        (currentIdentity.y & 0x7fffffffu)!=(previousIdentity.y & 0x7fffffffu)) return false;
-    // Both frames have certified original raster visibility, depth and a
-    // mapped primitive. Native geometry remapping plus the material/depth
-    // tests below are the authority; no extra TLAS ray is needed solely
-    // to promote the optional correspondence diagnostic bit.
-    uint mapBytes; HistoryGeometryRemap.GetDimensions(mapBytes);
-    uint mode=HistoryGeometryRemap.Load(0);
-    if(mode==0u) {
-        if(currentIdentity.x >= mapBytes/4u-1u ||
-            HistoryGeometryRemap.Load((currentIdentity.x+1u)*4u)!=previousIdentity.x) return false;
-    } else if(mode!=1u || currentIdentity.x!=previousIdentity.x) return false;
+    // Prefer the immutable native geometry mapping. If either scene has
+    // no correspondence, use lifetime-owned geometry and exact original
+    // indexed draw-range classes. Never compare frame-local ordinals.
+    bool sameReceiver=false;
+    if(ValidRayIdentity(currentIdentity) && ValidRayIdentity(previousIdentity)) {
+        uint mapBytes; HistoryGeometryRemap.GetDimensions(mapBytes);
+        uint mode=HistoryGeometryRemap.Load(0);
+        if(mode==0u && currentIdentity.x<mapBytes/4u-1u)
+            sameReceiver=HistoryGeometryRemap.Load((currentIdentity.x+1u)*4u)==previousIdentity.x;
+        else if(mode==1u) sameReceiver=currentIdentity.x==previousIdentity.x;
+        sameReceiver=sameReceiver && (currentIdentity.y&0x7fffffffu)==(previousIdentity.y&0x7fffffffu);
+    } else {
+        uint nc=HistoryDrawRemap.Load(0), oc=HistoryDrawRemap.Load(4);
+        if(nc && oc) {
+            uint2 currentDraw,sceneDraw;
+            if(ReadVisibleRaster(p,currentDraw,sceneDraw)) {
+                uint2 oldDraw=HistoryRasterIdentity.Load(int3(oldPixel,0)).xy;
+                if(currentDraw.x>0u && currentDraw.x<=nc && oldDraw.x>0u && oldDraw.x<=oc &&
+                   currentDraw.y==oldDraw.y) {
+                    uint c=HistoryDrawRemap.Load((currentDraw.x+1u)*4u);
+                    uint o=HistoryDrawRemap.Load((nc+oldDraw.x+1u)*4u);
+                    sameReceiver=c!=0u && c==o;
+                }
+            }
+        }
+    }
+    if(!sameReceiver) return false;
     uint offset = oldPixel.y * HistoryMaterialPitch + oldPixel.x * NativeSurfaceStride;
     float4 oldBase = Unpack(HistoryMaterials.Load2(offset));
     float4 oldNormal = Unpack(HistoryMaterials.Load2(offset + 8u));

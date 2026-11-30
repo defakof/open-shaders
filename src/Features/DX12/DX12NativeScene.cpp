@@ -1861,7 +1861,21 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 	const auto geometryKey = static_cast<const void*>(&geometry);
 	const auto [geometryOrdinal, newGeometry] = draws.geometryOrdinals.try_emplace(geometryKey, uint32_t(draws.geometryOrdinals.size()+1));
 	draws.activeGeometry = geometryOrdinal->second;
-	if (newGeometry) draws.geometryBindings.push_back(acceleration.AcquireGeometryMaterial(geometry));
+	if (newGeometry) {
+		auto* binding = acceleration.AcquireGeometryMaterial(geometry);
+		draws.geometryBindings.push_back(binding);
+		DX12::CasterSource topology{};
+		if (const auto* tri = geometry.AsTriShape(); tri && !geometry.AsDynamicTriShape() &&
+			!runtime.skinInstance && runtime.rendererData) {
+			const auto counts = tri->GetTrishapeRuntimeData();
+			auto desc = runtime.vertexDesc;
+			topology = { reinterpret_cast<uintptr_t>(&geometry),
+				reinterpret_cast<uintptr_t>(runtime.rendererData->rawVertexData),
+				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData),
+				counts.vertexCount, uint32_t(counts.triangleCount)*3u, desc.GetSize(), 0 };
+		}
+		acceleration.ObserveHistoryTopology(*binding,topology);
+	}
 	draws.activeMaterial = 0;
 	if (runtime.shaderProperty) {
 		// A shared property pointer does not prove identical material inputs:
@@ -2486,7 +2500,11 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		const auto world = globals::state ? GetWorldFrame(draws.stamp.frame, globals::state->frameCount) : nullptr;
 		// Worker 05 still receives the same value rows; the retired frame
 		// slot reuses each unchanged immutable source without copying strings.
-		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, draws.materialSources, draws.drawSourceViews, draws.draws,
+		std::vector<uint64_t> historyIdentities;
+		historyIdentities.reserve(draws.geometryBindings.size());
+		for (const auto* binding : draws.geometryBindings)
+			historyIdentities.push_back(binding ? binding->historyIdentity : 0u);
+		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, historyIdentities, draws.materialSources, draws.drawSourceViews, draws.draws,
 			world ? world->width : 0u, world ? world->height : 0u,
 			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr,
 			DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::Winner), draws.diagnosticGates);

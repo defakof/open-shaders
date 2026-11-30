@@ -41,6 +41,8 @@ namespace NativePBR
 		DX12Native::MaterialFrameContract::RasterIdentityStamp stamp{};
 		std::array<std::unique_ptr<WrappedResource>, InputOnly::kPlaneCount> planes;
 		std::vector<RasterDrawRecord> drawRecords;
+		// CPU-only stable tokens indexed by the original draw geometry ordinal.
+		std::vector<uint64_t> historyGeometryIdentities;
 		// One-based materialOrdinal indexes this CPU metadata snapshot (row ordinal-1).
 		std::vector<DX12::PreparedMaterialSource> materialSources;
 		// Private producer reuse stamps; consumers retain the same value-row contract.
@@ -76,7 +78,7 @@ namespace NativePBR
 		void Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 			const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
 			DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,
-			std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass = false, uint32_t diagnosticGates = 0);
+			std::span<const RasterDrawRecord> drawRecords, std::span<const uint64_t> historyIdentities, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass = false, uint32_t diagnosticGates = 0);
 		std::shared_ptr<const RawInputFrame> GetForFrame(uint32_t frame) const;
 		std::shared_ptr<const RawInputFrame> Get(DX12Native::MaterialFrameContract::RasterIdentityStamp stamp) const;
 		void Reset();

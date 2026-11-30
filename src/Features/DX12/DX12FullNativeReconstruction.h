@@ -13,7 +13,7 @@ namespace DX12Native
 		MaterialFrameContract::StationaryHistoryIdentity historyIdentity{};
 		std::shared_ptr<const FullNativeReconstructionFrame> historyInput;
 		winrt::com_ptr<ID3D12DescriptorHeap> depthDescriptors;
-		winrt::com_ptr<ID3D12Resource> historyGeometryRemap;
+		winrt::com_ptr<ID3D12Resource> historyGeometryRemap, historyDrawRemap;
 		static constexpr auto correspondence = MaterialFrameContract::SurfaceCorrespondence::DepthOnly;
 		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
 		std::shared_ptr<const DirectLightingFrame> direct;

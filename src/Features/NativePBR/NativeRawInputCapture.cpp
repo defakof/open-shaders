@@ -142,7 +142,7 @@ namespace NativePBR
 
 	void RawInputCapture::Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 		const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
-		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass, uint32_t diagnosticGates)
+		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const uint64_t> historyIdentities, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass, uint32_t diagnosticGates)
 	{
 		published.reset();
 		failure.clear();
@@ -168,6 +168,7 @@ namespace NativePBR
 			active->diagnosticGates = diagnosticGates;
 			active->draws = draws;
 			active->drawRecords.assign(drawRecords.begin(), drawRecords.end());
+			active->historyGeometryIdentities.assign(historyIdentities.begin(),historyIdentities.end());
 			active->materialSources.resize(materials.size());
 			active->materialSourceSnapshots.resize(materials.size());
 			for (size_t i = 0; i < materials.size(); ++i) {
