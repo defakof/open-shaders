@@ -15,63 +15,84 @@ struct NativeSpecializedLighting {
 };
 bool NativeLobeAvailable(NativeSpecializedLighting s,uint bit) { return (s.present&s.valid&bit)==bit; }
 bool NativeLobeAbsent(NativeSpecializedLighting s,uint bit) { return (s.valid&~s.present&bit)==bit; }
-NativeSpecializedLighting ReadSpecializedLighting(ByteAddressBuffer directory, ByteAddressBuffer pool,
-    uint pixelOrdinal, uint capacity, uint enabled, float3 normal)
+NativeSpecializedLighting DecodeSpecializedLighting(NativeSpecializedEvaluation e,float3 normal)
 {
     NativeSpecializedLighting s=(NativeSpecializedLighting)0;
     // Neutral inputs do not certify absent or available properties.
     s.coatNormal=s.thinNormal=s.eyeNormal=normal;
     s.opacity=1.0; s.specularControls=1.0; s.backRoughness=1.0;
-    if(enabled==0u) return s;
-    NativeSpecializedDirectory d=NativeSpecializedReadDirectory(directory,pixelOrdinal,capacity);
-    s.present=d.present; s.valid=d.valid;
-    if(d.ordinal==NativeSpecializedNoRecord) return s;
-    uint o=d.ordinal*NativeSpecializedPayloadStride;
-    if(NativeSpecializedAvailable(d,SpecializedCoat)) {
-        s.coatStrength=saturate(NativeSpecializedUnpackHalf2(pool.Load(o+4u)).y);
-        float2 rf=NativeSpecializedUnpackHalf2(pool.Load(o+12u));
+    s.present=e.present; s.valid=e.valid;
+    NativeSpecializedPayload p=e.payload;
+    if(NativeLobeAvailable(s,SpecializedCoat)) {
+        s.coatStrength=saturate(NativeSpecializedUnpackHalf2(p.coatColorStrength.y).y);
+        float2 rf=NativeSpecializedUnpackHalf2(p.coatNormalRoughnessF0.y);
         s.coatRoughness=clamp(rf.x,0.045,1.0); s.coatF0=saturate(rf.y);
     }
-    if(NativeSpecializedAvailable(d,SpecializedColoredCoat)) {
-        s.coatColor=float3(NativeSpecializedUnpackHalf2(pool.Load(o)),NativeSpecializedUnpackHalf2(pool.Load(o+4u)).x);
+    if(NativeLobeAvailable(s,SpecializedColoredCoat)) {
+        s.coatColor=float3(NativeSpecializedUnpackHalf2(p.coatColorStrength.x),NativeSpecializedUnpackHalf2(p.coatColorStrength.y).x);
     }
-    if(NativeSpecializedAvailable(d,SpecializedCoatNormal)) s.coatNormal=NativeSpecializedUnpackOct(pool.Load(o+8u));
-    if(NativeSpecializedAvailable(d,SpecializedInterlayer)) s.interlayer=float4(NativeSpecializedUnpackHalf2(pool.Load(o+16u)),NativeSpecializedUnpackHalf2(pool.Load(o+20u)));
-    else if((d.present&SpecializedInterlayer)!=0u && (pool.Load(o+92u)&SpecializedInterlayerRefractionFlag)!=0u && NativeSpecializedAvailable(d,SpecializedCoatNormal)) {
-        s.interlayer.x=NativeSpecializedUnpackHalf2(pool.Load(o+16u)).x;
+    if(NativeLobeAvailable(s,SpecializedCoatNormal)) s.coatNormal=NativeSpecializedUnpackOct(p.coatNormalRoughnessF0.x);
+    if(NativeLobeAvailable(s,SpecializedInterlayer)) s.interlayer=float4(NativeSpecializedUnpackHalf2(p.interlayer.x),NativeSpecializedUnpackHalf2(p.interlayer.y));
+    else if((s.present&SpecializedInterlayer)!=0u && (p.flags&SpecializedInterlayerRefractionFlag)!=0u && NativeLobeAvailable(s,SpecializedCoatNormal)) {
+        s.interlayer.x=NativeSpecializedUnpackHalf2(p.interlayer.x).x;
         if(isfinite(s.interlayer.x)&&s.interlayer.x>=1.0) s.flags|=SpecializedInterlayerRefractionFlag;
     }
-    if(NativeSpecializedAvailable(d,SpecializedSSS)) {
-        float2 bo=NativeSpecializedUnpackHalf2(pool.Load(o+28u));
-        s.sssColor=float3(NativeSpecializedUnpackHalf2(pool.Load(o+24u)),bo.x); s.opacity=saturate(bo.y);
+    if(NativeLobeAvailable(s,SpecializedSSS)) {
+        float2 bo=NativeSpecializedUnpackHalf2(p.subsurface.y);
+        s.sssColor=float3(NativeSpecializedUnpackHalf2(p.subsurface.x),bo.x); s.opacity=saturate(bo.y);
     }
-    if(NativeSpecializedAvailable(d,SpecializedThin)) {
-        s.thinNormal=NativeSpecializedUnpackOct(pool.Load(o+32u));
-        s.balance=saturate(NativeSpecializedUnpackHalf2(pool.Load(o+36u)).x);
-        s.flags|=pool.Load(o+92u)&SpecializedFoliageFlag;
+    if(NativeLobeAvailable(s,SpecializedThin)) {
+        s.thinNormal=NativeSpecializedUnpackOct(p.thinSurface.x);
+        s.balance=saturate(NativeSpecializedUnpackHalf2(p.thinSurface.y).x);
+        s.flags|=p.flags&SpecializedFoliageFlag;
     }
-    if(NativeSpecializedAvailable(d,SpecializedFront)) s.frontWeight=saturate(NativeSpecializedUnpackHalf2(pool.Load(o+36u)).y);
-    if(NativeSpecializedAvailable(d,SpecializedBack)) {
-        float2 bw=NativeSpecializedUnpackHalf2(pool.Load(o+40u)); s.backWeight=saturate(bw.x); s.backRoughness=max(bw.y,0.0);
+    if(NativeLobeAvailable(s,SpecializedFront)) s.frontWeight=saturate(NativeSpecializedUnpackHalf2(p.thinSurface.y).y);
+    if(NativeLobeAvailable(s,SpecializedBack)) {
+        float2 bw=NativeSpecializedUnpackHalf2(p.thinSurface.z); s.backWeight=saturate(bw.x); s.backRoughness=max(bw.y,0.0);
     }
-    if(NativeSpecializedAvailable(d,SpecializedSpecularControls)) s.specularControls=saturate(NativeSpecializedUnpackHalf2(pool.Load(o+44u)));
-    if(NativeSpecializedAvailable(d,SpecializedTransmission)) {
-        float2 bt=NativeSpecializedUnpackHalf2(pool.Load(o+52u));
-        s.transmissionColor=float3(NativeSpecializedUnpackHalf2(pool.Load(o+48u)),bt.x); s.transmissionThickness=max(bt.y,0.0);
+    if(NativeLobeAvailable(s,SpecializedSpecularControls)) s.specularControls=saturate(NativeSpecializedUnpackHalf2(p.thinSurface.w));
+    if(NativeLobeAvailable(s,SpecializedTransmission)) {
+        float2 bt=NativeSpecializedUnpackHalf2(p.transmission.y);
+        s.transmissionColor=float3(NativeSpecializedUnpackHalf2(p.transmission.x),bt.x); s.transmissionThickness=max(bt.y,0.0);
     }
-    if(NativeSpecializedAvailable(d,SpecializedFuzz)) {
-        float2 bs=NativeSpecializedUnpackHalf2(pool.Load(o+60u));
-        s.fuzzColor=float3(NativeSpecializedUnpackHalf2(pool.Load(o+56u)),bs.x); s.fuzzStrength=saturate(bs.y);
-        s.fuzzRoughness=NativeSpecializedUnpackHalf2(pool.Load(o+64u)).x;
+    if(NativeLobeAvailable(s,SpecializedFuzz)) {
+        float2 bs=NativeSpecializedUnpackHalf2(p.fuzz.y);
+        s.fuzzColor=float3(NativeSpecializedUnpackHalf2(p.fuzz.x),bs.x); s.fuzzStrength=saturate(bs.y);
+        s.fuzzRoughness=NativeSpecializedUnpackHalf2(p.fuzzRoughnessAnisotropyTangent.x).x;
     }
-    if(NativeSpecializedAvailable(d,SpecializedAnisotropy)) s.anisotropy=clamp(NativeSpecializedUnpackHalf2(pool.Load(o+64u)).y,-1.0,1.0);
-    if(NativeSpecializedAvailable(d,SpecializedTangent)) {
-        s.tangent=NativeSpecializedUnpackOct(pool.Load(o+68u));
-        s.flags|=pool.Load(o+92u)&SpecializedNegativeHandednessFlag;
+    if(NativeLobeAvailable(s,SpecializedAnisotropy)) s.anisotropy=clamp(NativeSpecializedUnpackHalf2(p.fuzzRoughnessAnisotropyTangent.x).y,-1.0,1.0);
+    if(NativeLobeAvailable(s,SpecializedTangent)) {
+        s.tangent=NativeSpecializedUnpackOct(p.fuzzRoughnessAnisotropyTangent.y);
+        s.flags|=p.flags&SpecializedNegativeHandednessFlag;
     }
-    if(NativeSpecializedAvailable(d,SpecializedGlint)) s.glint=asfloat(pool.Load4(o+72u));
-    if(NativeSpecializedAvailable(d,SpecializedEyeNormal)) s.eyeNormal=NativeSpecializedUnpackOct(pool.Load(o+88u));
+    if(NativeLobeAvailable(s,SpecializedGlint)) s.glint=p.glint;
+    if(NativeLobeAvailable(s,SpecializedEyeNormal)) s.eyeNormal=NativeSpecializedUnpackOct(p.eyeNormal);
     return s;
+}
+// Screen consumers and ray hits share precisely the same property decoder.
+NativeSpecializedLighting ReadSpecializedLighting(ByteAddressBuffer directory, ByteAddressBuffer pool,
+    uint pixelOrdinal, uint capacity, uint enabled, float3 normal)
+{
+    NativeSpecializedEvaluation e=(NativeSpecializedEvaluation)0;
+    if(enabled!=0u) {
+        NativeSpecializedDirectory d=NativeSpecializedReadDirectory(directory,pixelOrdinal,capacity);
+        e.present=d.present; e.valid=d.valid;
+        if(d.ordinal!=NativeSpecializedNoRecord) {
+            uint o=d.ordinal*NativeSpecializedPayloadStride;
+            e.payload.coatColorStrength=pool.Load2(o);
+            e.payload.coatNormalRoughnessF0=pool.Load2(o+8u);
+            e.payload.interlayer=pool.Load2(o+16u);
+            e.payload.subsurface=pool.Load2(o+24u);
+            e.payload.thinSurface=pool.Load4(o+32u);
+            e.payload.transmission=pool.Load2(o+48u);
+            e.payload.fuzz=pool.Load2(o+56u);
+            e.payload.fuzzRoughnessAnisotropyTangent=pool.Load2(o+64u);
+            e.payload.glint=asfloat(pool.Load4(o+72u));
+            e.payload.eyeNormal=pool.Load(o+88u);
+            e.payload.flags=pool.Load(o+92u);
+        } else e.valid &= ~e.present;
+    }
+    return DecodeSpecializedLighting(e,normal);
 }
 bool NativeSpecializedTransmissionValid(NativeSpecializedLighting s)
 {

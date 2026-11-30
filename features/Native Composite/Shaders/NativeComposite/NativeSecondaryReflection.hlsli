@@ -6,10 +6,12 @@
 // radiance or launches another reflection, AO or GI bounce.
 #define NATIVE_SECONDARY_SURFACE
 #define NATIVE_MATERIAL_PROJECTION
+#define NATIVE_SPECIALIZED_V2_PRODUCER
 #include "NativeMaterialSurface.hlsli"
+#undef NATIVE_SPECIALIZED_V2_PRODUCER
 #undef NATIVE_MATERIAL_PROJECTION
 #undef NATIVE_SECONDARY_SURFACE
-#include "NativeDirectBRDF.hlsli"
+#include "NativeDirectBRDFv2.hlsli"
 #include "NativeHeightVisibility.hlsli"
 
 static const uint SecondaryLightRecordBytes=7u*16u;
@@ -51,7 +53,7 @@ struct SecondaryLight
     bool castsShadow;
 };
 
-SecondaryLight ReadSecondaryLight(uint index,float3 world,float3 n,NativeCoatSample coat)
+SecondaryLight ReadSecondaryLight(uint index,float3 world,float3 n,NativeSpecializedLighting lobes)
 {
     SecondaryLight result=(SecondaryLight)0;
     uint offset=index*SecondaryLightRecordBytes;
@@ -63,8 +65,8 @@ SecondaryLight ReadSecondaryLight(uint index,float3 world,float3 n,NativeCoatSam
     if(!isfinite(d2)||d2<=0.25||d2>=light.w*light.w)return result;
     float distance=sqrt(d2);
     float3 l=delta/distance;
-    if(dot(n,l)<=0.0&&!HasNativeThinSurface(coat)&&!HasNativeSubsurface(coat)&&
-       !(HasNativeCoat(coat)&&dot(coat.normalRoughness.xyz,l)>0.0))return result;
+    if(dot(n,l)<=0.0&&!NativeLobeAvailable(lobes,SpecializedThin)&&!NativeLobeAvailable(lobes,SpecializedSSS)&&
+       !(NativeLobeAvailable(lobes,SpecializedCoat)&&dot(lobes.coatNormal,l)>0.0))return result;
     float fade=saturate((light.w-distance)*max(params.y,0.0));
     float attenuation=params.z!=0.0?fade*fade*(3.0-2.0*fade)/max(d2+params.x*params.x,1.0):
         1.0-saturate(d2/(light.w*light.w));
@@ -86,7 +88,7 @@ SecondaryLight ReadSecondaryLight(uint index,float3 world,float3 n,NativeCoatSam
 
 // Shared reflected-hit lighting. Material evaluation may come from a static
 // instance or a separately published posed triangle; no scene IDs are inferred.
-bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxShadowSample height,
+bool ShadeNativeSecondarySurface(Sample s,NativeSpecializedEvaluation evaluated,NativeParallaxShadowSample height,
     float3x3 worldToObject,bool front,float3 world,float3 rayDirection,float distance,uint2 pixel,
     uint lobe,uint frame,uint quality,uint instanceCount,uint characters,uint lightCount,
     float4 sunDirection,float4 sunRadiance,uint foliage,out float3 radiance)
@@ -99,37 +101,30 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
     float3 n=mul(s.normal.xyz,worldToObject);
     if(!all(isfinite(n))||dot(n,n)<1e-8)return false;
     n=normalize(n);
-    if(HasNativeThinSurface(coat)){
-        float3 face=mul(coat.normalRoughness.xyz,worldToObject);
-        if(!all(isfinite(face))||dot(face,face)<1e-8)return false;
-        face=normalize(face);coat.normalRoughness.xyz=dot(face,rayDirection)>0.0?-face:face;
-        coat.f0Colored.x=front?coat.f0Colored.x:coat.f0Colored.y;
-        s.normal.w=clamp(s.normal.w*(front?1.0:coat.f0Colored.z),0.045,1.0);
+    // Specialized normals are already world-space from material evaluation.
+    NativeSpecializedLighting lobes=DecodeSpecializedLighting(evaluated,n);
+    if(NativeLobeAvailable(lobes,SpecializedThin)){
+        if(dot(lobes.thinNormal,rayDirection)>0.0)lobes.thinNormal=-lobes.thinNormal;
+        if(!front && NativeLobeAvailable(lobes,SpecializedBack))
+            s.normal.w=clamp(s.normal.w*lobes.backRoughness,0.045,1.0);
         if(dot(n,view)<0.0)n=-n;
-    }
-    if(HasNativeCoat(coat)){
-        float3 cn=mul(coat.normalRoughness.xyz,worldToObject);
-        if(!all(isfinite(cn))||dot(cn,cn)<1e-8)return false;
-        coat.normalRoughness.xyz=normalize(cn);
     }
     if(dot(n,view)<=0.0)return false;
     float roughness=clamp(s.normal.w,0.045,1.0);
-    float a=roughness*roughness, a2=a*a;
-    float ndv=max(saturate(dot(n,view)),1e-4);
-    PBR::FuzzLayer fuzz=ResolveNativeFuzz(coat,roughness,n,view,true);
+    PBR::FuzzLayer fuzz=ResolveSpecializedFuzz(lobes,roughness,n,view,true);
     float3 diffuse=0,specular=0,transmission=0;
     float3 authored=s.authoredEnvironment.a==1.0 && all(isfinite(s.authoredEnvironment))?max(s.authoredEnvironment.rgb,0.0):0.0.xxx;
     const float heightNoise=frac(52.9829189*frac(dot(float2(pixel),float2(0.06711056,0.00583715))));
-    float3 biasNormal=HasNativeThinSurface(coat)?coat.normalRoughness.xyz:n;
+    float3 biasNormal=NativeLobeAvailable(lobes,SpecializedThin)?lobes.thinNormal:n;
     if(sunDirection.w!=0.0&&all(isfinite(sunDirection.xyz))&&dot(sunDirection.xyz,sunDirection.xyz)>1e-8&&
        all(isfinite(sunRadiance.rgb))&&any(sunRadiance.rgb>0.0)){
         float3 l=normalize(sunDirection.xyz);
-        if((dot(n,l)>0.0||HasNativeThinSurface(coat)||HasNativeSubsurface(coat)||
-            (HasNativeCoat(coat)&&dot(coat.normalRoughness.xyz,l)>0.0))&&
+        if((dot(n,l)>0.0||NativeLobeAvailable(lobes,SpecializedThin)||NativeLobeAvailable(lobes,SpecializedSSS)||
+            (NativeLobeAvailable(lobes,SpecializedCoat)&&dot(lobes.coatNormal,l)>0.0))&&
             (sunRadiance.w!=0.0||SecondaryVisible(world,biasNormal,l,3.402823e38,instanceCount,characters)))
         {
-            float heightVisibility=NativeHeightVisibility(height,NativeBaseDirection(l,coat),distance,heightNoise);
-            AccumulateBRDF(s.color,s.f0,n,view,l,saturate(dot(n,l)),ndv,a2,max(sunRadiance.rgb,0.0),heightVisibility,coat,fuzz,foliage,diffuse,specular,transmission);
+            float heightVisibility=NativeHeightVisibility(height,NativeSpecializedBaseDirection(l,lobes),distance,heightNoise);
+            AccumulateSpecializedBRDF(s.color,s.f0,n,view,l,roughness,max(sunRadiance.rgb,0.0),heightVisibility,lobes,fuzz,foliage,diffuse,specular,transmission);
             specular+=authored*max(sunRadiance.rgb,0.0)*saturate(dot(n,l))*heightVisibility;
         }
     }
@@ -142,7 +137,7 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
     float total=0.0;
     uint seed=NativeEmitterHash(pixel.x*0x9e3779b9u^pixel.y*0x85ebca6bu^frame*0xc2b2ae35u^lobe*0x27d4eb2fu);
     [loop]for(uint i=0;i<lightCount;++i){
-        SecondaryLight candidate=ReadSecondaryLight(i,world,n,coat);
+        SecondaryLight candidate=ReadSecondaryLight(i,world,n,lobes);
         if(candidate.weight<=0.0)continue;
         total+=candidate.weight;
         [unroll]for(uint j=0;j<2u;++j){
@@ -162,8 +157,8 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
             if(sampledDistance<=1e-5||!SecondaryVisible(world,biasNormal,sampledDelta/sampledDistance,sampledDistance,instanceCount,characters))continue;
         }
         float3 incident=light.incident*(total/(light.weight*float(sampleCount)));
-        float heightVisibility=NativeHeightVisibility(height,NativeBaseDirection(l,coat),distance,heightNoise);
-        AccumulateBRDF(s.color,s.f0,n,view,l,saturate(dot(n,l)),ndv,a2,incident,heightVisibility,coat,fuzz,foliage,diffuse,specular,transmission);
+        float heightVisibility=NativeHeightVisibility(height,NativeSpecializedBaseDirection(l,lobes),distance,heightNoise);
+        AccumulateSpecializedBRDF(s.color,s.f0,n,view,l,roughness,incident,heightVisibility,lobes,fuzz,foliage,diffuse,specular,transmission);
         specular+=authored*incident*saturate(dot(n,l))*heightVisibility;
     }
     radiance=max(diffuse+specular+transmission+s.emission.rgb,0.0);
@@ -189,7 +184,7 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     // A conservative ray-cone LOD avoids always sampling mip zero on long,
     // rough reflection rays. Primary raster gradients remain unchanged.
     float lod=clamp(log2(max(1.0,distance*max(footprint,0.001)/16.0)),0.0,8.0);
-    bool rawUsed;NativeCoatSample coat;NativeParallaxShadowSample height;
+    bool rawUsed;NativeCoatSample coat;NativeParallaxShadowSample height;NativeSpecializedEvaluation evaluated;
     RawRasterSurface materialContext=(RawRasterSurface)0;
     materialContext.fresnelControls=NativeFresnelControls;
     materialContext.fresnelScalars=NativeFresnelScalars;
@@ -199,8 +194,8 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     float noise=NativeEmitterRandom(NativeEmitterHash(pixel.x^NativeEmitterHash(pixel.y)^frame),0x68bc21ebu);
     Sample s=EvaluateMaterial(instanceCount,instance,primitive,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
-        materialControls>>2u,(materialControls&(1u<<7u))!=0u,(materialControls&2u)!=0u,lod,projectionRow,world,noise,materialContext,rawUsed,coat,height);
-    return ShadeNativeSecondarySurface(s,coat,height,worldToObject,front,world,rayDirection,distance,pixel,
+        materialControls>>2u,(materialControls&(1u<<7u))!=0u,(materialControls&2u)!=0u,lod,projectionRow,world,noise,materialContext,rawUsed,coat,height,evaluated);
+    return ShadeNativeSecondarySurface(s,evaluated,height,worldToObject,front,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }
 
@@ -276,7 +271,7 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
     float3 bitangent=cross(rayDirection,tangent);
     float footprintWorld=max(0.01,distance*max(footprint,0.001)*0.01);
     float noise=NativeEmitterRandom(NativeEmitterHash(pixel.x^NativeEmitterHash(pixel.y)^frame),0x68bc21ebu);
-    bool rawUsed;NativeCoatSample coat;NativeParallaxShadowSample height;
+    bool rawUsed;NativeCoatSample coat;NativeParallaxShadowSample height;NativeSpecializedEvaluation evaluated;
     RawRasterSurface materialContext=(RawRasterSurface)0;
     materialContext.fresnelControls=NativeFresnelControls;
     materialContext.fresnelScalars=NativeFresnelScalars;
@@ -284,8 +279,8 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),
         mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
         materialControls>>2u,(materialControls&(1u<<7u))!=0u,
-        (materialControls&2u)!=0u,lod,0xffffffffu,world,noise,materialContext,rawUsed,coat,height);
-    return ShadeNativeSecondarySurface(s,coat,height,worldToObject,front,world,rayDirection,distance,pixel,
+        (materialControls&2u)!=0u,lod,0xffffffffu,world,noise,materialContext,rawUsed,coat,height,evaluated);
+    return ShadeNativeSecondarySurface(s,evaluated,height,worldToObject,front,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }
 #endif

@@ -245,7 +245,7 @@ void NativeSpecializedStorePayload(RWByteAddressBuffer pool,uint offset,NativeSp
     pool.Store4(offset+32u,p.thinSurface);
     pool.Store4(offset+48u,uint4(p.transmission,p.fuzz));
     pool.Store4(offset+64u,uint4(p.fuzzRoughnessAnisotropyTangent,asuint(p.glint.xy)));
-    pool.Store4(offset+80u,uint4(asuint(p.glint.zw),p.eyeNormal,p.flags&3u));
+    pool.Store4(offset+80u,uint4(asuint(p.glint.zw),p.eyeNormal,p.flags&(SpecializedFoliageFlag|SpecializedNegativeHandednessFlag|SpecializedInterlayerRefractionFlag)));
 }
 void NativeSpecializedRecordOverflow(RWByteAddressBuffer counters,uint needed,bool overflow)
 {
