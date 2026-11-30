@@ -48,7 +48,7 @@ namespace DX12Native
 			float mipBias;
 			uint32_t projectionRows, projectionFrame, hasRawInput, quality, transformCount, rasterBindingCount, rasterRecordCount, sceneRecordCount, rasterSourceCount, hasSecondaryScene, hasRasterRayMapping, rasterPreparedSourceCount;
 			uint32_t diagnosticRayProbe, diagnosticGates;
-			uint32_t fresnelPadding;
+			uint32_t authoredEnvironmentEnabled;
 			NativePBR::FresnelPolicy fresnel;
 		};
 		static_assert(offsetof(Camera,fresnel)==240);
@@ -56,10 +56,10 @@ namespace DX12Native
 		static constexpr uint32_t kCameraBytes=(sizeof(Camera)+255u)&~255u;
 		struct OutputAllocation
 		{
-			winrt::com_ptr<ID3D12Resource> resource, rayIdentity, materialLobes, specializedDirectory, specializedPool;
+			winrt::com_ptr<ID3D12Resource> resource, rayIdentity, materialLobes, specializedDirectory, specializedPool, authoredEnvironment;
 			// materialLobes is now exclusively the independent parallax-shadow plane (or a 4-byte unused binding).
 			uint64_t bytes=0, identityBytes=0, lobeBytes=0, allocationBytes=0, specializedAllocationBytes=0;
-			uint64_t requestedShadowBytes=0, directoryBytes=0, payloadBytes=0;
+			uint64_t requestedShadowBytes=0, directoryBytes=0, payloadBytes=0, requestedAuthoredBytes=0, authoredBytes=0;
 			uint32_t specializedCapacity=0;
 			bool specializedEnabled=false;
 			bool shaderReadable=false;
@@ -360,7 +360,7 @@ namespace DX12Native
 			projectionRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1 + kProjectedTextureCapacity, 518);
 			CD3DX12_DESCRIPTOR_RANGE rawRange;
 			rawRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NativePBR::InputOnly::kPlaneCount + 1, 1031);
-			CD3DX12_ROOT_PARAMETER parameters[25];
+			CD3DX12_ROOT_PARAMETER parameters[26];
 			parameters[0].InitAsShaderResourceView(0);
 			parameters[1].InitAsShaderResourceView(1);
 			parameters[2].InitAsShaderResourceView(2);
@@ -390,6 +390,7 @@ namespace DX12Native
 			parameters[22].InitAsUnorderedAccessView(6);
 			parameters[23].InitAsUnorderedAccessView(7);
 			parameters[24].InitAsConstants(3,2);
+			parameters[25].InitAsUnorderedAccessView(8);
 			std::array<CD3DX12_STATIC_SAMPLER_DESC, 4> samplers;
 			for (uint32_t mode = 0; mode < 4; ++mode)
 				samplers[mode] = CD3DX12_STATIC_SAMPLER_DESC(mode, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -432,7 +433,12 @@ namespace DX12Native
 			std::shared_ptr<const RasterFrame> raster;
 			std::shared_ptr<const TopLevel> scene;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
-			winrt::com_ptr<ID3D12Resource> samples, rayIdentity, materialLobes, specializedDirectory, specializedPool;
+			winrt::com_ptr<ID3D12Resource> samples, rayIdentity, materialLobes, specializedDirectory, specializedPool, authoredEnvironment;
+			bool HasAuthoredEnvironment() const
+			{
+				return allocation && authoredEnvironment && allocation->authoredEnvironment.get()==authoredEnvironment.get() &&
+					allocation->authoredBytes>=uint64_t(rowPitch/4u)*height && rowPitch>0u;
+			}
 			uint32_t rayIdentityRowPitch = 0, materialLobeRowPitch = 0;
 			uint32_t specializedVersion=NativePBR::SpecializedMaterial::Version, specializedCapacity=0;
 			uint64_t specializedAllocationBytes=0;
@@ -859,6 +865,9 @@ namespace DX12Native
 					  ((selectedRaster && selectedRaster->hasMeshVariation) ||
 					   (scene && scene->materialEvaluation->hasMeshVariation))));
 				const uint64_t requestedShadowBytes=meshShadowBytes*(requestTerrainShadow?2u:1u);
+				const bool requestAuthoredEnvironment=(selectedRaster && selectedRaster->hasAuthoredEnvironment) ||
+					(scene && scene->materialEvaluation->hasAuthoredEnvironment);
+				const uint64_t requestedAuthoredBytes=requestAuthoredEnvironment?identityBytes:0u;
 				const auto layout=NativePBR::SpecializedMaterial::Plan(gridWidth,gridHeight);
 				if (bytes>UINT32_MAX || identityBytes>UINT32_MAX || requestedShadowBytes>UINT32_MAX) {
 					failure="Screen material byte address range exceeded"; return;
@@ -869,17 +878,19 @@ namespace DX12Native
 					if(entry) tracked+=entry->allocationBytes;
 					if(!entry || entry.use_count()==1) {
 						if(!selected || (entry && entry->bytes==bytes && entry->identityBytes==identityBytes &&
-							entry->requestedShadowBytes==requestedShadowBytes && entry->directoryBytes==layout.directoryBytes &&
+							entry->requestedShadowBytes==requestedShadowBytes && entry->requestedAuthoredBytes==requestedAuthoredBytes && entry->directoryBytes==layout.directoryBytes &&
 							entry->specializedCapacity==layout.capacity)) selected=&entry;
 					}
 				}
 				if(!selected) { failure="Material frame pool busy"; return; }
 				auto& reusableOutput=*selected;
 				const bool matching=reusableOutput && reusableOutput->bytes==bytes &&
-					reusableOutput->identityBytes==identityBytes && reusableOutput->requestedShadowBytes==requestedShadowBytes;
+					reusableOutput->identityBytes==identityBytes && reusableOutput->requestedShadowBytes==requestedShadowBytes &&
+					reusableOutput->requestedAuthoredBytes==requestedAuthoredBytes;
 				const bool degraded=matching && (reusableOutput->directoryBytes!=layout.directoryBytes ||
 					reusableOutput->specializedCapacity!=layout.capacity ||
-					(requestedShadowBytes && reusableOutput->lobeBytes!=requestedShadowBytes));
+					(requestedShadowBytes && reusableOutput->lobeBytes!=requestedShadowBytes) ||
+					(requestedAuthoredBytes && reusableOutput->authoredBytes!=requestedAuthoredBytes));
 				// Retry degraded optional allocations at a bounded cadence, never each frame.
 				const bool reuse=matching && (!degraded || frame%120u!=0u);
 				if(!reuse && reusableOutput) { tracked-=reusableOutput->allocationBytes; reusableOutput.reset(); }
@@ -909,6 +920,7 @@ namespace DX12Native
 					replacement->materialLobes=allocate(4);
 					replacement->specializedDirectory=allocate(4);
 					replacement->specializedPool=allocate(4);
+					replacement->authoredEnvironment=allocate(4);
 					const auto dummyCharge=allocationSize(4);
 					replacement->specializedAllocationBytes=2*dummyCharge;
 					const auto expand=[&](auto& resource,uint64_t size,bool specialized) {
@@ -924,6 +936,8 @@ namespace DX12Native
 					};
 					replacement->bytes=bytes; replacement->identityBytes=identityBytes;
 					replacement->requestedShadowBytes=requestedShadowBytes;
+					replacement->requestedAuthoredBytes=requestedAuthoredBytes;
+					if(expand(replacement->authoredEnvironment,requestedAuthoredBytes,false)) replacement->authoredBytes=requestedAuthoredBytes;
 					if(expand(replacement->materialLobes,requestedShadowBytes,false)) replacement->lobeBytes=requestedShadowBytes;
 					else if(requestTerrainShadow && expand(replacement->materialLobes,meshShadowBytes,false))
 						replacement->lobeBytes=meshShadowBytes;
@@ -939,6 +953,7 @@ namespace DX12Native
 				if(!fits(0)) { failure="Screen probe deferred by DXGI budget"; return; }
 				const bool shadowPlane=meshShadowBytes && reusableOutput->lobeBytes>=meshShadowBytes;
 				const bool terrainShadowPlane=requestTerrainShadow && reusableOutput->lobeBytes==requestedShadowBytes;
+				const bool authoredPlane=requestedAuthoredBytes && reusableOutput->authoredBytes==requestedAuthoredBytes;
 				auto slot=std::make_shared<Submission>();
 				slot->raster=std::move(raster); slot->scene=std::move(scene);
 				slot->scope = rawInputs ? rawInputs->stamp.scope : slot->scene->scope;
@@ -1009,7 +1024,7 @@ namespace DX12Native
 					slot->rawInputs ? uint32_t(slot->rawInputs->materialSources.size()) : 0u,
 					slot->scene ? 1u : 0u, mappedScene ? 1u : 0u,
 					slot->rasterEvaluation ? slot->rasterEvaluation->rasterSourceCount : 0u,
-					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u, 0u, fresnel};
+					fullResolution ? 0u : 0x44585031u, slot->rawInputs && fullResolution ? slot->rawInputs->diagnosticGates : 0u, authoredPlane?1u:0u, fresnel};
 				void* mapped=nullptr; const D3D12_RANGE noRead{};
 				Eval::Check(slot->camera->Map(0,&noRead,&mapped));
 				std::memcpy(mapped,&constants,sizeof(constants)); slot->camera->Unmap(0,nullptr);
@@ -1084,6 +1099,7 @@ namespace DX12Native
 				slot->specializedTileMode=fullResolution && specializedTileMode && slot->output->specializedCapacity!=0u;
 				const uint32_t specializedConstants[]{slot->output->specializedCapacity,slot->output->specializedEnabled?1u:0u,slot->specializedTileMode?1u:0u};
 				command->SetComputeRoot32BitConstants(24,3,specializedConstants,0);
+				command->SetComputeRootUnorderedAccessView(25,slot->output->authoredEnvironment->GetGPUVirtualAddress());
 				{
 					command->CopyBufferRegion(slot->counters.get(),0,slot->counterInit.get(),0,kCounterBytes);
 					const auto counterBarrier=CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1109,7 +1125,8 @@ namespace DX12Native
 						CD3DX12_RESOURCE_BARRIER::Transition(slot->output->rayIdentity.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
 						CD3DX12_RESOURCE_BARRIER::Transition(slot->output->materialLobes.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
 						CD3DX12_RESOURCE_BARRIER::Transition(slot->output->specializedDirectory.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-						CD3DX12_RESOURCE_BARRIER::Transition(slot->output->specializedPool.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+						CD3DX12_RESOURCE_BARRIER::Transition(slot->output->specializedPool.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+						CD3DX12_RESOURCE_BARRIER::Transition(slot->output->authoredEnvironment.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
 					command->ResourceBarrier(UINT(outputBarriers.size()),outputBarriers.data());
 				}
 				slot->timing.Begin(command);
@@ -1132,6 +1149,7 @@ namespace DX12Native
 					CD3DX12_RESOURCE_BARRIER::Transition(slot->output->materialLobes.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
 					CD3DX12_RESOURCE_BARRIER::Transition(slot->output->specializedDirectory.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
 					CD3DX12_RESOURCE_BARRIER::Transition(slot->output->specializedPool.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
+					CD3DX12_RESOURCE_BARRIER::Transition(slot->output->authoredEnvironment.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
 					CD3DX12_RESOURCE_BARRIER::Transition(slot->raster->depth->resource.get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON)};
 				command->ResourceBarrier(UINT(end.size()),end.data());
 				if (collectStats) {
@@ -1201,6 +1219,7 @@ namespace DX12Native
 					materialFrame->materialLobeRowPitch=shadowPlane?pitchPixels*MaterialFrameContract::kParallaxShadowStride:0u;
 					materialFrame->specializedDirectory=pending->output->specializedDirectory;
 					materialFrame->specializedPool=pending->output->specializedPool;
+					materialFrame->authoredEnvironment=pending->output->authoredEnvironment;
 					materialFrame->specializedEnabled=pending->output->specializedEnabled;
 					materialFrame->specializedCapacity=pending->output->specializedCapacity;
 					materialFrame->specializedAllocationBytes=pending->output->specializedAllocationBytes;

@@ -24,7 +24,8 @@ namespace NativePBR
             const std::array<float,5> values{color.red,color.green,color.blue,material.specularPower,material.specularColorScale};
             if(std::all_of(values.begin(),values.end(),[](float v){return std::isfinite(v);})) result.specular=values;
         }
-        result.environmentDeclared=(flags&static_cast<uint64_t>(Flag::kEnvironmentMapping))!=0;
+        constexpr uint64_t kEnvironmentMapping=1ull<<7u; // SLSF1_Environment_Mapping
+        result.environmentDeclared=(flags&kEnvironmentMapping)!=0;
         const auto env=[&](float scale,bool mask) {
             result.environmentDeclared=true;
             if(std::isfinite(scale)) { result.environmentScale=scale; result.environmentUsesMask=mask; }

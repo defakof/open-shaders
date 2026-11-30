@@ -31,6 +31,7 @@ namespace DX12Native
 			uint32_t foliageScatteringEnabled, characterCastersEnabled, quality, frame;
 			uint32_t staticVisibilityEnabled;
 			uint32_t terrainSourceCount, terrainBindingCount, terrainRecordCount;
+			uint32_t authoredEnvironmentEnabled;
 		};
 		static_assert(sizeof(Constants) <= 256);
 
@@ -107,7 +108,7 @@ namespace DX12Native
 		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, NativePBR::kGpuTextureDescriptorCapacity);
 		ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
 		ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 520);
-		CD3DX12_ROOT_PARAMETER parameters[19];
+		CD3DX12_ROOT_PARAMETER parameters[20];
 		parameters[0].InitAsDescriptorTable(1, &ranges[2]);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
@@ -127,13 +128,14 @@ namespace DX12Native
 		parameters[16].InitAsShaderResourceView(523);
 		parameters[17].InitAsShaderResourceView(524);
 		parameters[18].InitAsShaderResourceView(525);
+		parameters[19].InitAsShaderResourceView(526);
 		std::array<CD3DX12_STATIC_SAMPLER_DESC, 4> samplers;
 		for (uint32_t mode = 0; mode < 4; ++mode)
 			samplers[mode] = CD3DX12_STATIC_SAMPLER_DESC(mode, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
 				(mode & 2) ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
 				(mode & 1) ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
 				D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-		const CD3DX12_ROOT_SIGNATURE_DESC signature(19, parameters, UINT(samplers.size()), samplers.data());
+		const CD3DX12_ROOT_SIGNATURE_DESC signature(UINT(std::size(parameters)), parameters, UINT(samplers.size()), samplers.data());
 		winrt::com_ptr<ID3DBlob> blob, errors;
 		winrt::com_ptr<ID3D12RootSignature> newRoot;
 		winrt::com_ptr<ID3D12PipelineState> newPipeline;
@@ -280,7 +282,7 @@ namespace DX12Native
 				0.0f, 0u, slot->staticVisibilityAvailable ? slot->material->scene->materialEvaluation->instanceCount : 0u, (slot->material->parallaxShadows ? 1u : 0u)|(slot->material->terrainHeightShadows ? 2u : 0u), directional.direction, directional.radiance, foliageScatteringEnabled ? 1u : 0u, slot->characters ? 1u : 0u, slot->quality, slot->frame, slot->staticVisibilityAvailable ? 1u : 0u,
 				slot->material->rasterMaterialEvaluation->rasterSourceCount,
 				slot->material->rasterMaterialEvaluation->instanceCount,
-				slot->material->rasterMaterialEvaluation->recordCount };
+				slot->material->rasterMaterialEvaluation->recordCount, slot->material->HasAuthoredEnvironment()?1u:0u };
 			slot->directionalIncluded = directional.direction.w != 0.0f;
 			slot->directional = directional;
 			slot->lightCount = lightCount;
@@ -334,6 +336,7 @@ namespace DX12Native
 			command->SetComputeRootShaderResourceView(16,slot->material->rasterMaterialEvaluation->rasterLandscapeRows->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(17,slot->material->rasterMaterialEvaluation->bindings->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(18,slot->material->rasterMaterialEvaluation->records->GetGPUVirtualAddress());
+			command->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():unusedAddress);
 			if (!fresh) {
 				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 				command->ResourceBarrier(1, &counterStart);

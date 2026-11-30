@@ -8,6 +8,7 @@
 #include "NativeEnvironmentColor.hlsli"
 
 ByteAddressBuffer Materials : register(t0);
+ByteAddressBuffer AuthoredEnvironment : register(t1,space2);
 Texture2D<float> RasterDepth : register(t1);
 ByteAddressBuffer EnvironmentSH : register(t2);
 ByteAddressBuffer SkySH : register(t3);
@@ -84,7 +85,8 @@ cbuffer IndirectInputs : register(b0)
     uint CharacterVertexCount, CharacterTriangleCount, CharacterPartCount;
     uint CharacterMoverCount;
     uint MaterialLobePitch;
-    uint2 CharacterPadding;
+    uint AuthoredEnvironmentEnabled;
+    uint CharacterPadding;
     float4 NativeFresnelControls,NativeFresnelScalars;
 };
 #include "NativeSecondaryReflection.hlsli"
@@ -404,11 +406,18 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 reflectionNormal=HasNativeEyeEnvironment(coat)?normalize(coat.normalRoughness.xyz):n;
     float coatRoughness=coat.normalRoughness.w;
 #endif
+    float3 authored=0.0;
+    if(AuthoredEnvironmentEnabled!=0u) {
+        float4 coefficient=UnpackHalf4(AuthoredEnvironment.Load2((offset/NativeSurfaceStride)*8u));
+        if(coefficient.a==1.0 && all(isfinite(coefficient))) authored=max(coefficient.rgb,0.0);
+    }
     uint active = EnabledContributions & AvailableContributions;
     if ((active & ContributionIndirectDiffuse) != 0u)
     {
         float3 radiance = EnvironmentIrradiance(n) + SkyIrradiance(n);
-        float3 diffuseRadiance = radiance * (lobes.diffuse + coatDiffuseWeight);
+        // Conventional authored environment maps contribute to the incident-light response,
+        // unlike dynamic markers, which are already represented by F0 and roughness.
+        float3 diffuseRadiance = radiance * (lobes.diffuse + coatDiffuseWeight + authored);
         Lighting.Store2(outputOffset, PackOpaqueRadiance(diffuseRadiance, ContributionIndirectDiffuse));
         if ((active & ContributionTransmission) != 0u) {
             float3 backRadiance=0.0;

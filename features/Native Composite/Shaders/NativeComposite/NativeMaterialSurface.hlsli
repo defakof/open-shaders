@@ -25,7 +25,10 @@ static const uint ProceduralIceEvaluated=1u, ProceduralIceDetailed=2u,
     ProceduralProjectionRecordMissing=32u, ProceduralProjectionClassMismatch=64u,
     ProceduralProjectionEvaluationFailed=128u, ProceduralTerrainOverlayUnavailable=256u;
 struct Sample { float4 color; float4 normal; float4 f0; float4 emission;
-    uint proceduralFlags; float snowCoverage; };
+    uint proceduralFlags; float snowCoverage;
+    // Independent authored environment coefficient, never emission.
+    // a=1 valid; a=-1 unavailable; a=0 known absent.
+    float4 authoredEnvironment; };
 float3 SrgbToLinear(float3 v)
 {
     v = max(v,0);
@@ -450,8 +453,6 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     float3 f0 = lerp(saturate(packed.a).xxx,base,metallic);
     // Legacy reflectance is converted once into the native material contract.
     // Keep full base color: both native direct and indirect BRDFs apply (1-metal).
-    // The existing recipe specular level is not engine SpecularColor/Shininess
-    // evidence. Exact legacy specular and cubemap conversion still require it.
     const bool vf=legacyMaterial && raw.fresnelControls.x>0.5 &&
         all(isfinite(raw.fresnelControls)) && all(isfinite(raw.fresnelScalars));
     const float minF0=vf?saturate(raw.fresnelControls.z):0.0;
@@ -472,30 +473,80 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         f0=saturate(gloss*max(material.coatColor.xyz,0.0)/3.14159265);
     }
     if(vf) f0=max(minF0.xxx,saturate(f0*raw.fresnelScalars.x));
-    if (legacyMask) {
-        const bool environmentEvidence=(material.controls.y&(1u<<12u))!=0u;
-        const float strength=saturate(environmentEvidence?material.fuzzColor.x*(material.fuzzColor.z>0.5?legacyPacked.r:gloss):legacyPacked.r);
-        if (complexReflectance) {
-            // The native BRDF attenuates diffuse by (1-metallic), matching
-            // baseline CM's diffuse removal without pre-multiplying it twice.
-            metallic=saturate(legacyPacked.b);
-            // The baseline overrides roughness inside the positive environment
-            // contribution branch. Zero weight retains the substrate response.
-            if(strength>0.0) {
-                roughness=clamp(1.0-saturate(legacyPacked.g),0.045,1.0);
-                float3 complexF0=lerp(1.0.xxx,base,metallic);
-                if(vf) complexF0=saturate(complexF0*raw.fresnelControls.y);
-                f0=lerp(f0,complexF0,strength);
-            }
-        } else {
-            // Native environment-mask conversion; authored cubemap radiance
-            // is not present in this recipe and must not be fabricated.
-            f0=lerp(f0,1.0.xxx,strength);
+    const bool eyeMaterial=legacyMaterial && ((material.controls.y&(1u<<31u))!=0u ||
+        (raw.valid && (raw.extraDescriptor&(1u<<31u))!=0u));
+    const bool environmentDeclared=legacyMaterial && (material.controls.y&(1u<<30u))!=0u;
+    const bool environmentEvidence=(material.controls.y&(1u<<12u))!=0u;
+    const bool maskResident=material.textures[1].x<NativeTextureIndexLimit;
+    const bool usesMask=environmentEvidence && material.fuzzColor.z>0.5;
+    const bool strengthKnown=environmentEvidence && (!usesMask || maskResident);
+    const float strength=strengthKnown?max(material.fuzzColor.x,0.0)*(usesMask?saturate(legacyPacked.r):gloss):0.0;
+    if(complexReflectance) metallic=saturate(legacyPacked.b);
+    if(environmentDeclared && !strengthKnown) result.authoredEnvironment.a=-1.0;
+    if(environmentDeclared && strength>0.0) {
+        const uint cube=material.textures[3].z;
+        uint cubeWidth,cubeLevels;
+        bool cubeReady=NativeAuthoredCubeDimensions(cube,cubeWidth,cubeLevels);
+        float4 positiveX=0.0,positiveY=0.0;
+        if(cubeReady) {
+            positiveX=NativeAuthoredCubeFace(cube,0u,0.5.xx,float(cubeLevels-1u));
+            positiveY=NativeAuthoredCubeFace(cube,2u,0.5.xx,float(cubeLevels-1u));
+            cubeReady=all(isfinite(positiveX)) && all(isfinite(positiveY));
         }
+        const bool forceConversion=vf && (materialPolicy&(1u<<7u))!=0u;
+        const bool dynamicCube=complexReflectance || forceConversion ||
+            (cubeReady && cubeWidth==1u && all(positiveY.rgb==0.0));
+        if(dynamicCube) {
+            float substrateRoughness=roughness;
+            float3 substrateF0=specularEvidence?f0:0.0.xxx;
+            float3 convertedF0=f0;
+            float convertedRoughness=roughness;
+            bool marker=cubeReady && positiveX.a<1.0;
+            if(complexReflectance) {
+                convertedF0=lerp(1.0.xxx,base,metallic);
+                if(vf) convertedF0=saturate(convertedF0*raw.fresnelControls.y);
+                convertedRoughness=1.0-saturate(legacyPacked.g);
+            } else if(cubeReady) {
+                float3 decoded=pow(abs(positiveX.rgb),1.6);
+                convertedF0=marker?decoded:(vf?saturate(decoded*3.14159265*raw.fresnelScalars.z):1.0.xxx);
+                convertedRoughness=marker?saturate(positiveX.a):(vf?roughness:0.125);
+            }
+            if(complexReflectance || cubeReady) {
+                f0=vf?max(minF0.xxx,lerp(substrateF0,convertedF0,saturate(strength))):convertedF0;
+                roughness=vf && !complexReflectance?lerp(substrateRoughness,convertedRoughness,saturate(strength)):convertedRoughness;
+                if(vf && !complexReflectance && !marker && !eyeMaterial) {
+                    f0=saturate(f0+saturate(strength)*base);
+                    // Native BRDF applies diffuse removal through metal weight.
+                    metallic=saturate(strength);
+                }
+                // Dynamic conversion now consumes the shared NativeCubemaps
+                // radiance through ordinary NativeIBL; never sample it twice.
+            } else result.authoredEnvironment.a=-1.0;
+        } else if(cubeReady) {
+            // Conventional authored cube is a separate lighting coefficient.
+            // Eye direction is certified only by the captured eye normal.
+            float3 reflectionNormal=mul(normal,worldToObject);
+            float3 viewWorld=mul(objectToWorld,-rayObject);
+            bool directionReady=all(isfinite(reflectionNormal)) && dot(reflectionNormal,reflectionNormal)>1e-8 &&
+                all(isfinite(viewWorld)) && dot(viewWorld,viewWorld)>1e-8;
+            if(eyeMaterial) {
+                reflectionNormal=asfloat(raw.auxiliary.xyz);
+                directionReady=directionReady && raw.valid && raw.auxiliaryKind==4u &&
+                    all(isfinite(reflectionNormal)) && dot(reflectionNormal,reflectionNormal)>1e-8;
+            }
+            if(directionReady) {
+                float3 direction=reflect(-normalize(viewWorld),normalize(reflectionNormal));
+                float4 authored=NativeAuthoredCubeDirection(cube,direction,clamp(mipBias,0.0,float(cubeLevels-1u)));
+                float3 coefficient=pow(abs(authored.rgb),1.6)*strength;
+                if(all(isfinite(coefficient)) && all(coefficient<=65504.0))
+                    result.authoredEnvironment=float4(coefficient,1.0);
+                else result.authoredEnvironment.a=-1.0;
+            } else result.authoredEnvironment.a=-1.0;
+        } else result.authoredEnvironment.a=-1.0;
     }
     if(vf) {
         f0=max(minF0.xxx,f0);
-        if(raw.valid && (raw.extraDescriptor&(1u<<31u))!=0u && raw.fresnelScalars.w>0.5) {
+        if(eyeMaterial && raw.fresnelScalars.w>0.5) {
             f0=0.027.xxx; roughness=0.1;
         }
         roughness=clamp(roughness*raw.fresnelControls.w,0.045,1.0);
@@ -551,6 +602,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     result.color = float4(base,projectionRow!=0xffffffffu && !proceduralSnow ? SurfaceFeatureLimited : SurfaceEvaluatedBase);
 #endif
     if(layerLimited) result.color.a=SurfaceFeatureLimited;
+    // Authored environment availability is independent of base validity.
     result.normal = float4(normal,roughness);
     result.f0 = float4(f0,metallic);
     result.emission = float4(emission,saturate(packed.b));
@@ -812,6 +864,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         if(snowCoverage>=1.0) result.proceduralFlags&=~(ProceduralIceEvaluated|ProceduralIceDetailed);
     }
     if(snowCoverage>0.0) {
+        if(result.authoredEnvironment.a==1.0) result.authoredEnvironment.rgb*=1.0-snowCoverage;
         float3 snowBase=snow.diffuseReflectance;
         if((binding.flags&1u)!=0u) snowBase*=SrgbToLinear(color);
         result.color.rgb=lerp(result.color.rgb,snowBase,snowCoverage);
@@ -822,6 +875,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         result.emission=lerp(result.emission,float4(0,0,0,1),snowCoverage);
     }
     if(proceduralIce || snowCoverage>=1.0) {
+        result.authoredEnvironment=0.0;
         // Pure replacements have no exposed underlying specialized lobes.
         coat=(NativeCoatSample)0;
         shadow=(NativeParallaxShadowSample)0;

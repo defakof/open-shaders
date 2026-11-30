@@ -118,6 +118,7 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
     float ndv=max(saturate(dot(n,view)),1e-4);
     PBR::FuzzLayer fuzz=ResolveNativeFuzz(coat,roughness,n,view,true);
     float3 diffuse=0,specular=0,transmission=0;
+    float3 authored=s.authoredEnvironment.a==1.0 && all(isfinite(s.authoredEnvironment))?max(s.authoredEnvironment.rgb,0.0):0.0.xxx;
     const float heightNoise=frac(52.9829189*frac(dot(float2(pixel),float2(0.06711056,0.00583715))));
     float3 biasNormal=HasNativeThinSurface(coat)?coat.normalRoughness.xyz:n;
     if(sunDirection.w!=0.0&&all(isfinite(sunDirection.xyz))&&dot(sunDirection.xyz,sunDirection.xyz)>1e-8&&
@@ -126,7 +127,11 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
         if((dot(n,l)>0.0||HasNativeThinSurface(coat)||HasNativeSubsurface(coat)||
             (HasNativeCoat(coat)&&dot(coat.normalRoughness.xyz,l)>0.0))&&
             (sunRadiance.w!=0.0||SecondaryVisible(world,biasNormal,l,3.402823e38,instanceCount,characters)))
-            AccumulateBRDF(s.color,s.f0,n,view,l,saturate(dot(n,l)),ndv,a2,max(sunRadiance.rgb,0.0),NativeHeightVisibility(height,NativeBaseDirection(l,coat),distance,heightNoise),coat,fuzz,foliage,diffuse,specular,transmission);
+        {
+            float heightVisibility=NativeHeightVisibility(height,NativeBaseDirection(l,coat),distance,heightNoise);
+            AccumulateBRDF(s.color,s.f0,n,view,l,saturate(dot(n,l)),ndv,a2,max(sunRadiance.rgb,0.0),heightVisibility,coat,fuzz,foliage,diffuse,specular,transmission);
+            specular+=authored*max(sunRadiance.rgb,0.0)*saturate(dot(n,l))*heightVisibility;
+        }
     }
 
     // Independent weighted reservoirs bound shadow queries to two in Quality
@@ -157,7 +162,9 @@ bool ShadeNativeSecondarySurface(Sample s,NativeCoatSample coat,NativeParallaxSh
             if(sampledDistance<=1e-5||!SecondaryVisible(world,biasNormal,sampledDelta/sampledDistance,sampledDistance,instanceCount,characters))continue;
         }
         float3 incident=light.incident*(total/(light.weight*float(sampleCount)));
-        AccumulateBRDF(s.color,s.f0,n,view,l,saturate(dot(n,l)),ndv,a2,incident,NativeHeightVisibility(height,NativeBaseDirection(l,coat),distance,heightNoise),coat,fuzz,foliage,diffuse,specular,transmission);
+        float heightVisibility=NativeHeightVisibility(height,NativeBaseDirection(l,coat),distance,heightNoise);
+        AccumulateBRDF(s.color,s.f0,n,view,l,saturate(dot(n,l)),ndv,a2,incident,heightVisibility,coat,fuzz,foliage,diffuse,specular,transmission);
+        specular+=authored*incident*saturate(dot(n,l))*heightVisibility;
     }
     radiance=max(diffuse+specular+transmission+s.emission.rgb,0.0);
     return all(isfinite(radiance))&&all(radiance<=65504.0);

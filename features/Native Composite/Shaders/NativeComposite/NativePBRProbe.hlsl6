@@ -70,7 +70,7 @@ cbuffer ProbeCamera : register(b1)
     uint RasterPreparedSourceCount;
     uint DiagnosticRayProbe;
     uint DiagnosticGates;
-    uint FresnelPadding;
+    uint AuthoredEnvironmentEnabled;
     float4 NativeFresnelControls, NativeFresnelScalars;
 };
 RWByteAddressBuffer ProbeCounts : register(u1);
@@ -78,6 +78,7 @@ RWByteAddressBuffer ScreenOutput : register(u2);
 // Separate identity plane: material ABI remains 32 bytes per sample.
 RWByteAddressBuffer RayIdentity : register(u3);
 RWByteAddressBuffer MaterialLobes : register(u4);
+RWByteAddressBuffer AuthoredEnvironmentOut : register(u8);
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
 // u4 becomes the independent optional parallax plane.
 RWByteAddressBuffer SpecializedDirectoryOut : register(u5);
@@ -1414,6 +1415,8 @@ void screenMain(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3
                 MaterialLobes.Store4(variationOffset+16u,uint4(asuint(shadow.terrainTapWeight),0u,0u,0u));
             }
         }
+        if(AuthoredEnvironmentEnabled!=0u)
+            AuthoredEnvironmentOut.Store2(ordinal*8u,PackHalf4(HasEvaluatedNativeBase(result.color.a)?result.authoredEnvironment:0.0.xxxx));
         ScreenOutput.Store4(offset,uint4(PackHalf4(result.color),PackHalf4(result.normal)));
         ScreenOutput.Store4(offset+16u,uint4(PackHalf4(result.f0),PackHalf4(result.emission)));
         uint category = result.color.a==SurfaceEvaluatedBase ? 0 : result.color.a==SurfaceMissingGeometry ? 1 :

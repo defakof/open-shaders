@@ -47,6 +47,43 @@ float4 Tex(uint index, float2 uv, uint mode)
 {
     return TexLevel(index, uv, mode, 0.0);
 }
+// Authored cubes share the material texture namespace as six-slice array
+// views, retaining the exact DDS face order and authored mip chain. The
+// scene environment remains a separate NativeCubemaps TextureCube resource.
+bool NativeAuthoredCubeDimensions(uint index,out uint width,out uint levels)
+{
+    width=0u; levels=0u;
+    if(index>=NativeTextureIndexLimit) return false;
+    uint height,layers;
+#if defined(NATIVE_CHARACTER_REFLECTION)
+    if(index>=512u)
+        CharacterTextures[NonUniformResourceIndex(index-512u)].GetDimensions(0u,width,height,layers,levels);
+    else
+#endif
+        Textures[NonUniformResourceIndex(index)].GetDimensions(0u,width,height,layers,levels);
+    return width>0u && width==height && layers==6u && levels>0u;
+}
+float4 NativeAuthoredCubeFace(uint index,uint face,float2 uv,float mip)
+{
+#if defined(NATIVE_CHARACTER_REFLECTION)
+    if(index>=512u)
+        return CharacterTextures[NonUniformResourceIndex(index-512u)].SampleLevel(ClampClamp,float3(uv,face),mip);
+#endif
+    return Textures[NonUniformResourceIndex(index)].SampleLevel(ClampClamp,float3(uv,face),mip);
+}
+float4 NativeAuthoredCubeDirection(uint index,float3 d,float mip)
+{
+    float3 a=abs(d);
+    float2 uv; uint face;
+    if(a.x>=a.y && a.x>=a.z) {
+        face=d.x>=0.0?0u:1u; uv=float2(d.x>=0.0?-d.z:d.z,-d.y)/max(a.x,1e-8);
+    } else if(a.y>=a.z) {
+        face=d.y>=0.0?2u:3u; uv=float2(d.x,d.y>=0.0?d.z:-d.z)/max(a.y,1e-8);
+    } else {
+        face=d.z>=0.0?4u:5u; uv=float2(d.z>=0.0?d.x:-d.x,-d.y)/max(a.z,1e-8);
+    }
+    return NativeAuthoredCubeFace(index,face,uv*0.5+0.5,mip);
+}
 bool AcceptAlpha(uint instance,uint primitive,float2 bary, uint instanceCount)
 {
     if (instance>=instanceCount) return false;

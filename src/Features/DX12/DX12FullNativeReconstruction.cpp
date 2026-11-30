@@ -180,6 +180,7 @@ namespace DX12Native
 			// Live policy changes do not rebuild immutable recipes; they still
 			// invalidate radiance history evaluated with the previous response.
 			history->material->materialPolicy == material->materialPolicy &&
+			history->material->HasAuthoredEnvironment() == material->HasAuthoredEnvironment() &&
 			history->material->fresnel.controls == material->fresnel.controls &&
 			history->material->fresnel.scalars == material->fresnel.scalars &&
 			material->raster->jitter.valid && history->material->raster->jitter.valid &&

@@ -39,6 +39,7 @@ RaytracingAccelerationStructure CharacterScene : register(t520);
 ByteAddressBuffer TerrainShadowRows : register(t523);
 StructuredBuffer<Binding> TerrainShadowBindings : register(t524);
 StructuredBuffer<MaterialRecord> TerrainShadowRecords : register(t525);
+ByteAddressBuffer AuthoredEnvironment : register(t526);
 
 cbuffer DirectInputs : register(b0)
 {
@@ -60,6 +61,7 @@ cbuffer DirectInputs : register(b0)
     uint FrameIndex;
     uint StaticVisibilityEnabled;
     uint TerrainSourceCount,TerrainBindingCount,TerrainRecordCount;
+    uint AuthoredEnvironmentEnabled;
 };
 
 float4 UnpackHalf4(uint2 value)
@@ -288,6 +290,11 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
     PBR::FuzzLayer fuzz=ResolveNativeFuzz(coat,roughness,n,view,true);
 #endif
     float3 diffuse = 0, specular = 0, transmission = 0;
+    float3 authored=0.0;
+    if(AuthoredEnvironmentEnabled!=0u) {
+        float4 coefficient=UnpackHalf4(AuthoredEnvironment.Load2((offset/NativeSurfaceStride)*8u));
+        if(coefficient.a==1.0 && all(isfinite(coefficient))) authored=max(coefficient.rgb,0.0);
+    }
     uint inReach = 0, contributing = 0;
     uint evidence = DirectReceiverValid;
     if (DirectionalDirection.w != 0.0 && any(DirectionalRadiance.rgb > 0.0)) {
@@ -302,10 +309,13 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
             if ((visibility & DirectOccluded) == 0u) {
                 ++contributing;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
-                AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(DirectionalRadiance.rgb,0.0),NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,true),s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
+                float heightVisibility=NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,true);
+                AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(DirectionalRadiance.rgb,0.0),heightVisibility,s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
 #else
-                AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(DirectionalRadiance.rgb,0.0),NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeBaseDirection(l,coat),viewDistance,shadowNoise,true), coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
+                float heightVisibility=NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeBaseDirection(l,coat),viewDistance,shadowNoise,true);
+                AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(DirectionalRadiance.rgb,0.0),heightVisibility, coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
 #endif
+                specular+=authored*max(DirectionalRadiance.rgb,0.0)*ndl*heightVisibility;
             }
         }
     }
@@ -343,10 +353,13 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
         }
         ++contributing;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
-        AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(color.rgb,0.0)*attenuation,NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,false),s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
+        float heightVisibility=NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,false);
+        AccumulateSpecializedBRDF(base,f0,n,view,l,roughness,max(color.rgb,0.0)*attenuation,heightVisibility,s,fuzz,FoliageScatteringEnabled,diffuse,specular,transmission);
 #else
-        AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(color.rgb,0.0)*attenuation,NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeBaseDirection(l,coat),viewDistance,shadowNoise,false), coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
+        float heightVisibility=NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeBaseDirection(l,coat),viewDistance,shadowNoise,false);
+        AccumulateBRDF(base, f0, n, view, l, ndl, ndv, a2, max(color.rgb,0.0)*attenuation,heightVisibility, coat, fuzz, FoliageScatteringEnabled, diffuse, specular, transmission);
 #endif
+        specular+=authored*max(color.rgb,0.0)*attenuation*ndl*heightVisibility;
     }
     VisibilityEvidence.Store(visibilityOffset, evidence);
     // Diffuse, specular and transmission have independent validity. An overflow
