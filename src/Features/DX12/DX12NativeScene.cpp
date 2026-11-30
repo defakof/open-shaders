@@ -1971,6 +1971,14 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 		return;
 	}
 	++draws.candidates;
+	// The scene publication, rather than the original draw, identifies
+	// missing metadata/texture roles. Feed only that exact geometry owner.
+	if(const auto& eval=scene->materialEvaluation; !eval ||
+		match.ordinal>=eval->exactBaseCandidates.size() || !eval->exactBaseCandidates[match.ordinal] ||
+		(match.ordinal<eval->bindingNeedsTextureRetry.size() && eval->bindingNeedsTextureRetry[match.ordinal])) {
+		if(auto* binding=acceleration.AcquireGeometryMaterial(geometry); binding && scene->inputs->geometry[match.ordinal])
+			acceleration.ObserveMissingSceneMaterial(*binding,*scene->inputs->geometry[match.ordinal]);
+	}
 	if (draws.seen[match.ordinal] != draws.seenEpoch) {
 		draws.seen[match.ordinal] = draws.seenEpoch;
 		++draws.uniqueInstances;

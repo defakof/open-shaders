@@ -14,7 +14,7 @@ namespace DX12Native
 	 */
 	struct PreparedMaterialFrame
 	{
-		uint64_t geometryRevision = 0;
+		uint64_t geometryRevision = 0, materialRevision = 0;
 		uint32_t scope = 0;
 		std::vector<NativePBR::Recipe> recipes;
 		std::vector<NativePBR::GpuMaterialRecord> records;

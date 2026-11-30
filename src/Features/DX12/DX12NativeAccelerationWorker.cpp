@@ -16,6 +16,8 @@ namespace DX12Native
 	{
 		std::mutex mutex;
 		std::shared_ptr<const DX12::Grid> pending;
+		std::shared_ptr<const SceneMaterialObservations> observations;
+		uint64_t lastObservationRevision=UINT64_MAX, materialRevision=0;
 		std::shared_ptr<Util::RuntimeTaskGate> taskGate;
 		std::atomic<std::shared_ptr<const TopLevel>> published{};
 		std::atomic<bool> staged{ false };
@@ -93,11 +95,22 @@ namespace DX12Native
 			const bool wasStaged = current->staged.load(std::memory_order_acquire);
 			if (staged)
 				current->staged.store(true, std::memory_order_release);
-			if (current->lastScope != scope || current->lastRevision != a_grid->geometryRevision) {
+			if (current->lastScope != scope || current->lastRevision != a_grid->geometryRevision ||
+				(current->includeMaterials && current->lastObservationRevision!=sceneObservationRevision)) {
 				if (staged || wasStaged || (current->lastScope && current->lastScope != scope))
 					current->published.store(nullptr, std::memory_order_release);
 				current->lastScope = scope;
 				current->lastRevision = a_grid->geometryRevision;
+				if(current->includeMaterials) {
+					if(current->lastObservationRevision!=sceneObservationRevision || !current->observations) {
+						auto observations=std::make_shared<SceneMaterialObservations>();
+						for(const auto& [_,binding]:geometryMaterials)
+							if(binding.sceneObservation.source) observations->push_back(binding.sceneObservation);
+						current->observations=std::move(observations);
+						current->lastObservationRevision=sceneObservationRevision;
+					}
+					++current->materialRevision;
+				}
 				current->budgetDeferredRevision.store(UINT64_MAX, std::memory_order_release);
 				current->pending = std::move(a_grid);
 				++current->epoch;
@@ -116,6 +129,8 @@ namespace DX12Native
 		{
 			std::scoped_lock lock(current->mutex);
 			current->lastScope = 0;
+			current->lastObservationRevision=UINT64_MAX;
+			current->observations.reset();
 			current->budgetDeferredRevision.store(UINT64_MAX, std::memory_order_release);
 			current->lastRevision = std::numeric_limits<uint64_t>::max();
 			current->pending.reset();
@@ -180,6 +195,8 @@ namespace DX12Native
 		bool changed = false;
 		bool reset = false;
 		std::shared_ptr<const DX12::Grid> next;
+		std::shared_ptr<const SceneMaterialObservations> observations;
+		uint64_t materialRevision=0;
 		std::shared_ptr<const TopLevel> completed;
 		winrt::com_ptr<ID3D12Fence> waitFence;
 		uint64_t waitValue = 0;
@@ -198,8 +215,11 @@ namespace DX12Native
 				resetSerial = a_state->resetSerial;
 				changed = epoch != a_state->processedEpoch;
 				reset = resetSerial != a_state->processedResetSerial;
-				if (changed)
+				if (changed) {
 					next = std::exchange(a_state->pending, nullptr);
+					observations=a_state->observations;
+					materialRevision=a_state->materialRevision;
+				}
 			}
 
 			if (reset) {
@@ -211,7 +231,7 @@ namespace DX12Native
 			}
 			if (changed) {
 				ZoneScopedN("DX12::Acceleration::CollectInputs");
-				a_state->inputs = next ? CollectSceneInputs(std::move(next), a_state->includeMaterials) : nullptr;
+				a_state->inputs = next ? CollectSceneInputs(std::move(next), a_state->includeMaterials,std::move(observations),materialRevision) : nullptr;
 			}
 
 			if (!a_state->acceleration && a_state->inputs) {
@@ -233,7 +253,7 @@ namespace DX12Native
 					deferredRevision = a_state->inputs->geometryRevision;
 				completed = acceleration.GetScene();
 				failure = acceleration.Failure();
-				needsAdvance = (a_state->inputs && !completed) || acceleration.HasPendingBuilds();
+				needsAdvance = (a_state->inputs && (!completed || completed->inputs!=a_state->inputs)) || acceleration.HasPendingBuilds();
 				for (const auto& build : acceleration.builds) {
 					if (build.fence && build.fence != UINT64_MAX && (!waitValue || build.fence < waitValue))
 						waitValue = build.fence;

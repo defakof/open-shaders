@@ -221,9 +221,9 @@ namespace DX12Native
 		uint32_t ready = 0;
 		for (size_t i = 0; i < scene.geometry.size(); ++i) {
 			const auto& shape = scene.geometry[i];
-			if (!shape || !shape->material || scene.materials->candidateIndices[i] == UINT32_MAX)
+			if (!shape || i>=scene.materialSources.size() || !scene.materialSources[i] || scene.materials->candidateIndices[i] == UINT32_MAX)
 				continue;
-			const auto& source = *shape->material;
+			const auto& source = *scene.materialSources[i];
 			const auto validOffset = [&](uint32_t offset) {
 				return source.vertexStride >= 16 && offset >= 16 && offset <= source.vertexStride - 4;
 			};
@@ -397,6 +397,34 @@ namespace DX12Native
 		return true;
 	}
 
+	bool AccelerationScene::BuildMaterialUpdate(Build& a_build)
+	{
+		// Same immutable geometry order and transforms; retain the existing
+		// TLAS/BLAS and publish only new shading data/material residency.
+		if(!published || !target || !target->materials ||
+			published->inputs->geometry!=target->geometry) return false;
+		auto top=std::make_shared<TopLevel>(*published);
+		top->inputs=target;
+		top->shadingGeometry.reset();
+		top->shadingFailure.clear();
+		top->materialFailure.clear();
+		PrepareShadingGeometry(a_build,*top);
+		if(!top->shadingGeometry && published->shadingGeometry) return false;
+		top->materialEvaluation=materialResidency.Prepare(device.get(),*target->materials,*target,a_build.materialUploads);
+		if(!top->materialEvaluation) return false;
+		a_build.top=std::move(top);
+		Begin(a_build);
+		if(const auto& shading=a_build.top->shadingGeometry) {
+			a_build.commands->CopyBufferRegion(shading->buffer.get(),0,a_build.shadingUpload.get(),0,shading->bytes);
+			const auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(shading->buffer.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			a_build.commands->ResourceBarrier(1,&barrier);
+		}
+		NativeMaterialEvaluation::RecordUploads(a_build.commands.get(),a_build.materialUploads);
+		Submit(a_build);
+		a_build.top->producerValue=a_build.fence;
+		return true;
+	}
+
 	bool AccelerationScene::HasPendingBottom(uint64_t a_identity, const DX12::Shape* a_shape) const
 	{
 		return std::ranges::any_of(builds, [&](const auto& build) {
@@ -436,6 +464,7 @@ namespace DX12Native
 		materialResidency.Reset();
 		published.reset();
 		targetRevision = 0;
+		targetMaterialRevision = 0;
 		targetScope = 0;
 	}
 
@@ -450,15 +479,17 @@ namespace DX12Native
 		if (!a_inputs || !a_inputs->residency || !a_inputs->residency->requested.front().scope)
 			return;
 		const uint32_t scope = a_inputs->residency->requested.front().scope;
-		if (!target || targetRevision != a_inputs->geometryRevision || targetScope != scope) {
+		if (!target || targetRevision != a_inputs->geometryRevision || targetScope != scope || targetMaterialRevision!=a_inputs->materialRevision) {
 			if (targetScope && targetScope != scope)
 				Reset();
 			else {
 				++generation;
-				published.reset();
+				if(!published || published->geometryRevision!=a_inputs->geometryRevision || published->inputs->geometry!=a_inputs->geometry)
+					published.reset();
 			}
 			target = std::move(a_inputs);
 			targetRevision = target->geometryRevision;
+			targetMaterialRevision=target->materialRevision;
 			targetScope = scope;
 			std::unordered_set<uint64_t> wanted;
 			for (const auto& input : target->geometry)
@@ -470,7 +501,7 @@ namespace DX12Native
 		}
 		if (!target)
 			return;
-		if (published && published->geometryRevision == targetRevision && published->scope == targetScope)
+		if (published && published->geometryRevision == targetRevision && published->scope == targetScope && published->inputs->materialRevision==targetMaterialRevision)
 			return;
 
 		Build* available = nullptr;
@@ -497,7 +528,8 @@ namespace DX12Native
 			if (!std::ranges::any_of(builds, [&](const auto& build) {
 					return build.generation == generation && build.top != nullptr;
 				})) {
-				if (!BuildTop(*available))
+								const bool materialOnly=published && published->geometryRevision==targetRevision && published->inputs->geometry==target->geometry;
+				if (!(materialOnly?BuildMaterialUpdate(*available):BuildTop(*available)))
 					*available = {};
 			}
 		} catch (const AllocationDeferred&) {

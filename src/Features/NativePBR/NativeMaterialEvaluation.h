@@ -273,13 +273,9 @@ namespace DX12Native
 			std::vector<BindingSource> sources(scene.geometry.size());
 			for (size_t i = 0; i < scene.geometry.size(); ++i) {
 				const auto& geometry = scene.geometry[i];
-				if (!geometry || !geometry->material) continue;
-				const auto& source = *geometry->material;
-				if (!source.authoredShaderFlags) {
-					if (i>=prepared.candidateIndices.size()) continue;
-					const auto candidate=prepared.candidateIndices[i];
-					if (candidate>=prepared.recipes.size() || !prepared.recipes[candidate].parameters.nativeSecondaryIceReplacement) continue;
-				}
+				if (!geometry || i>=scene.materialSources.size() || !scene.materialSources[i]) continue;
+				const auto& source = *scene.materialSources[i];
+				if(i>=prepared.candidateIndices.size() || prepared.candidateIndices[i]>=prepared.recipes.size()) continue;
 				sources[i] = { source.authoredShaderFlags.value_or(source.observedShaderFlags), source.observedShaderFlags, true,
 					source.colorOffset != UINT32_MAX, !geometry->materialObjectEditorId.empty() };
 			}
@@ -302,7 +298,7 @@ namespace DX12Native
 			if (overhead >= available.effectiveBytes) return {};
 			uint64_t remaining = available.effectiveBytes - overhead;
 			auto result = std::make_shared<NativeMaterialEvaluation>();
-			result->revision = prepared.geometryRevision;
+			result->revision = prepared.materialRevision?prepared.materialRevision:prepared.geometryRevision;
 			result->instanceCount = uint32_t(prepared.bindings.size());
 			const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 				NativePBR::kGpuTextureDescriptorCapacity, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };

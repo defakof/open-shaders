@@ -63,15 +63,13 @@ namespace DX12Native
 		// authoritative. An unclassified MenuScreen marker is not PBR proof.
 		const bool secondaryIceWitness = !rasterLocal && source.secondaryOpaqueIceCandidate &&
 			catalog && catalog->RetiresOpaqueIceAppearance(source.textureSetEditorId);
-		if (!source.authoredShaderFlags &&
-			((!rasterLocal && !secondaryIceWitness) || HasFlag(source.observedShaderFlags, F::kMenuScreen))) return {};
+		if (!source.authoredShaderFlags && HasFlag(source.observedShaderFlags, F::kMenuScreen) && !secondaryIceWitness) return {};
 		const auto flags = source.authoredShaderFlags.value_or(source.observedShaderFlags);
 		const bool pbr = HasFlag(flags, F::kMenuScreen);
 		const uint32_t iceProfile = catalog && !source.textureSetEditorId.empty() ? catalog->FindIceProfile(source.textureSetEditorId) : 0u;
 		const bool legacyEnvironment = !pbr && ((flags & kEnvironmentMapping) != 0 || source.legacy.environmentDeclared);
 		const bool legacyParallax = !pbr && (flags & kParallax) != 0;
 		const bool multilayer = !pbr && (HasFlag(flags, F::kMultiLayerParallax) || source.legacy.multilayerDeclared);
-		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax && !multilayer && iceProfile < 2u) return {};
 		const uint64_t liveFlags = flags | source.observedShaderFlags;
 		// Only an explicitly opted-in raster recipe with a captured opaque
 		// geometry witness may omit appearance resources. Preserve alpha,
@@ -121,7 +119,7 @@ namespace DX12Native
 			material.texturePaths[0] = source.texturePaths[0];
 			material.texturePaths[1] = source.texturePaths[1];
 			if (material.legacyComplexMask) material.texturePaths[2] = source.texturePaths[5];
-			if (rasterLocal && HasFlag(flags, F::kGlowMap))
+			if (HasFlag(flags, F::kGlowMap))
 				material.texturePaths[3] = source.texturePaths[2];
 			if (legacyParallax && !source.texturePaths[3].empty()) material.texturePaths[4] = source.texturePaths[3];
 			else if (material.legacyComplexMask) {
@@ -162,6 +160,7 @@ namespace DX12Native
 	{
 		auto result = std::make_shared<PreparedMaterialFrame>();
 		result->geometryRevision = inputs.geometryRevision;
+		result->materialRevision = inputs.materialRevision;
 		if (inputs.residency)
 			result->scope = inputs.residency->requested.front().scope;
 		const auto catalog = NativePBR::MaterialCatalog::Shared().GetSnapshot();
@@ -174,14 +173,14 @@ namespace DX12Native
 
 		for (size_t i = 0; i < inputs.geometry.size(); ++i) {
 			const auto& shape = inputs.geometry[i];
-			if (!shape || !shape->material) {
+			if (!shape || i>=inputs.materialSources.size() || !inputs.materialSources[i]) {
 				++result->missing;
 				continue;
 			}
 			++result->sources;
-			const auto& source = *shape->material;
+			const auto& source = *inputs.materialSources[i];
 			// An observed legacy flag or a slot-5 path does not establish PBR authorship.
-			if (!source.authoredShaderFlags && !(source.secondaryOpaqueIceCandidate &&
+			if (!source.authoredShaderFlags && HasFlag(source.observedShaderFlags,F::kMenuScreen) && !(source.secondaryOpaqueIceCandidate &&
 				!shape->runtimeObjectKey && catalog && catalog->RetiresOpaqueIceAppearance(source.textureSetEditorId))) {
 				++result->unknownAuthored;
 				continue;
@@ -191,7 +190,7 @@ namespace DX12Native
 				++result->limited;
 				continue;
 			}
-			auto compiled = CompilePreparedMeshRecipe(source, shape->identity, inputs.geometryRevision, catalog.get(),
+			auto compiled = CompilePreparedMeshRecipe(source, shape->identity, inputs.materialRevision?inputs.materialRevision:inputs.geometryRevision, catalog.get(),
 				shape->materialObjectEditorId, &result->resolvedTxst, &result->resolvedMato);
 			if (!compiled) { ++result->limited; continue; }
 			auto recipe = std::move(*compiled);

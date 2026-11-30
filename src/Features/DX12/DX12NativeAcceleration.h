@@ -103,6 +103,7 @@ namespace DX12Native
 		void Retire();
 		bool BuildBottom(Build& a_build, const std::shared_ptr<const DX12::Shape>& a_shape);
 		bool BuildTop(Build& a_build);
+		bool BuildMaterialUpdate(Build& a_build);
 		void PrepareShadingGeometry(Build& a_build, TopLevel& top);
 		bool HasPendingBottom(uint64_t a_identity, const DX12::Shape* a_shape) const;
 
@@ -116,7 +117,7 @@ namespace DX12Native
 		std::shared_ptr<const TopLevel> published;
 		NativePBR::MaterialResidency materialResidency;
 		uint64_t generation = 0, nextFence = 0;
-		uint64_t targetRevision = 0;
+		uint64_t targetRevision = 0, targetMaterialRevision = 0;
 		uint32_t targetScope = 0;
 		std::string failure;
 		bool budgetDeferred = false;
@@ -153,6 +154,7 @@ namespace DX12Native
 			uintptr_t property = 0, material = 0;
 			DX12::CasterSource historyTopology{};
 			uint64_t historyIdentity = 0;
+			SceneMaterialObservation sceneObservation;
 			DX12::PreparedMaterialSource scalars;
 			std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
 			std::shared_ptr<const DX12::PreparedMaterialSource> snapshot;
@@ -199,6 +201,7 @@ namespace DX12Native
 					onRetire(reinterpret_cast<uintptr_t>(it->first));
 					it=geometryMaterials.erase(it);
 					++materialRetirementRevision;
+					++sceneObservationRevision;
 				} else ++it;
 			}
 		}
@@ -217,10 +220,23 @@ namespace DX12Native
 				binding.historyIdentity = ++nextHistoryIdentity;
 			}
 		}
+		// Missing-data requests originate from a published scene binding. The
+		// live snapshot already belongs to this geometry; only retain a reference.
+		void ObserveMissingSceneMaterial(GeometryMaterialBinding& binding,const DX12::Shape& shape)
+		{
+			if(!binding.snapshot || !shape.material || shape.material->vertexBytes.empty() ||
+				!shape.identity || !shape.casterSource.Valid() || binding.snapshot->rasterLandscapeLayers ||
+				binding.snapshot->rasterEffect || binding.snapshot->rasterPbrGrass) return;
+			auto& old=binding.sceneObservation;
+			if(old.shapeIdentity==shape.identity && old.caster==shape.casterSource && old.transform==shape.transform &&
+				old.source && *old.source==*binding.snapshot) return;
+			old={shape.identity,shape.casterSource,shape.transform,binding.snapshot};
+			++sceneObservationRevision;
+		}
 		uint64_t MaterialRetirementRevision() const { return materialRetirementRevision; }
 		// Engine scope/session transitions also invalidate all owned sources.
 		void ReleaseGeometryMaterials() {
-			if(!geometryMaterials.empty()) ++materialRetirementRevision;
+			if(!geometryMaterials.empty()) { ++materialRetirementRevision; ++sceneObservationRevision; }
 			geometryMaterials.clear();
 		}
 
@@ -229,7 +245,7 @@ namespace DX12Native
 
 	private:
 		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
-		uint64_t materialRetirementRevision=0, nextHistoryIdentity=0;
+		uint64_t materialRetirementRevision=0, nextHistoryIdentity=0, sceneObservationRevision=0;
 		struct State;
 		void RequestImpl(std::shared_ptr<const DX12::Grid> a_grid, bool staged);
 		static void TrySchedule(const std::shared_ptr<State>& a_state);
