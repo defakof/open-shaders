@@ -168,9 +168,27 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 		}
 		wetness.shore[0]=finite(weather.settings.MaxShoreWetness,0.0f,0.0f,16.0f);
 		wetness.shore[1]=float(std::max(weather.settings.ShoreRange,1u));
+		// Interiors use the actual authored cell plane, not the player\'s
+		// nearest water query. Local water objects without a cell plane
+		// remain unavailable until their own spatial source is published.
+		const bool interior = Util::IsInterior();
+		wetness.evidence[2] = interior ? 1.0f : 0.0f;
+		if (wetness.shore[0]>0.0f && interior && globals::game::tes) {
+			if (auto* cell=globals::game::tes->interiorCell; cell && cell->IsInteriorCell()) {
+				const auto& data=cell->GetRuntimeData();
+				if (cell->cellFlags.any(RE::TESObjectCELL::Flag::kHasWater)) {
+					const float waterHeight=data.waterHeight;
+					// XCLW's unset/default sentinel is not a physical water plane.
+					if (std::isfinite(waterHeight) && waterHeight>-RE::NI_INFINITY && waterHeight<2147483600.0f)
+						wetness.waterCells[0]={waterHeight,1.0f,0.0f,0.0f};
+				} else if (data.waterObjects.empty()) {
+					wetness.waterCells[0][1]=2.0f;
+				}
+			}
+		}
 		// Sample actual containing exterior cells, not a nearest-eye water plane.
 		// A missing cell must not become a water surface at zero height.
-		if(wetness.shore[0]>0.0f && !Util::IsInterior() && globals::game::tes && globals::game::shadowState) {
+		if(wetness.shore[0]>0.0f && !interior && globals::game::tes && globals::game::shadowState) {
 			const auto eye=Util::GetEyePosition(0);
 			if(std::isfinite(eye.x)&&std::isfinite(eye.y)&&std::isfinite(eye.z)) {
 				constexpr float cellSize=4096.0f;

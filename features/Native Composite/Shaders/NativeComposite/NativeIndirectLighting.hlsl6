@@ -240,10 +240,13 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
     ray.TMax=3.402823e38;
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,ray);
+    float nearestUnknown=ray.TMax;
     while(query.Proceed()) {
-        if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            AcceptAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),InstanceCount))
-            query.CommitNonOpaqueTriangleHit();
+        if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint alpha=NativeClassifyAlpha(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),InstanceCount);
+            if(alpha==NativeAlphaAccepted) query.CommitNonOpaqueTriangleHit();
+            else if(alpha==NativeAlphaUnknown) nearestUnknown=min(nearestUnknown,query.CandidateTriangleRayT());
+        }
     }
     const bool staticHit=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
     const float distance=staticHit?query.CommittedRayT():ray.TMax;
@@ -254,6 +257,8 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
         while(character.Proceed()) {}
         if(character.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
             const float hitDistance=character.CommittedRayT();
+            // Do not certify ray-only radiance through unresolved foreground alpha.
+            if(EnvironmentMipCount==0u && nearestUnknown<hitDistance) return fallback;
             float3 characterRadiance;
             if(ShadeNativeCharacterSecondary(character.CommittedInstanceID(),character.CommittedPrimitiveIndex(),
                 character.CommittedTriangleBarycentrics(),character.CommittedTriangleFrontFace(),
@@ -268,7 +273,7 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
             return fallback;
         }
     }
-    if(!staticHit)return fallback;
+    if(!staticHit || (EnvironmentMipCount==0u && nearestUnknown<distance)) return fallback;
     const uint2 committed=uint2(query.CommittedInstanceID(),query.CommittedPrimitiveIndex());
     float3 secondary;
     if (ShadeNativeSecondary(committed.x,committed.y,query.CommittedTriangleBarycentrics(),

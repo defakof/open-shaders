@@ -5,10 +5,12 @@ namespace NativePBR
     // Immutable CPU weather, cell water heights and native static coverage. No engine GPU views.
     struct alignas(16) WetnessPolicy
     {
+        // evidence.z identifies the authored interior-cell water domain.
         std::array<float,4> rain{}, puddles{}, evidence{};
         // max shore, shore range, minimum exterior cell X/Y (4096 world units).
         std::array<float,4> shore{};
         // x=absolute water height, y=1 water / 2 dry / 0 unavailable.
+        // Interior domain uses row zero for the authored cell water plane.
         std::array<std::array<float,4>,25> waterCells{};
         // Complete prepared static tile XY bounds. Zero extent is unavailable.
         std::array<std::array<float,4>,9> skyTiles{};

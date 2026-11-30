@@ -114,9 +114,12 @@ bool NativeShoreFactors(float3 world,out float shore,out float shoreAlbedo,out b
 {
     shore=shoreAlbedo=0.0; submerged=false;
     if(NativeShore.x<=0.0) return true;
-    int2 cell=int2(floor(world.xy/4096.0)-NativeShore.zw);
-    if(any(cell<0)||any(cell>=5)) return false;
-    float4 water=NativeWaterCells[cell.y*5+cell.x];
+    float4 water=NativeWaterCells[0];
+    if(NativeWetnessEvidence.z<=0.5) {
+        int2 cell=int2(floor(world.xy/4096.0)-NativeShore.zw);
+        if(any(cell<0)||any(cell>=5)) return false;
+        water=NativeWaterCells[cell.y*5+cell.x];
+    }
     if(water.y==2.0) return true;
     if(water.y!=1.0 || !isfinite(water.x)) return false;
     submerged=world.z<water.x;
