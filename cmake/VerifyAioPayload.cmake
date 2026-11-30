@@ -39,7 +39,6 @@ set(_required
     "Shaders/NativeComposite/NativeCubemapDetectLighting.dxil"
     "Shaders/NativeComposite/NativeWaterSSR.dxil"
     "Shaders/NativeComposite/NativeCubemapFilter.dxil"
-    "Shaders/NativeComposite/FullNativeReconstructionV2.dxil"
     "Shaders/NativeComposite/CompositeFullNative.dxil"
     "Shaders/Upscaling/FidelityFX/amd_fidelityfx_framegeneration_dx12.dll"
     "Shaders/Upscaling/FidelityFX/amd_fidelityfx_loader_dx12.dll"

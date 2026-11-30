@@ -1,6 +1,5 @@
 #include "NativeCubemaps.h"
 #include "NativeCubemapPolicy.h"
-#include "Features/DX12/DX12FullNativeReconstruction.h"
 #include "Features/DX12/DX12NativeScene.h"
 #include "Features/DX12/DX12Resources.h"
 
@@ -100,12 +99,13 @@ void NativeCubemaps::Producer::OnOpaqueRasterReady()
     bool changed=false;
     Prepare(grid->requested.front().scope,frame,changed);
     if(changed) globals::features::nativeIBL.InvalidateGeneration();
-    Capture(*backend,nullptr,frame,globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame));
+    Capture(*backend,nullptr,frame,globals::features::dx12NativeScene.GetFullNativeMaterial(frame), globals::features::dx12NativeScene.GetFullNativeDirect(frame));
     BeginForward();
 }
 
 void NativeCubemaps::Producer::Capture(const GraphicsBackend& backend, ID3D11ShaderResourceView*, uint32_t frame,
-    std::shared_ptr<const DX12Native::FullNativeReconstructionFrame> native)
+    std::shared_ptr<const DX12Native::NativeScreenProbe::MaterialFrame> material,
+    std::shared_ptr<const DX12Native::DirectLightingFrame> direct)
 {
     using namespace DX12Native;
     if(!loaded || !globals::features::dx12Control.WantsMaterialPreparation() ||
@@ -121,15 +121,6 @@ void NativeCubemaps::Producer::Capture(const GraphicsBackend& backend, ID3D11Sha
             if(processing->Pending()) return;
         }
         if(!Policy::CaptureDue(lastCaptureFrame,frame,globals::features::dx12Control.NativeCubemapCaptureInterval())) return;
-        // Only direct diffuse/emission/transmission observations enter cube
-        // history. Indirect or final composited color would create feedback.
-        if(!native || native->frame!=frame || !native->material ||
-            native->material->scope!=currentStamp.scope || !native->direct ||
-            native->direct->material!=native->material || !native->rasterEvidence ||
-            !native->rasterEvidence->Matches({frame,currentStamp.scope,native->material->geometryRevision,
-                native->material->materialRevision},native->width,native->height) ||
-            !native->ownershipMask || !native->environmentRadiance)
-            native.reset();
         std::array<float4,3> dalc{};
         if(!globals::state->GetAmbientSH(frame,currentStamp.pluginFrame,dalc)) return;
         if(!inputs) inputs=std::make_unique<NativeEnvironment>();
@@ -146,7 +137,7 @@ void NativeCubemaps::Producer::Capture(const GraphicsBackend& backend, ID3D11Sha
         auto captured=inputs->Get();
         if(!captured) return;
         if(!processing) processing=std::make_unique<CubeProcessing>();
-        if(processing->Dispatch(backend,captured,dalc,world->camera.CameraPosAdjust,native)) {
+        if(processing->Dispatch(backend,captured,dalc,world->camera.CameraPosAdjust,std::move(material),std::move(direct))) {
             lastCaptureFrame=frame;
             failureLogged=false;
         }

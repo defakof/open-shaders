@@ -87,7 +87,7 @@ namespace DX12Native
 					}
 				}
 			}
-			if (slot.use_count() == 1) {
+			if (slot != current) {
 				slot->material.reset();
 				slot->characters.reset();
 			}
@@ -353,8 +353,7 @@ namespace DX12Native
 				command->ResourceBarrier(1, &visibilityStart);
 			}
 			if(slot->timingSample) slot->timing.Begin(command);
-			command->Dispatch((ShadowPhysicalWidth(ShadowLogicalExtent(width, slot->quality), slot->quality) + 7) / 8,
-				(ShadowLogicalExtent(height, slot->quality) + 7) / 8, 1);
+			command->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
 			if(slot->timingSample) slot->timing.End(command,slot->readback.get(),kCounterBytes);
 			const std::array end{
 				CD3DX12_RESOURCE_BARRIER::Transition(slot->samples.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),

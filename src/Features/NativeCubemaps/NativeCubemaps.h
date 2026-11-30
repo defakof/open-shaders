@@ -8,7 +8,7 @@
 #include "NativeForwardEnvironment.h"
 #include "Features/IBL/ReflectionRadianceCapture.h"
 
-namespace DX12Native { struct FullNativeReconstructionFrame; }
+#include "Features/DX12/DX12NativeDirectLighting.h"
 
 namespace NativeCubemaps
 {
@@ -18,7 +18,8 @@ namespace NativeCubemaps
         ~CubeProcessing();
         bool Dispatch(const GraphicsBackend&, std::shared_ptr<const DX12Native::EnvironmentFrame>,
             const std::array<float4,3>&, const float4& cameraPosition,
-            std::shared_ptr<const DX12Native::FullNativeReconstructionFrame> native);
+            std::shared_ptr<const DX12Native::NativeScreenProbe::MaterialFrame> material,
+            std::shared_ptr<const DX12Native::DirectLightingFrame> direct);
         void Reset();
         void Poll();
         void Advance(uint32_t frame);
@@ -70,7 +71,8 @@ namespace NativeCubemaps
         void ClearShaderCache() override { InvalidateGeneration(); Release(); }
         DX12Native::EnvironmentStamp Prepare(uint32_t scope,uint32_t frame,bool& changed);
         void Capture(const GraphicsBackend&, ID3D11ShaderResourceView* sceneColor, uint32_t frame,
-            std::shared_ptr<const DX12Native::FullNativeReconstructionFrame> native);
+            std::shared_ptr<const DX12Native::NativeScreenProbe::MaterialFrame> material,
+            std::shared_ptr<const DX12Native::DirectLightingFrame> direct);
         json GetDiagnostics() override;
         void InvalidateGeneration();
         void Release();

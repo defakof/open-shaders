@@ -1,13 +1,17 @@
 #pragma once
 
-#include "DX12FullNativeReconstruction.h"
+#include "DX12NativeIndirectLighting.h"
 
 namespace DX12Native
 {
 	/** @brief Linear Rec.709 native radiance. Alpha: 0 invalid receiver; 1 valid contribution(s); 2 owned receiver with no available contribution. */
 	struct FullNativeFinalColorFrame
 	{
-		std::shared_ptr<const FullNativeReconstructionFrame> input;
+		std::shared_ptr<const void> materialAllocation;
+		std::shared_ptr<const DirectLightingFrame> direct;
+		std::shared_ptr<const IndirectLightingFrame> indirect;
+		decltype(NativeScreenProbe::MaterialFrame::raster) raster;
+		decltype(NativeScreenProbe::MaterialFrame::scope) scope;
 		winrt::com_ptr<ID3D12Resource> color;
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -24,7 +28,8 @@ namespace DX12Native
 	public:
 		~FullNativeFinalColor();
 		void Poll(uint32_t frame);
-		void Compose(const GraphicsBackend& backend, std::shared_ptr<const FullNativeReconstructionFrame> input);
+		void Compose(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
+			std::shared_ptr<const DirectLightingFrame> direct, std::shared_ptr<const IndirectLightingFrame> indirect);
 		std::shared_ptr<const FullNativeFinalColorFrame> Get(uint32_t frame) const;
 	private:
 		void Initialize(const GraphicsBackend& backend);

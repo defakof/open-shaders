@@ -42,7 +42,7 @@ namespace DX12Native
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
 		parameters[3].InitAsDescriptorTable(1, &range);
-		parameters[4].InitAsConstants(5, 0);
+		parameters[4].InitAsConstants(6, 0);
 		CD3DX12_ROOT_SIGNATURE_DESC signature(5, parameters);
 		winrt::com_ptr<ID3DBlob> blob, errors;
 		winrt::com_ptr<ID3D12RootSignature> newRoot;
@@ -75,10 +75,13 @@ namespace DX12Native
 				if (SUCCEEDED(owner.commandQueue->Signal(producer.get(), rescue)))
 					slot->readyValue = rescue;
 			}
-			// Release the reconstruction chain before the next upstream
-			// material/reconstruction dispatch chooses a slot.
-			if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue))
-				slot->input.reset();
+			if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
+				slot->materialAllocation.reset();
+				slot->direct.reset();
+				slot->indirect.reset();
+				if (slot->frame != frame && slot.use_count() == 1)
+					slot->raster.reset();
+			}
 		}
 	}
 
@@ -88,24 +91,27 @@ namespace DX12Native
 			ValidProducerSignal(current->readyValue, current->readyFence->GetCompletedValue()) ? current : nullptr;
 	}
 
-	void FullNativeFinalColor::Compose(const GraphicsBackend& backend, std::shared_ptr<const FullNativeReconstructionFrame> input)
+	void FullNativeFinalColor::Compose(const GraphicsBackend& backend,
+		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
+		std::shared_ptr<const DirectLightingFrame> direct, std::shared_ptr<const IndirectLightingFrame> indirect)
 	{
-		if (!input || !input->material || !input->historySignals || !input->ownershipMask || !input->readyFence ||
-			!ValidProducerSignal(input->readyValue, input->readyFence->GetCompletedValue()) ||
-			!input->material->IsCoherent(input->frame, input->width, input->height))
+		CS_GPU_PASS("NativeComposite::Opaque");
+		if (!material || !material->IsCoherent(material->frame, material->width, material->height))
 			return;
-		// Current-frame independent reconstructed signals, not the previous history input.
-		static_assert(FullNativeReconstructionFrame::historySignalStride == 6 * kOpaqueRadianceStride);
-		const uint64_t pixels = uint64_t(input->width) * input->height;
-		const auto signals = input->historySignals->GetDesc();
-		const auto ownership = input->ownershipMask->GetDesc();
-		if (!pixels || pixels > UINT32_MAX / FullNativeReconstructionFrame::historySignalStride ||
-			signals.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-			signals.Width < pixels * FullNativeReconstructionFrame::historySignalStride ||
-			ownership.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || ownership.Width < pixels * sizeof(uint32_t))
-			return;
-		Poll(input->frame);
-		if (Get(input->frame))
+		const auto validLighting = [&](const auto& lighting) {
+			return lighting && lighting->samples && lighting->readyFence &&
+				lighting->frame == material->frame && lighting->width == material->width &&
+				lighting->height == material->height &&
+				ValidLayout(material->width, material->height, lighting->rowPitch, kLightingStride) &&
+				lighting->samples->GetDesc().Width >= uint64_t(lighting->rowPitch) * lighting->height &&
+				ValidProducerSignal(lighting->readyValue, lighting->readyFence->GetCompletedValue());
+		};
+		if (!validLighting(direct))
+			direct.reset();
+		if (!validLighting(indirect))
+			indirect.reset();
+		Poll(material->frame);
+		if (Get(material->frame))
 			return;
 		current.reset();
 		std::shared_ptr<FullNativeFinalColorFrame>* selected = nullptr;
@@ -114,17 +120,29 @@ namespace DX12Native
 			Initialize(backend);
 			for (auto& slot : slots) {
 				if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue))) {
-					if (!selected || (slot && slot->width == input->width && slot->height == input->height))
+					if (!selected || (slot && slot->width == material->width && slot->height == material->height))
 						selected = &slot;
 				}
 			}
-			if (!selected || producer->GetCompletedValue() == UINT64_MAX)
+			if (!selected) {
+				for (auto& slot : slots)
+					if (slot.use_count() == 1 && slot->readyValue != UINT64_MAX &&
+						(!selected || slot->readyValue < (*selected)->readyValue))
+						selected = &slot;
+				SharedFence completion;
+				completion.fence12 = producer;
+				if (!selected || !completion.CpuWait((*selected)->readyValue, SharedFence::kFenceTimeoutMs)) {
+					selected = nullptr;
+					throw std::runtime_error("Native opaque color slots are still in use");
+				}
+			}
+			if (producer->GetCompletedValue() == UINT64_MAX)
 				return;
 			auto& slot = *selected;
 			auto* device = backend.d3d12Device.get();
-			if (!slot || slot->width != input->width || slot->height != input->height) {
+			if (!slot || slot->width != material->width || slot->height != material->height) {
 				constexpr auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-				const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, input->width, input->height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+				const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, material->width, material->height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				const auto bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
 				if (bytes == UINT64_MAX || bytes > budget.Query(device, 0).effectiveBytes)
 					return;
@@ -149,10 +167,14 @@ namespace DX12Native
 				DX::ThrowIfFailed(slot->allocator->Reset());
 				DX::ThrowIfFailed(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
 			}
-			slot->input = std::move(input);
-			slot->frame = slot->input->frame;
-			slot->width = slot->input->width;
-			slot->height = slot->input->height;
+			slot->frame = material->frame;
+			slot->width = material->width;
+			slot->height = material->height;
+			slot->raster = material->raster;
+			slot->scope = material->scope;
+			slot->materialAllocation = material->allocation;
+			slot->direct = std::move(direct);
+			slot->indirect = std::move(indirect);
 			slot->root = root;
 			slot->pipeline = pipeline;
 			slot->readyFence = producer;
@@ -162,20 +184,26 @@ namespace DX12Native
 			ID3D12DescriptorHeap* heaps[]{ slot->descriptors.get() };
 			cmd->SetDescriptorHeaps(1, heaps);
 			cmd->SetComputeRootSignature(root.get());
-			cmd->SetComputeRootShaderResourceView(0, slot->input->material->samples->GetGPUVirtualAddress());
-			cmd->SetComputeRootShaderResourceView(1, slot->input->historySignals->GetGPUVirtualAddress());
-			cmd->SetComputeRootShaderResourceView(2, slot->input->ownershipMask->GetGPUVirtualAddress());
+			const auto materialAddress = material->samples->GetGPUVirtualAddress();
+			cmd->SetComputeRootShaderResourceView(0, materialAddress);
+			cmd->SetComputeRootShaderResourceView(1, slot->direct ? slot->direct->samples->GetGPUVirtualAddress() : materialAddress);
+			cmd->SetComputeRootShaderResourceView(2, slot->indirect ? slot->indirect->samples->GetGPUVirtualAddress() : materialAddress);
 			cmd->SetComputeRootDescriptorTable(3, slot->descriptors->GetGPUDescriptorHandleForHeapStart());
-			const uint32_t constants[]{ slot->width, slot->height, slot->input->material->rowPitch,
-				slot->input->available, slot->input->material->rawRasterEvidence ? slot->input->material->rawRasterEvidence->diagnosticGates & DiagnosticGates::ViewMask : 0u };
-			cmd->SetComputeRoot32BitConstants(4, 5, constants, 0);
+			const uint32_t constants[]{ slot->width, slot->height, material->rowPitch,
+				slot->direct ? slot->direct->rowPitch : 0u, slot->indirect ? slot->indirect->rowPitch : 0u,
+				material->diagnosticGates & DiagnosticGates::ViewMask };
+			cmd->SetComputeRoot32BitConstants(4, std::size(constants), constants, 0);
 			auto transition = CD3DX12_RESOURCE_BARRIER::Transition(texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			cmd->ResourceBarrier(1, &transition);
 			cmd->Dispatch((slot->width + 7) / 8, (slot->height + 7) / 8, 1);
 			transition = CD3DX12_RESOURCE_BARRIER::Transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 			cmd->ResourceBarrier(1, &transition);
 			DX::ThrowIfFailed(cmd->Close());
-			DX::ThrowIfFailed(owner.commandQueue->Wait(slot->input->readyFence.get(), slot->input->readyValue));
+			DX::ThrowIfFailed(owner.commandQueue->Wait(material->producerFence.get(), material->producerValue));
+			if (slot->direct)
+				DX::ThrowIfFailed(owner.commandQueue->Wait(slot->direct->readyFence.get(), slot->direct->readyValue));
+			if (slot->indirect)
+				DX::ThrowIfFailed(owner.commandQueue->Wait(slot->indirect->readyFence.get(), slot->indirect->readyValue));
 			ID3D12CommandList* lists[]{ cmd };
 			owner.commandQueue->ExecuteCommandLists(1, lists);
 			submitted = true;

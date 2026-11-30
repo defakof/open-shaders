@@ -1,0 +1,420 @@
+# Vol2 — Raw Native Rendering and Frame Ownership Simplification
+
+## 0. Working environment
+
+- Repository: `edgy-the-hedgy/open-shaders`
+- Branch: `feat/dx12-vol2`
+- Audited reference: `6fb3c0cc627023d76c070955a931457f9b64592c`
+- Reconcile with the latest branch state before implementation.
+- Do not modify the protected `feat/dx12` branch.
+
+## 1. Motivation
+
+We are experiencing intermittent, direction-dependent rendering failures where alternating frames are incomplete, producing severe flickering.
+
+Removing arbitrary camera-publication validation improved the situation. Lowering internal rendering resolution improves it further.
+
+The remaining suspected causes are:
+
+- Excessive resolution-dependent VRAM allocations.
+- Mandatory rendering stages rejecting frames.
+- Cascading ownership of upstream frame resources.
+- Unnecessary intermediate buffers.
+- Asynchronous resource acquisition policies being applied to mandatory frame production.
+
+The objective is a substantially simpler, deterministic, raw native rendering pipeline.
+
+This is an architectural correction, not a workaround.
+
+## 2. Non-negotiable architecture
+
+Full Native shall exclusively use raw native lighting.
+
+Remove native lighting reconstruction, spatial reconstruction and temporal lighting accumulation.
+
+The selected upscaler remains responsible for final image reconstruction. Do not modify its internal temporal handling.
+
+NativeComposite becomes the sole coordinator of native frame composition.
+
+Individual native features remain responsible for producing their respective contributions, but they must not independently control final frame admission or retain unnecessary dependencies on unrelated producers.
+
+No DX11 lighting fallback, hybrid composition, compatibility layer or additional rendering mode shall be introduced.
+
+## 3. Remove native lighting reconstruction
+
+Investigate and retire:
+
+- `DX12FullNativeReconstruction.cpp`
+- `DX12FullNativeReconstruction.h`
+- `FullNativeReconstruction.hlsl6`
+- Associated shader compilation and deployment entries.
+- Associated spatial and temporal reconstruction settings.
+- Associated history compatibility contracts.
+- Associated history remapping resources.
+- Associated reconstruction-specific diagnostics.
+
+Remove the obsolete implementation rather than retaining it behind an always-disabled condition.
+
+Raw lighting shall be evaluated at the established internal rendering resolution.
+
+Do not remove the upscaler's temporal functionality, motion vectors or jitter.
+
+Do not remove unrelated temporal functionality from NativeCubemaps, FSR or frame generation.
+
+### 3.1 Lighting samples — investigate before implementation
+
+The existing reconstructed lighting allocation uses 24 bytes per pixel, containing packed diffuse, specular and transmission contributions.
+
+However, `CompositeFullNative.hlsl6` currently consumes the six individual contributions through `historySignals` rather than the reconstructed `samples` allocation.
+
+Establish every consumer of:
+
+- `FullNativeReconstructionFrame::samples`
+- Direct lighting samples.
+- Indirect lighting samples.
+- `kLightingStride`
+- `historySignals`
+
+Distinguish actual producer outputs from redundant combined intermediate outputs.
+
+The desired architecture is:
+
+NativePBR material data + Native direct lighting + Native indirect lighting → NativeComposite → Native opaque color.
+
+NativeComposite should directly consume current-frame producer outputs.
+
+Do not allocate a combined lighting buffer merely to read it in another composition pass.
+
+Preserve independent diffuse, specular, transmission and emission contributions where required by their actual consumers.
+
+Do not prematurely discard useful producer data or change its packing without establishing the complete consumer contract.
+
+### 3.2 Ownership mask — remove entirely
+
+Remove the dedicated per-pixel ownership mask from the Full Native rendering pipeline.
+
+Full Native is already the exclusive rendering authority. We do not need another full-resolution resource to determine whether native rendering owns the image.
+
+Remove:
+
+- `ownershipMask` allocation.
+- Ownership-mask publication.
+- Ownership-mask shader reads and writes.
+- Ownership-mask descriptor bindings.
+- Ownership-mask ABI.
+- Ownership-dependent admission conditions.
+- Obsolete ownership visualization and temporal ownership diagnostics.
+
+Use existing raster depth and NativePBR material validity to distinguish actual surfaces from background pixels.
+
+Preserve legitimate per-pixel material validity and contribution availability. These are physical rendering requirements, not alternative rendering ownership.
+
+Preserve the distinction between valid black radiance and missing data.
+
+Do not replace the ownership mask with another dedicated validity or ownership texture.
+
+### 3.3 Environment radiance — preserve functionality, remove redundancy
+
+Current findings:
+
+`FullNativeReconstructionFrame::environmentRadiance` is an 8-byte-per-pixel intermediate consumed by NativeCubemaps.
+
+It contains:
+
+- Direct diffuse radiance.
+- Direct transmission.
+- Material emission.
+
+It deliberately excludes indirect radiance and direct specular.
+
+Relevant consumers include:
+
+- `NativeCubemaps.cpp`
+- `NativeCubeProcessing.cpp`
+- Native cubemap history shader.
+- `DX12NativeScene::CaptureFullNativeEnvironment()`
+
+This resource exists to provide scene observations for native environment lighting without recursively feeding indirect illumination back into itself.
+
+The functionality is legitimate. The dedicated full-resolution intermediate is potentially unnecessary.
+
+Investigate direct consumption of NativePBR emission and Native direct lighting by the cubemap observation shader.
+
+The preferred outcome is:
+
+NativePBR + Native direct lighting → NativeCubemaps observation.
+
+NativeCubemaps should obtain only the resources and metadata required by that particular GPU dispatch.
+
+It must not retain an entire native reconstruction frame or an entire final-color frame.
+
+Preserve the exclusion of indirect illumination from the environment feedback path.
+
+Do not substitute final composed color as the cubemap feedback source.
+
+### 3.4 History signals — remove entirely
+
+Remove the 48-byte-per-pixel `historySignals` allocation and all native lighting history storage.
+
+The existing history buffer also acts as the current-frame six-contribution publication consumed by final color composition. Consequently, merely deleting its temporal consumers is insufficient.
+
+Replace final-color consumption with direct reads from the actual current-frame lighting producers.
+
+Remove:
+
+- Previous lighting frame retention.
+- Lighting history resources.
+- History geometry remapping.
+- History draw remapping.
+- Temporal accumulation.
+- Spatial reconstruction.
+- Reconstruction-specific history validation.
+- Associated shader constants and descriptors.
+
+Do not retain a renamed equivalent of the same 48-byte-per-pixel buffer.
+
+## 4. NativePBR must produce every frame
+
+NativePBR is a mandatory rendering producer.
+
+Its current admission policy is fundamentally incompatible with that responsibility.
+
+Audit every early return in:
+
+- `DX12NativeScreenProbe.h`
+- `NativePBRFrameProducer.cpp`
+- `NativeRawInputCapture.cpp`
+- `DX12NativeRasterCapture.cpp`
+- NativePBR dispatch preparation in `DX12NativeScene.cpp`
+
+Classify every rejection condition as:
+
+1. Genuine GPU safety requirement.
+2. Missing optional contribution.
+3. Resource availability issue.
+4. Redundant validation.
+5. Obsolete architectural assumption.
+
+Remove conditions belonging to categories 2, 4 and 5 from mandatory frame admission.
+
+Resolve category 3 through proper resource ownership and synchronization.
+
+Preserve actual device removal handling, valid resource bounds and GPU memory safety.
+
+### 4.1 Budget admission
+
+In `DX12NativeScreenProbe.h`, the existing `fits(0)` check can reject a frame even when its material output allocation is already resident and reusable.
+
+Remove this inappropriate admission policy.
+
+An existing valid allocation must not become unusable merely because DXGI reports reduced available budget.
+
+Budget checks should govern actual additional allocations.
+
+Identify genuine per-dispatch allocations and either make them persistent or account for them independently.
+
+Optional material planes, auxiliary material preparation and optional scene-residency expansion must not prevent mandatory material evaluation.
+
+Do not disable the entire process-wide memory budget system.
+
+### 4.2 Resource acquisition
+
+Mandatory frame producers must not silently return because their frame pools are busy.
+
+Examples include:
+
+- Raw input frame pool busy.
+- Material output pool busy.
+- Raster capture slots exhausted.
+- Final color slots exhausted.
+- Forward composition slots exhausted.
+
+Establish deterministic availability through correct resource lifetime, fence retirement and bounded backpressure where necessary.
+
+Do not blindly increase pool sizes.
+
+Do not introduce unbounded allocations.
+
+Do not overwrite resources still referenced by unfinished GPU work.
+
+A mandatory rendering stage cannot behave like an optional asynchronous scene preparation worker.
+
+## 5. NativeComposite — sole composition coordinator
+
+The current architecture has created cascading dependencies:
+
+Forward composition retains final color.
+
+Final color retains reconstruction.
+
+Reconstruction retains material, direct lighting, indirect lighting, raw raster evidence and previous reconstruction.
+
+Those producers retain further resources.
+
+This creates unnecessarily long resource lifetimes and increases the probability of mandatory frame starvation.
+
+Retire this architecture.
+
+### 5.1 Desired pipeline
+
+DX11 raster input acquisition
+→ NativePBR material evaluation
+→ Native direct lighting
+→ Native indirect lighting
+→ NativeComposite opaque composition
+→ NativeComposite ordered forward and water composition
+→ Native upscaler
+→ Presentation
+
+NativeComposite shall coordinate the required composition stages and their resource consumption.
+
+Native features shall publish their actual outputs with the minimum necessary frame metadata and GPU readiness information.
+
+No feature shall retain another feature's entire frame object merely to access one resource or a few metadata fields.
+
+### 5.2 Flat resource ownership
+
+Separate resources from aggregate frame objects wherever doing so removes unnecessary transitive dependencies.
+
+A consumer requiring:
+
+- Material samples.
+- Raster depth.
+- Camera matrices.
+- Direct lighting samples.
+- Light inventory.
+- Indirect radiance.
+
+Should retain only the necessary resource leases and immutable metadata.
+
+The fact that a consumer requires raster depth does not justify retaining the entire material evaluation frame, its acceleration scene, texture residency and unrelated resources.
+
+Likewise, NativeForward must not retain reconstruction or material lighting resources merely because it needs opaque color and depth.
+
+### 5.3 Dependency retirement
+
+Release each dependency immediately after its actual GPU consumer has retired.
+
+Submission alone is not sufficient to release a resource.
+
+Preserve appropriate producer-consumer synchronization.
+
+Avoid retaining upstream dependencies until an unrelated downstream frame slot becomes reusable.
+
+Where resources are shared by multiple consumers, retain them until the last actual consumer completes.
+
+Audit command allocator, descriptor heap, resource, acceleration structure and upload-buffer lifetimes.
+
+NativeComposite must establish the correct execution order without introducing unnecessary CPU waits or additional synchronization boundaries.
+
+### 5.4 Forward composition
+
+NativeForward must consume only:
+
+- Native opaque color.
+- Raster depth.
+- Required camera metadata.
+- Captured sky and forward contributions.
+- Water-specific lighting and reflection resources where applicable.
+
+Remove dependencies such as:
+
+`opaque->input->material->raster`
+
+Replace them with directly published frame-owned resources and metadata.
+
+Preserve the recently implemented independent camera-publication correction.
+
+Water, sky and ordinary forward composition must continue functioning.
+
+## 6. Expected VRAM improvement
+
+The existing reconstruction stage allocates the following per pixel, per slot:
+
+- Combined lighting samples: 24 bytes.
+- Ownership allocation: 6 bytes.
+- Environment radiance: 8 bytes.
+- History signals: 48 bytes.
+
+Total: 86 bytes per pixel.
+
+With three slots allocated, this amounts to approximately:
+
+- 3840 × 2160: 1.99 GiB.
+- 2560 × 1440: 0.89 GiB.
+- 1920 × 1080: 0.50 GiB.
+- 1280 × 720: 0.22 GiB.
+
+These figures exclude all other rendering resources.
+
+The objective is to eliminate this reconstruction allocation entirely, subject to establishing legitimate remaining consumers and replacing their inputs directly.
+
+Do not merely relocate the same allocations into NativeComposite.
+
+## 7. Implementation order
+
+P0-A:
+Audit all reconstruction buffer consumers and determine the direct producer contracts.
+
+P0-B:
+Implement raw opaque composition directly from current material, direct and indirect lighting outputs.
+
+P0-C:
+Migrate NativeCubemaps observation away from reconstruction and ownership-mask dependencies.
+
+P0-D:
+Remove reconstruction, ownership mask, history signals, associated settings, shaders and obsolete ABI.
+
+P0-E:
+Correct NativePBR mandatory frame admission and resident resource reuse.
+
+P0-F:
+Flatten composition resource ownership and remove cascading frame retention.
+
+P0-G:
+Audit remaining resource lifetimes, shader bindings, build references and native frame publication.
+
+## 8. Scope restrictions
+
+Do not modify:
+
+- Frame generation.
+- FSR or DLSS reconstruction algorithms.
+- DX12-off rendering behaviour.
+- Shadow Offloading or Full RT architecture.
+- Native Cooker.
+- Procedural snow, ice or water material implementation.
+- Unrelated feature implementations.
+
+Only modify water and cubemap consumers where required by the composition resource contract.
+
+Do not introduce new settings, compatibility layers, arbitrary thresholds or speculative abstractions.
+
+Do not add tests or test frameworks. Concentrate on production code and existing build validation.
+
+Do not introduce fallback rendering.
+
+## 9. Completion criteria
+
+The implementation is complete when:
+
+- Native lighting is exclusively raw.
+- Native lighting reconstruction is removed.
+- Ownership mask is removed.
+- Lighting history signals are removed.
+- Redundant combined lighting allocations are removed.
+- NativeCubemaps retains functional environment feedback.
+- NativeComposite exclusively coordinates final composition.
+- Cascading frame ownership has been eliminated.
+- NativePBR no longer rejects frames for arbitrary admission policies.
+- Mandatory resource availability is deterministic.
+- GPU resource lifetimes remain correct.
+- Frame generation remains untouched.
+- Shader and C++ resource contracts agree.
+- No obsolete reconstruction implementation remains.
+
+Report the final architecture, removed allocations, remaining allocations, estimated memory savings and any unresolved genuine resource constraints.
+
+If a material architectural decision is required that cannot be resolved from this directive, stop and report the decision rather than inventing another compatibility mechanism.
+
+Commit the completed coherent implementation to `feat/dx12-vol2`.

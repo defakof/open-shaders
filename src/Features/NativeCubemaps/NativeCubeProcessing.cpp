@@ -2,7 +2,6 @@
 #include "NativeCubemapPolicy.h"
 #include "Features/DX12/DX12GpuRetirement.h"
 #include "Features/DX12/DX12MaterialFrameContract.h"
-#include "Features/DX12/DX12FullNativeReconstruction.h"
 #include "Utils/FileSystem.h"
 #include "Utils/D3D.h"
 #include "GpuPass.h"
@@ -78,7 +77,12 @@ struct NativeCubemaps::CubeProcessing::Generation
     winrt::com_ptr<ID3D12RootSignature> root;
     winrt::com_ptr<ID3D12PipelineState> historyPipeline,filterPipeline,detectPipeline;
     std::shared_ptr<const EnvironmentFrame> inputs;
-    std::shared_ptr<const FullNativeReconstructionFrame> nativeInput;
+    std::shared_ptr<const void> materialAllocation;
+    decltype(NativeScreenProbe::MaterialFrame::raster) raster;
+    winrt::com_ptr<ID3D12Resource> materialSamples;
+    FenceDependency materialReady;
+    NativeCaptureConstants nativeCapture{};
+    std::shared_ptr<const DirectLightingFrame> direct;
     std::shared_ptr<Generation> previous;
     float4 cameraPosition{};
     uint64_t value=0, bytes=0;
@@ -112,7 +116,9 @@ void NativeCubemaps::CubeProcessing::Poll()
         }
         if(slot==pending && !slot->value) continue; // initial step has not been submitted
         if(GpuFenceRetired(fence.get(),slot->value)) {
-            slot->previous.reset(); slot->nativeInput.reset();
+            slot->previous.reset();
+            slot->materialAllocation.reset(); slot->raster.reset(); slot->materialSamples = nullptr;
+            slot->materialReady = {}; slot->direct.reset();
             if(slot!=pending) slot->inputs.reset();
         }
     }
@@ -212,7 +218,7 @@ void NativeCubemaps::CubeProcessing::Initialize(const GraphicsBackend& backend)
 }
 bool NativeCubemaps::CubeProcessing::Dispatch(const GraphicsBackend& backend,
     std::shared_ptr<const EnvironmentFrame> input,const std::array<float4,3>& dalc,const float4& cameraPosition,
-    std::shared_ptr<const FullNativeReconstructionFrame> native)
+    std::shared_ptr<const NativeScreenProbe::MaterialFrame> material, std::shared_ptr<const DirectLightingFrame> direct)
 {
     CS_GPU_PASS("NativeCubemaps::Processing");
     using namespace MaterialFrameContract;
@@ -220,19 +226,16 @@ bool NativeCubemaps::CubeProcessing::Dispatch(const GraphicsBackend& backend,
         (input->producerValue && (!input->producerFence || !ValidProducerSignal(input->producerValue,input->producerFence->GetCompletedValue())))) return false;
     const bool rasterReady=input->base && input->base->IsReadyFor(input->stamp) &&
         input->base->stamp.engineFrame==input->stamp.engineFrame;
-    if(native) {
-        const auto& material=native->material;
-        const auto& direct=native->direct;
-        if(!material || !direct || direct->material!=material || !native->ownershipMask || !native->environmentRadiance ||
-            native->frame!=input->stamp.engineFrame || native->width!=material->width || native->height!=material->height ||
-            material->scope!=input->stamp.scope || !material->IsCoherent(native->frame,native->width,native->height) ||
-            direct->frame!=native->frame || direct->width!=native->width || direct->height!=native->height ||
-            native->environmentRadiance->GetDesc().Width<uint64_t(native->width)*native->height*FullNativeReconstructionFrame::environmentRadianceStride ||
-            native->ownershipMask->GetDesc().Width<uint64_t(native->width)*native->height*4 ||
-            !native->readyFence || !ValidProducerSignal(native->readyValue,native->readyFence->GetCompletedValue()) ||
-            !direct->readyFence || !ValidProducerSignal(direct->readyValue,direct->readyFence->GetCompletedValue()))
-            native.reset();
-    }
+    if (!material || material->scope != input->stamp.scope ||
+        !material->IsCoherent(input->stamp.engineFrame, material->width, material->height))
+        material.reset();
+    if (!material || !direct || !direct->samples || direct->frame != material->frame ||
+        direct->width != material->width || direct->height != material->height ||
+        !ValidLayout(direct->width, direct->height, direct->rowPitch, kLightingStride) ||
+        direct->samples->GetDesc().Width < uint64_t(direct->rowPitch) * direct->height ||
+        !direct->readyFence || !ValidProducerSignal(direct->readyValue, direct->readyFence->GetCompletedValue()))
+        direct.reset();
+    const bool native = bool(material);
     // A real filtered generation can be bootstrapped from engine DALC and
     // the optional default/engine-reflection cubes even without observations.
     // History receives no invented observations in this case.
@@ -290,7 +293,17 @@ bool NativeCubemaps::CubeProcessing::Dispatch(const GraphicsBackend& backend,
         Check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,slot->allocator.get(),historyPipeline.get(),IID_PPV_ARGS(slot->commands.put())));
         Check(slot->commands->Close());
     }
-    slot->inputs=input; slot->nativeInput=native; slot->previous.reset(); slot->cameraPosition=cameraPosition; slot->bytes=required;
+    slot->inputs=input; slot->direct=direct; slot->previous.reset(); slot->cameraPosition=cameraPosition; slot->bytes=required;
+    slot->nativeCapture = {};
+    if (material) {
+        slot->materialAllocation = material->allocation;
+        slot->raster = material->raster;
+        slot->materialSamples = material->samples;
+        slot->materialReady = FencePoint(material->producerFence.get(), material->producerValue);
+        const auto& camera = slot->raster->camera;
+        slot->nativeCapture = {camera.CameraView, camera.CameraProj, camera.CameraViewProjInverse,
+            material->width, material->height, material->rowPitch, direct ? direct->rowPitch : 0u};
+    }
     slot->root=root; slot->historyPipeline=historyPipeline; slot->filterPipeline=filterPipeline; slot->detectPipeline=detectPipeline;
     const auto stampCube=[&](EnvironmentCube& cube) {
         cube.stamp=input->stamp; cube.revision=nextFence+1; cube.readyFence=fence;
@@ -303,7 +316,7 @@ bool NativeCubemaps::CubeProcessing::Dispatch(const GraphicsBackend& backend,
     // x is the constant SH coefficient. Keep native sunlight separate so a
     // deferred native frame cannot masquerade as an actual lighting step.
     slot->ambientLuminance=std::max(0.0f,luminance(dalc[0].x,dalc[1].x,dalc[2].x));
-    const auto sun=native?native->direct->directional.radiance:float4{};
+    const auto sun=direct?direct->directional.radiance:float4{};
     slot->sunLuminance=std::max(0.0f,luminance(sun.x,sun.y,sun.z));
     bool useHistory=false;
     if(latest) {
@@ -329,7 +342,8 @@ void NativeCubemaps::CubeProcessing::SubmitStep(const std::shared_ptr<Generation
     const bool reflected=slot->cursor.phase==ProcessingPhase::Reflection;
     auto* device=owner.d3d12Device.get();
     const auto& input=slot->inputs;
-    const auto& native=slot->nativeInput;
+    const auto& direct=slot->direct;
+    const bool native=bool(slot->materialSamples);
     Check(slot->allocator->Reset());
     Check(slot->commands->Reset(slot->allocator.get(),history?historyPipeline.get():filterPipeline.get()));
     auto* cmd=slot->commands.get();
@@ -339,11 +353,7 @@ void NativeCubemaps::CubeProcessing::SubmitStep(const std::shared_ptr<Generation
     ID3D12DescriptorHeap* heaps[]{slot->descriptors.get()};
     cmd->SetDescriptorHeaps(1,heaps); cmd->SetComputeRootSignature(root.get());
     cmd->SetComputeRoot32BitConstants(1,16,&slot->constants,0);
-    NativeCaptureConstants nativeConstants{};
-    if(history && native) {
-        const auto& camera=native->material->raster->camera;
-        nativeConstants={camera.CameraView,camera.CameraProj,camera.CameraViewProjInverse,native->width,native->height,native->material->rowPitch,native->width*FullNativeReconstructionFrame::environmentRadianceStride};
-    }
+    auto nativeConstants = history && native ? slot->nativeCapture : NativeCaptureConstants{};
     if(history && slot->previous) {
         const auto& old=slot->previous->cameraPosition; const auto& now=slot->cameraPosition;
         nativeConstants.previousCameraDelta={old.x-now.x,old.y-now.y,old.z-now.z,0};
@@ -358,13 +368,13 @@ void NativeCubemaps::CubeProcessing::SubmitStep(const std::shared_ptr<Generation
         CubeSRV(device,source,{cpu.ptr+SIZE_T(offset)*step},!history && mip!=0);
         CubeSRV(device,previous,{cpu.ptr+SIZE_T(offset+1)*step});
         CubeSRV(device,reflection,{cpu.ptr+SIZE_T(offset+2)*step});
-        RawSRV(device,history && native ? native->material->samples.get():nullptr,{cpu.ptr+SIZE_T(offset+3)*step});
-        RawSRV(device,history && native ? native->environmentRadiance.get():nullptr,{cpu.ptr+SIZE_T(offset+4)*step});
-        RawSRV(device,history && native ? native->ownershipMask.get():nullptr,{cpu.ptr+SIZE_T(offset+5)*step});
+        RawSRV(device,history && native ? slot->materialSamples.get():nullptr,{cpu.ptr+SIZE_T(offset+3)*step});
+        RawSRV(device,history && direct ? direct->samples.get():nullptr,{cpu.ptr+SIZE_T(offset+4)*step});
+        RawSRV(device,nullptr,{cpu.ptr+SIZE_T(offset+5)*step});
         CubeSRV(device,!history && mip==0 && (slot->constants.reflection&4u)!=0u?input->defaultCube.get():nullptr,{cpu.ptr+SIZE_T(offset+6)*step});
         CubeSRV(device,history && slot->previous?&slot->previous->positions:nullptr,{cpu.ptr+SIZE_T(offset+7)*step});
         D3D12_SHADER_RESOURCE_VIEW_DESC depthView{};depthView.Format=DXGI_FORMAT_R32_FLOAT;depthView.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;depthView.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;depthView.Texture2D.MipLevels=1;
-        device->CreateShaderResourceView(history && native?native->material->raster->depth->resource.get():nullptr,&depthView,{cpu.ptr+SIZE_T(offset+8)*step});
+        device->CreateShaderResourceView(history && native?slot->raster->depth->resource.get():nullptr,&depthView,{cpu.ptr+SIZE_T(offset+8)*step});
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format=kFormat; uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         uav.Texture2DArray.MipSlice=mip; uav.Texture2DArray.ArraySize=6;
@@ -395,7 +405,7 @@ void NativeCubemaps::CubeProcessing::SubmitStep(const std::shared_ptr<Generation
         const auto* previous=slot->previous?&slot->previous->history:nullptr;
         if(slot->rasterReady) Transition(cmd,input->base->resource.get(),common,read);
         if(previous) {Transition(cmd,previous->resource.get(),common,read);Transition(cmd,slot->previous->positions.resource.get(),common,read);}
-        if(native) Transition(cmd,native->material->raster->depth->resource.get(),common,read);
+        if(native) Transition(cmd,slot->raster->depth->resource.get(),common,read);
         Transition(cmd,slot->positions.resource.get(),common,write);
         Transition(cmd,slot->history.resource.get(),common,write);
         Transition(cmd,slot->lightingDecision.get(),common,write);
@@ -404,7 +414,7 @@ void NativeCubemaps::CubeProcessing::SubmitStep(const std::shared_ptr<Generation
         Transition(cmd,slot->history.resource.get(),write,common);
         if(slot->rasterReady) Transition(cmd,input->base->resource.get(),read,common);
         if(previous) {Transition(cmd,previous->resource.get(),read,common);Transition(cmd,slot->previous->positions.resource.get(),read,common);}
-        if(native) Transition(cmd,native->material->raster->depth->resource.get(),read,common);
+        if(native) Transition(cmd,slot->raster->depth->resource.get(),read,common);
         Transition(cmd,slot->positions.resource.get(),write,common);
     } else {
         auto& cube=reflected?slot->reflection:slot->base;
@@ -428,7 +438,8 @@ void NativeCubemaps::CubeProcessing::SubmitStep(const std::shared_ptr<Generation
     Check(cmd->Close());
     if(history) {
         if(input->producerValue) Check(owner.commandQueue->Wait(input->producerFence.get(),input->producerValue));
-        if(native) Check(owner.commandQueue->Wait(native->readyFence.get(),native->readyValue));
+        if(native) Check(owner.commandQueue->Wait(slot->materialReady.fence.get(),slot->materialReady.value));
+        if(direct) Check(owner.commandQueue->Wait(direct->readyFence.get(),direct->readyValue));
     }
     slot->value=UINT64_MAX;
     ID3D12CommandList* lists[]{cmd}; owner.commandQueue->ExecuteCommandLists(1,lists);

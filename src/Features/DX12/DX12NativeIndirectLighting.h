@@ -34,7 +34,7 @@ namespace DX12Native
     {
         static constexpr auto coverage = MaterialFrameContract::LightingCoverage::EnvironmentOnly;
         static constexpr auto encoding = MaterialFrameContract::SignalEncoding::MaterialModulated;
-        static constexpr auto sampling = MaterialFrameContract::SamplingLayout::Sparse;
+        static constexpr auto sampling = MaterialFrameContract::SamplingLayout::FullResolution;
         uint32_t quality = kShadowQualityQuality;
         static constexpr auto reconstruction = MaterialFrameContract::ReconstructionState::Raw;
         std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;

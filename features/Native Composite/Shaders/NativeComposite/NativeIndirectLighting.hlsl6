@@ -287,7 +287,7 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
     if (SSRTokenCount==0u) return fallback;
     uint2 hit,hitIdentity; float2 uv; float projectedDepth;
     if (!SSRProject(ray.Origin+d*distance,hit,uv,projectedDepth) ||
-        all(hit==receiver) || !NativeIsSampled(hit,Size,QualityMode,FrameIndex) ||
+        all(hit==receiver) ||
         !SSREvidence(hit,hitIdentity) || any(hitIdentity!=committed)) return fallback;
     float rasterDepth=RasterDepth.Load(int3(hit,0));
     if(!isfinite(rasterDepth) || abs(rasterDepth-projectedDepth)>0.0005) return fallback;
@@ -311,7 +311,7 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    uint2 pixel = NativeSamplePixel(id.xy, Size, QualityMode, FrameIndex);
+    uint2 pixel = id.xy;
     if (any(pixel >= Size)) return;
     uint offset = pixel.y * MaterialPitch + pixel.x * NativeSurfaceStride;
     uint outputOffset = pixel.y * LightingPitch + pixel.x * NativeLightingStride;

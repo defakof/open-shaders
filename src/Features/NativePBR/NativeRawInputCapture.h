@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "Features/DX12/DX12FullNativeRasterEvidence.h"
 #include "Features/DX12/DX12NativeDiagnosticGates.h"
 #include "NativeInputOnlyPolicy.h"
@@ -42,7 +44,6 @@ namespace NativePBR
 		std::array<std::unique_ptr<WrappedResource>, InputOnly::kPlaneCount> planes;
 		std::vector<RasterDrawRecord> drawRecords;
 		// CPU-only lifetime/topology/range identities indexed by original draw ordinal - 1.
-		std::vector<uint32_t> historyDrawIdentities;
 		// One-based materialOrdinal indexes this CPU metadata snapshot (row ordinal-1).
 		std::vector<DX12::PreparedMaterialSource> materialSources;
 		// Private producer reuse stamps; consumers retain the same value-row contract.
@@ -78,7 +79,7 @@ namespace NativePBR
 		void Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 			const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
 			DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,
-			std::span<const RasterDrawRecord> drawRecords, std::span<const uint32_t> historyIdentities, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass = false, uint32_t diagnosticGates = 0);
+			std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass, uint32_t diagnosticGates, const std::function<bool()>& retireInput);
 		std::shared_ptr<const RawInputFrame> GetForFrame(uint32_t frame) const;
 		std::shared_ptr<const RawInputFrame> Get(DX12Native::MaterialFrameContract::RasterIdentityStamp stamp) const;
 		void Reset();
@@ -86,7 +87,7 @@ namespace NativePBR
 
 	private:
 		bool Prepare(const GraphicsBackend& backend, DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,
-			uint32_t width, uint32_t height);
+			uint32_t width, uint32_t height, const std::function<bool()>& retireInput);
 		bool Seal();
 		GraphicsBackend owner;
 		SharedFence producer;

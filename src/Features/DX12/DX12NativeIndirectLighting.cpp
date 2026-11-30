@@ -127,8 +127,8 @@ namespace DX12Native
                     gpuMilliseconds=slot->timing.Read(slot->timingReadback.get(),0); timingFrame=slot->frame;
                 }
             }
-            if (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
-                if (release) { slot.reset(); continue; }
+            if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
+                if (release && slot.use_count() == 1) { slot.reset(); continue; }
                 slot->material.reset(); slot->environment.reset(); slot->characters.reset(); slot->ssrDirect.reset();
                 slot->baseSH.reset(); slot->skySH.reset();
             }
@@ -452,8 +452,7 @@ namespace DX12Native
             cmd->SetComputeRootShaderResourceView(21,characterView.movers?characterView.movers->GetGPUVirtualAddress():materialAddress);
             TransitionProjectionViews(cmd,projection.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if(timingSample) slot->timing.Begin(cmd);
-            cmd->Dispatch((ShadowPhysicalWidth(ShadowLogicalExtent(width, slot->quality), slot->quality) + 7) / 8,
-                (ShadowLogicalExtent(height, slot->quality) + 7) / 8, 1);
+            cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
             if(timingSample) slot->timing.End(cmd,slot->timingReadback.get(),0);
             TransitionProjectionViews(cmd,projection.get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
             Transition(cmd, slot->samples.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);

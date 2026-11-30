@@ -7,8 +7,7 @@ TextureCube<float4> Source : register(t0);
 TextureCube<float4> Previous : register(t1);
 TextureCube<float4> EngineReflection : register(t2);
 ByteAddressBuffer NativeMaterials : register(t3);
-ByteAddressBuffer NativeEnvironmentRadiance : register(t4);
-ByteAddressBuffer RasterEvidence : register(t5);
+ByteAddressBuffer NativeDirect : register(t4);
 TextureCube<float4> DefaultEnvironment : register(t6);
 TextureCube<float4> PreviousPosition : register(t7);
 Texture2D<float> NativeDepth : register(t8);
@@ -39,7 +38,7 @@ cbuffer NativeCapture : register(b2)
     row_major float4x4 NativeInverseViewProjection;
     uint2 NativeSize;
     uint NativeMaterialPitch;
-    uint NativeRadiancePitch;
+    uint NativeDirectPitch;
     float4 PreviousCameraDelta;
 };
 
@@ -57,17 +56,24 @@ bool ReadNativeRadiance(float3 direction, out float3 radiance,out float3 positio
     float2 uv = clip.xy/clip.w*float2(0.5,-0.5)+0.5;
     if (any(uv < 0) || any(uv >= 1)) return false;
     uint2 pixel = min(uint2(uv*float2(NativeSize)),NativeSize-1u);
-    uint evidence = RasterEvidence.Load((pixel.y*NativeSize.x+pixel.x)*4u);
-    if ((evidence & RasterIdentityCandidate) == 0u) return false;
-    const uint signal = pixel.y*NativeRadiancePitch+pixel.x*8u;
-    const float4 value = UnpackNativeLobeHalf4(NativeEnvironmentRadiance.Load2(signal));
-    if (!all(isfinite(value)) || value.a != float(ContributionDirectDiffuse)) return false;
+    const uint surface = pixel.y * NativeMaterialPitch + pixel.x * NativeSurfaceStride;
+    const float4 base = UnpackNativeLobeHalf4(NativeMaterials.Load2(surface));
+    if (!HasEvaluatedNativeBase(base.a) || !all(isfinite(base))) return false;
+    float3 value = UnpackNativeLobeHalf4(NativeMaterials.Load2(surface + 24u)).rgb;
+    if (!all(isfinite(value))) value = 0.0;
+    if (NativeDirectPitch != 0u) {
+        const uint signal = pixel.y * NativeDirectPitch + pixel.x * (3u * NativeOpaqueRadianceStride);
+        const float4 diffuse = UnpackNativeLobeHalf4(NativeDirect.Load2(signal));
+        const float4 transmission = UnpackNativeLobeHalf4(NativeDirect.Load2(signal + 16u));
+        if (diffuse.a > 0.0 && all(isfinite(diffuse))) value += diffuse.rgb;
+        if (transmission.a == float(ContributionTransmission) && all(isfinite(transmission))) value += transmission.rgb;
+    }
     float depth=NativeDepth.Load(int3(pixel,0));
     float2 pixelUV=(float2(pixel)+0.5)/float2(NativeSize);
     float4 world=mul(NativeInverseViewProjection,float4(pixelUV*float2(2,-2)+float2(-1,1),depth,1));
     if(!all(isfinite(world))||abs(world.w)<1e-8)return false;
     position=world.xyz/world.w;
-    radiance = max(value.rgb,0);
+    radiance = clamp(value,0.0,65504.0);
     return all(isfinite(position)) && length(position)>=16.5 && all(isfinite(radiance)) && all(radiance <= 65504);
 }
 

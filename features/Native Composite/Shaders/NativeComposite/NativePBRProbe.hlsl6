@@ -1422,11 +1422,13 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     if(HasRasterRayMapping!=0u && mapped.x<InstanceCount && mapped.y<0x80000000u &&
        Geometry.Load(mapped.x*32u+28u)!=0u) {
         float2 bakedBary; float bakedDistance; float3x3 w2o,o2w;
-        if(!IntersectRasterCandidate(mapped,worldPosition-viewRay,viewRay/distance,distance,max(2.0,distance*0.002),
-            bakedBary,bakedDistance,w2o,o2w)) return result;
-        tri.hasBakedSnow=NativeGeometrySnowCoverage(mapped.x,mapped.y,float3(1.0-bakedBary.x-bakedBary.y,bakedBary),tri.bakedSnowCoverage);
-        if(!tri.hasBakedSnow) return result;
         projectionRow=0xffffffffu;
+        // A failed snow lookup cannot invalidate the certified raster substrate.
+        if(IntersectRasterCandidate(mapped,worldPosition-viewRay,viewRay/distance,distance,max(2.0,distance*0.002),
+            bakedBary,bakedDistance,w2o,o2w)) {
+            tri.hasBakedSnow=NativeGeometrySnowCoverage(mapped.x,mapped.y,
+                float3(1.0-bakedBary.x-bakedBary.y,bakedBary),tri.bakedSnowCoverage);
+        }
     }
     // Local derivative witnesses only: never claim raster geometry is a scene triangle.
     if (warpValid) {

@@ -1,16 +1,15 @@
 #include "NativeSurface.hlsli"
 
 ByteAddressBuffer Materials : register(t0);
-// Current-frame reconstructed signals, in the producer's six-signal order.
-// Despite the C++ historySignals name, this is the current output publication.
-ByteAddressBuffer Signals : register(t1);
-ByteAddressBuffer Ownership : register(t2);
+ByteAddressBuffer Direct : register(t1);
+ByteAddressBuffer Indirect : register(t2);
 RWTexture2D<float4> FinalColor : register(u0);
 cbuffer FinalConstants : register(b0)
 {
     uint2 Size;
     uint MaterialPitch;
-    uint Available;
+    uint DirectPitch;
+    uint IndirectPitch;
     uint DiagnosticView;
 };
 
@@ -19,12 +18,14 @@ float4 UnpackHalf4(uint2 p)
     return f16tof32(uint4(p.x & 65535u, p.x >> 16, p.y & 65535u, p.y >> 16));
 }
 
-void AddSignal(uint offset, uint expected, inout float3 radiance, inout bool anyValid)
+bool ValidSignal(float4 sample)
 {
-    float4 sample = UnpackHalf4(Signals.Load2(offset));
-    // Zero is a valid contribution when its explicit producer bit is present.
-    // Missing/invalid signals must neither poison nor suppress other lobes.
-    if ((Available & expected) != 0u && all(isfinite(sample)) && sample.a == float(expected)) {
+    return sample.a > 0.0 && all(isfinite(sample));
+}
+
+void AddSignal(float4 sample, inout float3 radiance, inout bool anyValid)
+{
+    if (ValidSignal(sample)) {
         radiance += sample.rgb;
         anyValid = true;
     }
@@ -35,8 +36,9 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= Size)) return;
     FinalColor[id.xy] = 0.0;
-    uint pixel = id.y * Size.x + id.x;
-    uint ownership = Ownership.Load(pixel * 4u);
+    const uint lightingStride = 3u * NativeOpaqueRadianceStride;
+    const uint directOffset = id.y * DirectPitch + id.x * lightingStride;
+    const uint indirectOffset = id.y * IndirectPitch + id.x * lightingStride;
     if (DiagnosticView != 0u) {
         float3 c=float3(0.08,0.08,0.08);
         const uint materialView = DiagnosticView & (0x3fu<<20u);
@@ -55,17 +57,15 @@ void main(uint3 id : SV_DispatchThreadID)
                 else if ((materialView & (1u<<23)) != 0u && isfinite(emission.a)) c=saturate(emission.a).xxx;
                 else if ((materialView & ((1u<<24)|(1u<<25))) != 0u) {
                     const bool direct=(materialView & (1u<<24))!=0u;
-                    const uint contribution=direct ? ContributionDirectDiffuse : ContributionIndirectDiffuse;
-                    const uint offset=pixel*6u*NativeOpaqueRadianceStride+(direct ? 0u : 24u);
-                    const float4 signal=UnpackHalf4(Signals.Load2(offset));
-                    if ((Available & contribution)!=0u && all(isfinite(signal)) && signal.a==float(contribution))
+                    float4 signal = 0.0;
+                    if (direct && DirectPitch != 0u)
+                        signal = UnpackHalf4(Direct.Load2(directOffset));
+                    if (!direct && IndirectPitch != 0u)
+                        signal = UnpackHalf4(Indirect.Load2(indirectOffset));
+                    if (ValidSignal(signal))
                         c=max(signal.rgb,0.0);
                 }
             }
-        } else if ((DiagnosticView & (1u<<17)) != 0u) {
-            uint change=(ownership>>24)&3u;
-            c=change==1u ? float3(1,0,0) : change==2u ? float3(0,1,0) :
-                change==3u ? float3(0.04,0.12,0.8) : float3(0.12,0.12,0.12);
         } else {
             float status=UnpackHalf4(Materials.Load2(id.y*MaterialPitch+id.x*NativeSurfaceStride)).a;
             if (status==-18.0 || status==-19.0 || status==-17.0) c=float3(1,0,0);
@@ -75,40 +75,40 @@ void main(uint3 id : SV_DispatchThreadID)
             else if (status==SurfaceUnsupportedMaterial || status==-26.0) c=float3(0.55,0.05,0.8);
             else if (status==SurfaceEvaluationFailed || status==SurfaceDepthMismatch || status==SurfaceMissingGeometry) c=float3(1,0.25,0);
             else if (HasEvaluatedNativeBase(status)) {
-                if ((ownership & (1u<<4))==0u) c=float3(0.05,0.15,1);
-                else {
-                    uint o=pixel*6u*NativeOpaqueRadianceStride;
-                    bool dd=UnpackHalf4(Signals.Load2(o)).a==float(ContributionDirectDiffuse);
-                    bool ds=UnpackHalf4(Signals.Load2(o+8u)).a==float(ContributionDirectSpecular);
-                    bool idiff=UnpackHalf4(Signals.Load2(o+24u)).a==float(ContributionIndirectDiffuse);
-                    bool ispec=UnpackHalf4(Signals.Load2(o+32u)).a==float(ContributionIndirectSpecular);
-                    c=(dd||ds)&&(idiff||ispec) ? float3(0,0.75,0.04) : float3(0,0.65,0.85);
-                }
+                bool direct = false;
+                bool indirect = false;
+                if (DirectPitch != 0u)
+                    direct = ValidSignal(UnpackHalf4(Direct.Load2(directOffset))) ||
+                        ValidSignal(UnpackHalf4(Direct.Load2(directOffset + 8u))) ||
+                        ValidSignal(UnpackHalf4(Direct.Load2(directOffset + 16u)));
+                if (IndirectPitch != 0u)
+                    indirect = ValidSignal(UnpackHalf4(Indirect.Load2(indirectOffset))) ||
+                        ValidSignal(UnpackHalf4(Indirect.Load2(indirectOffset + 8u))) ||
+                        ValidSignal(UnpackHalf4(Indirect.Load2(indirectOffset + 16u)));
+                c = direct && indirect ? float3(0,0.75,0.04) : float3(0,0.65,0.85);
             }
         }
         FinalColor[id.xy]=float4(c,1);
         return;
     }
-    // Worker 09 publishes raster-local visibility independently of ray identity.
-    // No ExactRasterWinner, CompleteOpaqueRadiance or legacy replacement gate.
-    if ((ownership & RasterIdentityCandidate) == 0u) return;
     uint surface = id.y * MaterialPitch + id.x * NativeSurfaceStride;
     float4 base = UnpackHalf4(Materials.Load2(surface));
-    float4 normal = UnpackHalf4(Materials.Load2(surface + 8u));
-    if (!HasEvaluatedNativeBase(base.a) || !all(isfinite(base)) ||
-        !all(isfinite(normal)) || dot(normal.xyz, normal.xyz) < 1e-8) return;
+    if (!HasEvaluatedNativeBase(base.a) || !all(isfinite(base))) return;
 
     float3 radiance = 0.0;
     bool anyValid = false;
-    uint signal = pixel * (6u * NativeOpaqueRadianceStride);
-    AddSignal(signal,       ContributionDirectDiffuse,   radiance, anyValid);
-    AddSignal(signal + 8u,  ContributionDirectSpecular,  radiance, anyValid);
-    AddSignal(signal + 16u, ContributionTransmission,    radiance, anyValid);
-    AddSignal(signal + 24u, ContributionIndirectDiffuse, radiance, anyValid);
-    AddSignal(signal + 32u, ContributionIndirectSpecular,radiance, anyValid);
-    AddSignal(signal + 40u, ContributionTransmission,    radiance, anyValid);
+    if (DirectPitch != 0u) {
+        AddSignal(UnpackHalf4(Direct.Load2(directOffset)), radiance, anyValid);
+        AddSignal(UnpackHalf4(Direct.Load2(directOffset + 8u)), radiance, anyValid);
+        AddSignal(UnpackHalf4(Direct.Load2(directOffset + 16u)), radiance, anyValid);
+    }
+    if (IndirectPitch != 0u) {
+        AddSignal(UnpackHalf4(Indirect.Load2(indirectOffset)), radiance, anyValid);
+        AddSignal(UnpackHalf4(Indirect.Load2(indirectOffset + 8u)), radiance, anyValid);
+        AddSignal(UnpackHalf4(Indirect.Load2(indirectOffset + 16u)), radiance, anyValid);
+    }
     float3 emission = UnpackHalf4(Materials.Load2(surface + 24u)).rgb;
-    if ((Available & ContributionEmission) != 0u && all(isfinite(emission))) {
+    if (all(isfinite(emission))) {
         radiance += max(emission, 0.0);
         anyValid = true;
     }

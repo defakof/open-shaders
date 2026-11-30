@@ -72,7 +72,7 @@ namespace NativePBR
 		failedAllocationFrame = UINT32_MAX;
 	}
 
-	bool RawInputCapture::Prepare(const GraphicsBackend& backend, RasterIdentityStamp stamp, uint32_t width, uint32_t height)
+	bool RawInputCapture::Prepare(const GraphicsBackend& backend, RasterIdentityStamp stamp, uint32_t width, uint32_t height, const std::function<bool()>& retireInput)
 	{
 		if (active && active->stamp == stamp)
 			return active->width == width && active->height == height;
@@ -110,6 +110,18 @@ namespace NativePBR
 				selected = &slot;
 				if (slot && slot->width == width && slot->height == height) break;
 			}
+		}
+		if (!selected) {
+			if (retireInput)
+				retireInput();
+			std::shared_ptr<RawInputFrame>* oldest = nullptr;
+			for (auto& slot : slots) {
+				if (slot.use_count() == 1 && slot->readyValue != UINT64_MAX &&
+					(!oldest || slot->readyValue < (*oldest)->readyValue))
+					oldest = &slot;
+			}
+			if (oldest && producer.CpuWait((*oldest)->readyValue, SharedFence::kFenceTimeoutMs))
+				selected = oldest;
 		}
 		if (!selected) { failure = "Raw input frame pool busy"; failedAllocationFrame = stamp.frame; return false; }
 		auto& slot = *selected;
@@ -151,7 +163,7 @@ namespace NativePBR
 
 	void RawInputCapture::Publish(const GraphicsBackend& backend, ID3D11Texture2D* mask,
 		const std::array<ID3D11Texture2D*, InputOnly::kPlaneCount>& sources,
-		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const uint32_t> historyIdentities, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass, uint32_t diagnosticGates)
+		RasterIdentityStamp stamp, std::span<const RasterDrawRecord> drawRecords, std::span<const std::shared_ptr<const DX12::PreparedMaterialSource>> materials, std::span<const std::shared_ptr<const RasterSourceViews>> sourceViews, uint32_t draws, uint32_t renderWidth, uint32_t renderHeight, bool allWritersKnown, bool diagnosticBypass, uint32_t diagnosticGates, const std::function<bool()>& retireInput)
 	{
 		published.reset();
 		failure.clear();
@@ -172,12 +184,11 @@ namespace NativePBR
 					return;
 				}
 			}
-			if (!Prepare(backend, stamp, renderWidth, renderHeight)) { if (failure.empty()) failure = "Raw input slot preparation rejected"; return; }
+			if (!Prepare(backend, stamp, renderWidth, renderHeight, retireInput)) { if (failure.empty()) failure = "Raw input slot preparation rejected"; return; }
 			active->diagnosticBypass = diagnosticBypass && !allWritersKnown;
 			active->diagnosticGates = diagnosticGates;
 			active->draws = draws;
 			active->drawRecords.assign(drawRecords.begin(), drawRecords.end());
-			active->historyDrawIdentities.assign(historyIdentities.begin(),historyIdentities.end());
 			active->materialSources.resize(materials.size());
 			active->materialSourceSnapshots.resize(materials.size());
 			for (size_t i = 0; i < materials.size(); ++i) {

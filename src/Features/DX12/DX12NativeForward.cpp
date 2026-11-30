@@ -193,14 +193,38 @@ namespace DX12Native
             Util::AsReal(main.texture)->GetDesc(&desc);
             if (desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1)
                 return;
-            auto available = std::ranges::find_if(slots, [](const auto& slot) {
-                if (!slot) return true;
-                return (!slot->frame || slot->frame.use_count() == 1) &&
+            const auto unleased = [](const auto& slot) {
+                return !slot->frame || slot->frame.use_count() == 1;
+            };
+            const auto ready = [&](const auto& slot) {
+                return !slot || (unleased(slot) &&
                     GpuFenceRetired(slot->fence.fence12.get(), slot->lastUse) &&
-                    std::ranges::all_of(slot->consumers, [](const auto& point) { return GpuFenceRetired(point.first.get(), point.second); });
-            });
-            if (available == slots.end())
-                return;
+                    std::ranges::all_of(slot->consumers, [](const auto& point) { return GpuFenceRetired(point.first.get(), point.second); }));
+            };
+            auto available = std::ranges::find_if(slots, ready);
+            if (available == slots.end()) {
+                auto waiting = std::ranges::find_if(slots, [&](const auto& slot) {
+                    return unleased(slot) && slot->lastUse != UINT64_MAX;
+                });
+                if (waiting != slots.end()) {
+                    auto& slot = **waiting;
+                    if (slot.fence.CpuWait(slot.lastUse, SharedFence::kFenceTimeoutMs)) {
+                        bool retired = true;
+                        for (const auto& [fence, value] : slot.consumers) {
+                            SharedFence completion;
+                            completion.fence12 = fence;
+                            if (!completion.CpuWait(value, SharedFence::kFenceTimeoutMs)) {
+                                retired = false;
+                                break;
+                            }
+                        }
+                        if (retired && ready(*waiting))
+                            available = waiting;
+                    }
+                }
+                if (available == slots.end())
+                    throw std::runtime_error("Native forward slots are still in use");
+            }
             if (!*available || (*available)->rasterWidth != desc.Width || (*available)->rasterHeight != desc.Height) {
                 auto slot = std::make_shared<Slot>();
                 slot->device = backend.d3d12Device;
@@ -240,13 +264,12 @@ namespace DX12Native
     {
         if (!active || active->sealed) return;
         active->sealed = true;
-        if (!opaque || opaque->frame != active->engineFrame || !opaque->input || !opaque->input->material ||
-            !opaque->input->material->raster || !opaque->color) {
+        if (!opaque || opaque->frame != active->engineFrame || !opaque->raster || !opaque->color) {
             active->failed = true;
             return;
         }
         active->opaque = std::move(opaque);
-        active->raster = active->opaque->input->material->raster;
+        active->raster = active->opaque->raster;
         // Opaque color owns the exact depth/camera snapshot that produced it.
         // Never require a second, independently published world-camera lease.
         active->reverseDepth = active->raster->reverseZ;
@@ -577,7 +600,7 @@ namespace DX12Native
             slot.waterReflection=globals::features::nativeCubemaps.GetWaterReflection(slot.engineFrame,slot.pluginFrame);
             if(slot.waterReflection && slot.waterReflection->queue.get()!=backend.commandQueue.get()) slot.waterReflection.reset();
             auto environment=globals::features::nativeCubemaps.Get();
-            if(environment && environment->stamp.scope==slot.opaque->input->material->scope &&
+            if(environment && environment->stamp.scope==slot.opaque->scope &&
                 environment->producerFence && MaterialFrameContract::ValidProducerSignal(environment->producerValue,environment->producerFence->GetCompletedValue())){
                 auto cube=environment->reflection ? environment->reflection : environment->base;
                 if(cube && cube->resource && cube->IsReadyFor(environment->stamp)){

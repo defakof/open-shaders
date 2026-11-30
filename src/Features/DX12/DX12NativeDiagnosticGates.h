@@ -10,7 +10,6 @@ namespace DX12Native::DiagnosticGates
 		RT0Mask = 1u << 1,
 		DiagnosticHistory = 1u << 9,
 		ValidityView = 1u << 16,
-		TemporalView = 1u << 17,
 		TraceVisibility = 1u << 18,
 		BaseColorView = 1u << 20,
 		NormalView = 1u << 21,
@@ -20,7 +19,7 @@ namespace DX12Native::DiagnosticGates
 		IndirectDiffuseView = 1u << 25
 	};
 	inline constexpr uint32_t DefaultMask = Winner | RT0Mask;
-	inline constexpr uint32_t ViewMask = ValidityView | TemporalView | BaseColorView | NormalView | RoughnessView | AOView | DirectDiffuseView | IndirectDiffuseView;
+	inline constexpr uint32_t ViewMask = ValidityView | BaseColorView | NormalView | RoughnessView | AOView | DirectDiffuseView | IndirectDiffuseView;
 	inline constexpr uint32_t TraceMask = ViewMask | TraceVisibility;
 	inline std::atomic<uint32_t> requested{DefaultMask};
 	inline std::atomic<uint64_t> latched{UINT64_MAX};

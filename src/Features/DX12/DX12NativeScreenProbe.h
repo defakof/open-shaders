@@ -645,7 +645,8 @@ namespace DX12Native
 			uint32_t materialPolicy = 0;
 			NativePBR::FresnelPolicy fresnel;
 			uint32_t rawInputDraws = 0;
-			std::shared_ptr<const NativePBR::RawInputFrame> rawRasterEvidence;
+			std::weak_ptr<const NativePBR::RawInputFrame> rawRasterEvidence;
+			uint32_t diagnosticGates = 0;
 			std::shared_ptr<const Eval> rasterMaterialEvaluation;
 			uint64_t rasterMaterialRevision = 0;
 			winrt::com_ptr<ID3D12Resource> rasterMaterialLookup;
@@ -685,8 +686,7 @@ namespace DX12Native
 					!raster || raster->frame != frame || !raster->cameraValid || !raster->depth || !raster->depth->resource ||
 					!raster->readyFence || !MaterialFrameContract::ValidProducerSignal(raster->readyValue, raster->readyFence->GetCompletedValue()) ||
 					raster->width < width || raster->height < height || !scope ||
-					!rawRasterEvidence || !rawRasterEvidence->Matches({frame, scope, 0, 0}, width, height) ||
-					!rawRasterEvidence->AllowsRasterEvaluation() || !rasterMaterialEvaluation)
+					!rasterMaterialEvaluation)
 					return false;
 				if (terrainHeightShadows && !parallaxShadows) return false;
 				if (parallaxShadows && (!materialLobes || allocation->materialLobes.get()!=materialLobes.get() ||
@@ -695,9 +695,9 @@ namespace DX12Native
 				// material validity. Consumers must call HasSecondaryGeometry().
  				if (rasterMaterialEvaluation) {
 					if (!rasterMaterialRevision || rasterMaterialEvaluation->revision != rasterMaterialRevision ||
-						!rawRasterEvidence || !rasterMaterialEvaluation->records || !rasterMaterialEvaluation->bindings ||
+						!rasterMaterialEvaluation->records || !rasterMaterialEvaluation->bindings ||
 						!rasterMaterialEvaluation->rasterLandscapeRows ||
-						!rasterMaterialLookup || rasterMaterialSourceCount != rawRasterEvidence->materialSources.size() ||
+						!rasterMaterialLookup ||
 						rasterMaterialLookup->GetDesc().Width < uint64_t(rasterMaterialSourceCount)*sizeof(uint32_t) ||
 						rasterMaterialEvaluation->instanceCount < rasterMaterialEvaluation->rasterSourceCount)
 						return false;
@@ -748,6 +748,23 @@ namespace DX12Native
 			specializedSaturationSamples=0; specializedTileMode=false; specializedWidth=0; specializedHeight=0;
 			for (auto& pending : submissions) if (pending) pending->discard=true;
 		}
+		/** @brief Retire the oldest submitted material work when a mandatory capture needs its input slot. */
+		bool WaitForInputRetirement(uint32_t frame)
+		{
+			uint64_t oldest = UINT64_MAX;
+			for (const auto& submission : submissions)
+				if (submission && submission->value && submission->value < oldest)
+					oldest = submission->value;
+			if (oldest == UINT64_MAX)
+				return false;
+			SharedFence completion;
+			completion.fence12 = fence;
+			if (!completion.CpuWait(oldest, SharedFence::kFenceTimeoutMs))
+				return false;
+			Poll(frame);
+			return true;
+		}
+
 		void Poll(uint32_t frame)
 		{
 			if (published && published->frame != frame) published.reset();
@@ -837,7 +854,7 @@ namespace DX12Native
 				if (!pending) free = true;
 				else if (pending->value==UINT64_MAX) return false;
 			}
-			return free && (lastFrame==UINT32_MAX || frame-lastFrame>=(continuous?1u:30u));
+			return (continuous || free) && (lastFrame==UINT32_MAX || frame-lastFrame>=(continuous?1u:30u));
 		}
 		void Dispatch(const GraphicsBackend& backend,std::shared_ptr<const RasterFrame> raster,
 			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,uint32_t materialPolicy=0,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
@@ -869,6 +886,8 @@ namespace DX12Native
 				}
 				rasterEventGeneration = generation;
 			}
+			if (fullResolution && std::ranges::all_of(submissions, [](const auto& entry) { return bool(entry); }))
+				WaitForInputRetirement(frame);
 			if (!WantsFrame(frame,continuous)) {
 				if (fullResolution && rawInputs && (rawInputs->diagnosticGates & DiagnosticGates::TraceMask))
 					logger::info("[D13] frame={} material dispatch unavailable: submission admission",frame);
@@ -882,7 +901,7 @@ namespace DX12Native
 			}
 			published.reset();
 			auto availableSlot = std::find_if(submissions.begin(), submissions.end(), [](const auto& entry) { return !entry; });
-			if (availableSlot==submissions.end()) return;
+			if (availableSlot==submissions.end()) { failure="Material submission slots are still in use"; return; }
 			auto& pending = *availableSlot;
 			if (!raster || raster->frame != frame || !raster->depth || !raster->depth->resource || !raster->cameraValid || !raster->readyFence ||
 				!MaterialFrameContract::ValidProducerSignal(raster->readyValue, raster->readyFence->GetCompletedValue()) ||
@@ -1095,12 +1114,7 @@ namespace DX12Native
 				const bool matching=reusableOutput && reusableOutput->bytes==bytes &&
 					reusableOutput->identityBytes==identityBytes && reusableOutput->requestedShadowBytes==requestedShadowBytes &&
 					reusableOutput->requestedAuthoredBytes==requestedAuthoredBytes;
-				const bool degraded=matching && (reusableOutput->directoryBytes!=layout.directoryBytes ||
-					reusableOutput->specializedCapacity!=layout.capacity ||
-					(requestedShadowBytes && reusableOutput->lobeBytes!=requestedShadowBytes) ||
-					(requestedAuthoredBytes && reusableOutput->authoredBytes!=requestedAuthoredBytes));
-				// Retry degraded optional allocations at a bounded cadence, never each frame.
-				const bool reuse=matching && (!degraded || frame%120u!=0u);
+				const bool reuse=matching;
 				if(!reuse && reusableOutput) { tracked-=reusableOutput->allocationBytes; reusableOutput.reset(); }
 				for(const auto& inFlight:submissions) if(inFlight) tracked+=6ull*65536;
 				const auto available=videoBudget.Query(device,tracked);
@@ -1158,7 +1172,6 @@ namespace DX12Native
 					}
 					reusableOutput=std::move(replacement);
 				}
-				if(!fits(0)) { failure="Screen probe deferred by DXGI budget"; return; }
 				const bool shadowPlane=meshShadowBytes && reusableOutput->lobeBytes>=meshShadowBytes;
 				const bool terrainShadowPlane=requestTerrainShadow && reusableOutput->lobeBytes==requestedShadowBytes;
 				const bool authoredPlane=requestedAuthoredBytes && reusableOutput->authoredBytes==requestedAuthoredBytes;
@@ -1461,6 +1474,7 @@ namespace DX12Native
 					materialFrame->terrainHeightShadows=terrainShadowPlane;
 					materialFrame->rawInputDraws=pending->rawInputs ? pending->rawInputs->draws : 0u;
 					materialFrame->rawRasterEvidence=pending->rawInputs;
+					materialFrame->diagnosticGates=pending->rawInputs ? pending->rawInputs->diagnosticGates : 0u;
 					materialFrame->rasterMaterialEvaluation=pending->rasterEvaluation;
 					materialFrame->rasterMaterialRevision=pending->rasterEvaluation ? pending->rasterEvaluation->revision : 0;
 					materialFrame->rasterMaterialLookup=pending->rasterMaterialLookup;

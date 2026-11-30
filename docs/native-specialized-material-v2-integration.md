@@ -24,7 +24,6 @@ The normal native composite target builds, stages in AIO, and installs:
 - NativePBRScreenProbeV2.dxil
 - DirectLightingV2.dxil
 - NativeIndirectLightingV2.dxil
-- FullNativeReconstructionV2.dxil
 
 C++ loads those exact filenames and their synchronized root signatures; no v1 fullscreen consumer is selected. Old diagnostic/secondary-ray shader source and helper types remain, not a parallel fullscreen publication. Build and install the DLL and all four shaders together.
 

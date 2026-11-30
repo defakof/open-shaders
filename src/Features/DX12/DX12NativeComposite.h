@@ -1,7 +1,6 @@
 #pragma once
 
 #include "DX12NativeShadowTrace.h"
-#include "DX12FullNativeReconstruction.h"
 #include "DX12FullNativeFinalColor.h"
 #include "DX12NativeForward.h"
 #include "GraphicsInterop.h"
@@ -60,18 +59,12 @@ namespace DX12Native
 		bool Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value);
 		NativeForward forward;
 		std::shared_ptr<const Frame> FinishForward();
-		void ReconstructFullNative(const GraphicsBackend& backend,
+		void ComposeFullNative(const GraphicsBackend& backend,
 			std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
-			std::shared_ptr<const DirectLightingFrame> direct, std::shared_ptr<const IndirectLightingFrame> indirect,
-			uint32_t pluginFrame, bool resetHistory);
-		std::shared_ptr<const FullNativeReconstructionFrame> GetFullNativeReconstruction(uint32_t frame) const;
-		void PollFullNative(uint32_t frame)
-		{
-			if (fullNativeFinalColor) fullNativeFinalColor->Poll(frame);
-			if (fullNativeReconstruction) fullNativeReconstruction->Poll(frame);
-		}
-		void ResetFullNative() { fullNativeFinalColor.reset(); fullNativeReconstruction.reset(); }
+			std::shared_ptr<const DirectLightingFrame> direct, std::shared_ptr<const IndirectLightingFrame> indirect);
 		std::shared_ptr<const FullNativeFinalColorFrame> GetFullNativeFinalColor(uint32_t frame) const;
+		void PollFullNative(uint32_t frame) { if (fullNativeFinalColor) fullNativeFinalColor->Poll(frame); }
+		void ResetFullNative() { fullNativeFinalColor.reset(); }
 		~NativeComposite();
 		/** @brief Release completed input publications on the render thread. */
 		void RetireCompletedInputs();
@@ -126,7 +119,6 @@ namespace DX12Native
 		};
 
 		std::array<std::unique_ptr<Slot>, 4> slots;
-		std::unique_ptr<FullNativeReconstruction> fullNativeReconstruction;
 		std::unique_ptr<FullNativeFinalColor> fullNativeFinalColor;
 		struct ShadowVariantState
 		{

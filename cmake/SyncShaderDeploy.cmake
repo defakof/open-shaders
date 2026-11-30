@@ -39,7 +39,6 @@ if(EXCLUDE_NATIVE_DXIL)
         "NativeComposite/NativeIndirectLighting.dxil"
         "NativeComposite/NativeCubemapHistory.dxil"
         "NativeComposite/NativeCubemapFilter.dxil"
-        "NativeComposite/FullNativeReconstruction.dxil"
         "NativeComposite/CompositeFullNative.dxil"
     )
 endif()

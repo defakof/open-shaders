@@ -18,6 +18,8 @@ namespace NativePBR
 		void OnRuntimeDisabled() override { InvalidateGeneration(); Release(); }
 		void ClearShaderCache() override { InvalidateGeneration(); Release(); }
 		void Poll(uint32_t frame);
+		/** @brief Release a raw capture lease under pool pressure. */
+		bool WaitForInputRetirement(uint32_t frame);
 		void DataLoaded() override;
 		void DrawExtendedMaterialSettings();
 		void LoadExtendedMaterialSettings(const json& input);

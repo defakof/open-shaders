@@ -70,15 +70,6 @@ void DX12NativeScene::DrawSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.IsFullRTMode() || control.UsesExclusiveMaterials()) {
 		if (control.UsesExclusiveMaterials()) {
-			constexpr uint32_t ids[]{ DX12Native::kNativeQualityRaw, DX12Native::kNativeQualityQuality, DX12Native::kNativeQualityMedium, DX12Native::kNativeQualityPerformance };
-			const char* qualities[]{ "Raw", T("menu.dx12.scene.rt_quality", "Quality"), "Medium", T("menu.dx12.scene.rt_performance", "Performance") };
-			int quality = 2;
-			for (int i = 0; i < int(std::size(ids)); ++i)
-				if (ids[i] == fullNativeQuality) quality = i;
-			if (ImGui::Combo("Ray query quality", &quality, qualities, int(std::size(qualities))))
-				fullNativeQuality = ids[quality];
-			if (ImGui::IsItemHovered())
-				ImGui::SetTooltip("Raw: full resolution, no reconstruction. Quality: full resolution, one previous frame. Medium: checkerboard, default. Performance: reduced checkerboard with Medium reconstruction.");
 			bool alternate = characterUpdateInterval == 2u;
 			if (ImGui::Checkbox("Update characters every second frame", &alternate))
 				characterUpdateInterval = alternate ? 2u : 1u;
@@ -130,23 +121,21 @@ void DX12NativeScene::DrawDevSettings()
 		};
 		gate("D01: bypass global raster certification", Winner);
 		gate("D02: ignore RT0 write mask", RT0Mask);
-		ImGui::TextUnformatted("D11a: diagnostic reconstruction history suspended (D14)");
 		const auto mask=requested.load(std::memory_order_relaxed);
-		constexpr uint32_t viewBits[]{0u,ValidityView,TemporalView,BaseColorView,NormalView,RoughnessView,AOView,DirectDiffuseView,IndirectDiffuseView};
+		constexpr uint32_t viewBits[]{0u,ValidityView,BaseColorView,NormalView,RoughnessView,AOView,DirectDiffuseView,IndirectDiffuseView};
 		int view=0;
-		for (int i=1;i<9;++i) if (mask & viewBits[i]) { view=i; break; }
-		const char* views[]{"Normal rendering", "Native pixel validity", "Temporal material validity changes", "Native base color", "Native world normal", "Native roughness", "Native ambient occlusion", "Native direct diffuse (reconstructed)", "Native indirect diffuse (reconstructed)"};
-		if (ImGui::Combo("D14: native diagnostic view", &view, views, 9)) {
+		for (int i=1;i<int(std::size(viewBits));++i) if (mask & viewBits[i]) { view=i; break; }
+		const char* views[]{"Normal rendering", "Native pixel validity", "Native base color", "Native world normal", "Native roughness", "Native ambient occlusion", "Native direct diffuse", "Native indirect diffuse"};
+		if (ImGui::Combo("D14: native diagnostic view", &view, views, int(std::size(views)))) {
 			requested.store((mask & ~ViewMask) | viewBits[view], std::memory_order_relaxed);
 		}
-		if (view>=3) ImGui::TextUnformatted("Magenta: missing or invalid input. Valid zero is black.");
+		if (view>=2) ImGui::TextUnformatted("Magenta: missing or invalid input. Valid zero is black.");
 		gate("D13: trace frame/material failures", TraceVisibility);
 		if (view==1) {
-			ImGui::TextUnformatted("Green: evaluated; cyan: missing direct/indirect; yellow: missing textures");
+			ImGui::TextUnformatted("Green: direct and indirect valid; cyan: incomplete lighting; yellow: missing textures");
 			ImGui::TextUnformatted("Red: missing raster identity; purple: unsupported; orange: evaluation failed");
 			ImGui::TextUnformatted("Pink: unprepared source; blue: invalid raster witness/depth/basis; gray: no receiver");
-		} else if (view==2) {
-			ImGui::TextUnformatted("Red: lost material validity; green: recovered; gray: unchanged; blue: no safe comparison");
+
 		}
 		ImGui::TextUnformatted("Session-only. Diagnostic views replace opaque color for inspection.");
 		if (ImGui::Button("Restore diagnostic defaults")) requested.store(DefaultMask, std::memory_order_relaxed);
@@ -244,7 +233,6 @@ void DX12NativeScene::LoadSettings(json& input)
 	outdoorFullRT = profile.value("OutdoorShadowOffloading", false);
 	debugRTLights.store(profile.value("DebugNativeLights", false), std::memory_order_relaxed);
 	fullRTQuality = DX12Native::SanitizeRTQuality(profile.value("ShadowQualityMode", DX12Native::kShadowQualityQuality));
-	fullNativeQuality = DX12Native::SanitizeNativeQuality(input.value("FullNativeQualityMode", fullRTQuality));
 	characterUpdateInterval = std::clamp(input.value("CharacterUpdateInterval", 1u), 1u, 2u);
 	uint32_t unify = profile.value("RuntimeUnificationRadius", DX12Native::kDefaultRuntimeUnificationRadius);
 	uint32_t exclude = profile.value("PreparedExclusionRadius", DX12Native::kDefaultPreparedExclusionRadius);
@@ -267,7 +255,6 @@ void DX12NativeScene::SaveSettings(json& output)
 	output = { { "OutdoorShadowOffloading", outdoorShadowOffloading.load(std::memory_order_relaxed) },
 		{ "DebugNativeLights", debugOffloadLights.load(std::memory_order_relaxed) },
 		{ "CharacterUpdateInterval", characterUpdateInterval },
-		{ "FullNativeQualityMode", fullNativeQuality },
 		{ "FullRT", { { "OutdoorShadowOffloading", outdoorFullRT.load(std::memory_order_relaxed) }, { "ShadowQualityMode", fullRTQuality },
 						{ "DebugNativeLights", debugRTLights.load(std::memory_order_relaxed) },
 						{ "RuntimeUnificationRadius", runtimeUnificationRadius.load(std::memory_order_relaxed) },
@@ -283,7 +270,6 @@ void DX12NativeScene::RestoreDefaultSettings()
 	debugOffloadLights.store(false, std::memory_order_relaxed);
 	debugRTLights.store(false, std::memory_order_relaxed);
 	fullRTQuality = DX12Native::kShadowQualityQuality;
-	fullNativeQuality = DX12Native::kNativeQualityMedium;
 	characterUpdateInterval = 1u;
 	runtimeUnificationRadius.store(DX12Native::kDefaultRuntimeUnificationRadius, std::memory_order_relaxed);
 	preparedExclusionRadius.store(DX12Native::kDefaultPreparedExclusionRadius, std::memory_order_relaxed);
@@ -829,7 +815,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 			raster.Capture(*backend, Util::GetCurrentSceneDepthSRV(false), &world->camera, frame, motion, world->jitter, world->reverseZ);
 		}
 		if (!GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(), backend->d3d11Device.get())) return;
-		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame), acquisition, &acceleration);
+		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, GetFullNativeQuality(frame), rawInputCapture.GetForFrame(frame), acquisition, &acceleration);
 	}
 	const auto material = globals::features::nativePBR.Get(frame);
 	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
@@ -848,7 +834,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	fullNativeDirect->Dispatch(*backend, material, lights->points, lights->available,
 		lights->directional, uint32_t(viewport.x), uint32_t(viewport.y),
 		globals::features::foliageLighting.loaded && globals::features::foliageLighting.GetCommonBufferData().EnableFoliageScattering != 0,
-		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, FullNativeFrameQuality(frame));
+		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame));
 }
 
 void DX12NativeScene::ResetFullNativeEnvironment()
@@ -875,8 +861,6 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 	const auto frame = globals::game::graphicsState->GetFrameCount();
 	if (!backend)
 		return;
-	// The material already owns its current raster camera. Optional environment
-	// publication must not gate native reconstruction and final color.
 	const auto material = GetFullNativeMaterial(frame);
 	if (!material || !material->scope)
 		return;
@@ -887,15 +871,10 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 		if (environmentChanged)
 			globals::features::nativeIBL.InvalidateGeneration();
 		globals::features::nativeIBL.Dispatch(*backend, material, globals::features::nativeCubemaps.Get(), stamp,
-			characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, FullNativeFrameQuality(frame),
+			characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame),
 			globals::features::dx12Control.NativeSSREnabled() ? GetFullNativeDirect(frame) : nullptr);
 	}
-	// Keep direct/material publications available; incomplete native lighting
-	// must not overwrite the legacy environment contributions.
-	globals::features::upscaling.nativeComposite.ReconstructFullNative(*backend, material, GetFullNativeDirect(frame), GetFullNativeIndirect(frame),
-		globals::state->frameCount, false); // Loading reset explicitly retires native reconstruction; subcell movement does not.
-	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} direct={} indirect={} reconstructed={} finalColor={}", frame,
-		bool(GetFullNativeDirect(frame)), bool(GetFullNativeIndirect(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeFinalColor(frame)));
+	globals::features::upscaling.nativeComposite.ComposeFullNative(*backend, material, GetFullNativeDirect(frame), GetFullNativeIndirect(frame));
 }
 
 void DX12NativeScene::CaptureFullNativeEnvironment(ID3D11ShaderResourceView* sceneColor, uint32_t frame)
@@ -913,7 +892,7 @@ void DX12NativeScene::CaptureFullNativeEnvironment(ID3D11ShaderResourceView* sce
 			return;
 	}
 	globals::features::nativeCubemaps.Capture(*backend, sceneColor, frame,
-		globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame));
+		GetFullNativeMaterial(frame), GetFullNativeDirect(frame));
 }
 
 void DX12NativeScene::OnOpaqueRasterReady()
@@ -1869,7 +1848,7 @@ void DX12NativeScene::ObserveFullNativeRasterDraw(RE::BSGeometry& geometry)
 				reinterpret_cast<uintptr_t>(runtime.rendererData->rawIndexData),
 				counts.vertexCount, uint32_t(counts.triangleCount)*3u, desc.GetSize(), 0 };
 		}
-		acceleration.ObserveHistoryTopology(*binding,topology);
+		acceleration.ObserveProceduralTopology(*binding,topology);
 	}
 	draws.activeMaterial = 0;
 	if (runtime.shaderProperty) {
@@ -2505,26 +2484,11 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			Util::AsReal(targets[ALBEDO].texture), Util::AsReal(targets[SPECULAR].texture),
 			Util::AsReal(targets[REFLECTANCE].texture), Util::AsReal(targets[MASKS].texture) };
 		const auto world = globals::state ? GetWorldFrame(draws.stamp.frame, globals::state->frameCount) : nullptr;
-		// Worker 05 still receives the same value rows; the retired frame
-		// slot reuses each unchanged immutable source without copying strings.
-		std::vector<uint32_t> historyIdentities(draws.drawRecords.size(),0u);
-		{
-			ZoneScopedN("NativeTemporal::PublishDrawIdentities");
-			for (size_t i=0; i<draws.drawRecords.size(); ++i) {
-				const auto& draw=draws.drawRecords[i];
-				if (!draw.geometryOrdinal || draw.geometryOrdinal>draws.geometryBindings.size() ||
-					!draw.indexed || draw.instanceCount!=1u || draw.firstInstance || draw.reserved ||
-					!draw.primitiveCount || !draw.indexCount) continue;
-				auto* binding=draws.geometryBindings[draw.geometryOrdinal-1u];
-				if (!binding) continue;
-				historyIdentities[i]=acceleration.HistoryDrawIdentity(*binding, {draw.primitiveCount,draw.primitiveBase,
-					draw.indexCount,draw.startIndex,draw.indexBufferByteOffset,draw.indexElementBytes,uint32_t(draw.baseVertex),draw.vertexDescriptor});
-			}
-		}
-		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, historyIdentities, draws.materialSources, draws.drawSourceViews, draws.draws,
+		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, draws.materialSources, draws.drawSourceViews, draws.draws,
 			world ? world->width : 0u, world ? world->height : 0u,
 			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr,
-			DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::Winner), draws.diagnosticGates);
+			DX12Native::DiagnosticGates::Enabled(draws.diagnosticGates, DX12Native::DiagnosticGates::Winner), draws.diagnosticGates,
+			[frame = draws.stamp.frame] { return globals::features::nativePBR.WaitForInputRetirement(frame); });
 		if (draws.diagnosticSample) {
 			const auto raw = rawInputCapture.GetForFrame(draws.stamp.frame);
 			logger::info("[D01] frame={} raster scope={} extent={}x{} draws={} rows={} known={} unknown={} published={} certified={} bypass={} failure={}",
@@ -2567,7 +2531,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 				input.rasterDraw=projectionDraw.rasterDraw;
 				input.nativeSnow=observation.nativeSnow;
 				input.samplerModes=observation.nativeSnow->samplerModes & ~NativePBR::kProjectedSnowReducedDetail;
-				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
+				if (DX12Native::ShadowPerformanceSampling(GetFullNativeQuality(draws.stamp.frame)))
 					input.samplerModes|=NativePBR::kProjectedSnowReducedDetail;
 				residentSnow.push_back(std::move(input));
 				continue;
@@ -2599,7 +2563,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 				if (ordinal && ordinal<=draws.materialSources.size() && draws.materialSources[ordinal-1u] &&
 					draws.materialSources[ordinal-1u]->stationarySnowCoordinates)
 					input.samplerModes|=NativePBR::kProjectedSnowStationaryCoordinates;
-				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
+				if (DX12Native::ShadowPerformanceSampling(GetFullNativeQuality(draws.stamp.frame)))
 					input.samplerModes|=NativePBR::kProjectedSnowReducedDetail;
 				if (mode == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
 					for (size_t role = 0; role < 3u; ++role) {
@@ -2754,9 +2718,9 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 				const auto key = shape.casterSource.geometry;
 				const auto* binding = acceleration.FindGeometryMaterial(reinterpret_cast<const RE::BSGeometry*>(key));
 				const auto witness = proceduralPlacementWitnesses.find(key);
-				if (!binding || !binding->historyTopology.Valid() ||
+				if (!binding || !binding->proceduralTopology.Valid() ||
 					witness == proceduralPlacementWitnesses.end() || witness->second.moved ||
-					!DX12::SameCasterSource(shape.casterSource, binding->historyTopology, shape.transform, witness->second.transform))
+					!DX12::SameCasterSource(shape.casterSource, binding->proceduralTopology, shape.transform, witness->second.transform))
 					continue;
 				ProjectedInputDraw row;
 				for (const auto& [descriptor, snow] : binding->snowProjections) {
@@ -2771,7 +2735,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 				if (admitted.size() >= kMaxPublishedProjectionRows) break;
 				row.instance = ordinal;
 				row.samplerModes = row.nativeSnow->samplerModes & ~NativePBR::kProjectedSnowReducedDetail;
-				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
+				if (DX12Native::ShadowPerformanceSampling(GetFullNativeQuality(draws.stamp.frame)))
 					row.samplerModes |= NativePBR::kProjectedSnowReducedDetail;
 				admitted.push_back(std::move(row));
 				residentInstances.insert(ordinal);
@@ -3230,13 +3194,8 @@ json DX12NativeScene::GetStatus() const
 			{ "residentActorGpuBytes", characterCasters ? characterCasters->ResidentActorBytes() : 0ull },
 			{ "residentRigidShadingCpuBytes", characterCasters ? characterCasters->ResidentRigidShadingBytes() : 0ull },
 			{ "failure", characterCasters ? characterCasters->Failure() : "" } };
-		const auto reconstructed = globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame);
 		const auto finalColor = globals::features::upscaling.nativeComposite.GetFullNativeFinalColor(frame);
-		status["fullNativeComposite"] = { { "reconstructed", reconstructed != nullptr },
-			{ "availableContributions", reconstructed ? reconstructed->available : 0u },
-			{ "winnerCertified", reconstructed && reconstructed->rasterWinnerCertified },
-			{ "completeLightingCoverage", reconstructed && reconstructed->completeLightingCoverage },
-			{ "finalColorPublished", finalColor != nullptr } };
+		status["fullNativeComposite"] = { { "finalColorPublished", finalColor != nullptr } };
 	}
 	status["ownership"] = { { "granted", ownershipGranted.load(std::memory_order_relaxed) },
 		{ "coveredCasterChecks", coveredCasterChecks.load(std::memory_order_relaxed) },

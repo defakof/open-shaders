@@ -84,6 +84,11 @@ void NativePBR::FrameProducer::DrawExtendedMaterialSettings()
 	ImGui::PopID();
 }
 
+bool NativePBR::FrameProducer::WaitForInputRetirement(uint32_t frame)
+{
+	return probe && probe->WaitForInputRetirement(frame);
+}
+
 void NativePBR::FrameProducer::Poll(uint32_t frame)
 {
 	if (probe)
@@ -248,8 +253,8 @@ json NativePBR::FrameProducer::GetDiagnostics()
 	const auto publication = Get(frame);
 	uint32_t missingMaterialDraws=0, typedDraws=0, typedTransferReady=0, typedTransferMissing=0;
 	uint32_t terrainInputsRequested=0, terrainInputsReady=0, terrainInputsMissing=0, rasterPatchDraws=0;
-	if (publication && publication->rawRasterEvidence) {
-		const auto& evidence=*publication->rawRasterEvidence;
+	if (const auto raw = publication ? publication->rawRasterEvidence.lock() : nullptr; raw && raw->stamp.frame == frame) {
+		const auto& evidence=*raw;
 		std::vector<uint32_t> typedMasks(evidence.drawRecords.size(),0u);
 		if (const auto& transfer=publication->projection) {
 			const auto record=[&](uint32_t draw,uint32_t row) {

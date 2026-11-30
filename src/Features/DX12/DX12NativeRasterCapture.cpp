@@ -52,8 +52,16 @@ namespace DX12Native
 				return slot.use_count() == 1 && slot->readyValue != UINT64_MAX &&
 				       completed != UINT64_MAX && completed >= slot->readyValue;
 			});
-			if (available == slots.end())
-				return;
+			if (available == slots.end()) {
+				for (auto it = slots.begin(); it != slots.end(); ++it) {
+					const auto& slot = *it;
+					if (slot.use_count() == 1 && slot->readyValue != UINT64_MAX &&
+						(available == slots.end() || slot->readyValue < (*available)->readyValue))
+						available = it;
+				}
+				if (available == slots.end() || !producer.CpuWait((*available)->readyValue, SharedFence::kFenceTimeoutMs))
+					throw std::runtime_error("Raster depth capture slots are still in use");
+			}
 			if (!a_depth)
 				throw std::runtime_error("Opaque depth unavailable");
 			D3D11_SHADER_RESOURCE_VIEW_DESC depthView{};
