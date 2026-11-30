@@ -168,9 +168,9 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     if(puddle<=0.0) { if(shoreKnown) surface.waterFilm=0.0; return; }
     float flatness=smoothstep(NativePuddles.w,1.0,angle);
     float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
-    // Contact comes directly from the same native mesh march that displaced
-    // the material UV, independently of the height-shadow setting. Missing
-    // terrain contact retains the unmodified standing-water response.
+    // Contact comes directly from the native mesh or terrain march that
+    // displaced the material UV, independently of the height-shadow setting.
+    // Missing contact retains the unmodified standing-water response.
     float waterLevel=saturate((puddle-NativeWetnessEvidence.x)/max(1.0-NativeWetnessEvidence.x,1e-4));
     float contactCoverage=smoothstep(0.0,0.01,waterLevel-surface.wetnessContact.x);
     float standingWater=puddleFlatness*lerp(1.0,contactCoverage,saturate(surface.wetnessContact.y));
@@ -390,8 +390,9 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     float3 view=normalize(-viewRay);
     float3 viewTS=float3(dot(view,raw.tangent),dot(view,raw.bitangent),dot(view,raw.normal));
     bool heightValid=field.complete;
-    float2 displaced=NativeTerrainMarch(field,raw.uv,viewTS,distance,mip,flatten,curvatureScale,offsets,tapWeight,
-        originalWeights,legacyOnly,(MaterialPolicy&8u)!=0u,blendedWeights,heightValid);
+    float2 terrainContact;
+    float2 displaced=NativeTerrainMarchWithContact(field,raw.uv,viewTS,distance,mip,flatten,curvatureScale,offsets,tapWeight,
+        originalWeights,legacyOnly,(MaterialPolicy&8u)!=0u,blendedWeights,heightValid,terrainContact);
     if(heightValid) {
         raw.uv=displaced;
         // Preserve engine-authoritative snow coverage independent of height residency.
@@ -432,6 +433,9 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     raw.auxiliaryKind=0u;
     const float3x3 identity=float3x3(1,0,0,0,1,0,0,0,1);
     Sample blended=(Sample)0;
+    // Local contact evidence belongs to the combined displacement field,
+    // never to a single terrain layer or optional shadow publication.
+    if(heightValid) blended.wetnessContact=terrainContact;
     float used=0.0, snowAlpha=0.0, proceduralWeight=0.0;
     bool snowAlphaComplete=true;
     // Keep the full material evaluator in a bounded loop instead of cloning
@@ -596,6 +600,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
                     blended.normal.w=lerp(blended.normal.w,1.0,factor);
                     blended.f0*=1.0-factor;
                     blended.emission.rgb*=1.0-factor;
+                    blended.wetnessContact.y*=1.0-factor;
                 }
             }
         }
