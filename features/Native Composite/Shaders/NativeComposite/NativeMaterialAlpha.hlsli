@@ -135,26 +135,40 @@ float4 NativeAuthoredCubeDirection(uint index,float3 d,float mip,uint width,uint
     if(lo==hi || frac(mip)==0.0) return first;
     return lerp(first,NativeCubeBilinear(index,face,uv,width,hi),frac(mip));
 }
-bool AcceptAlpha(uint instance,uint primitive,float2 bary, uint instanceCount)
+// Distinguish a known cutout from absent material/geometry evidence.
+// Existing visibility consumers retain their bool wrapper; exposure can
+// explicitly refuse to certify an open sky on an unresolved alpha hit.
+static const uint NativeAlphaUnknown=0u, NativeAlphaRejected=1u, NativeAlphaAccepted=2u;
+uint NativeClassifyAlpha(uint instance,uint primitive,float2 bary,uint instanceCount)
 {
-    if (instance>=instanceCount) return false;
+    if(instance>=instanceCount || !all(isfinite(bary))) return NativeAlphaUnknown;
     Binding binding=Bindings[instance];
-    if (binding.materialIndex==0xffffffffu || (binding.flags & 1024u)==0u) return false;
-    uint4 offsets=Geometry.Load4(instance*32), counts=Geometry.Load4(instance*32+16);
-    if (offsets.z==0xffffffffu || (offsets.w!=36u && offsets.w!=60u) || primitive>=counts.y/3u) return false;
+    if(binding.materialIndex==0xffffffffu || (binding.flags&1024u)==0u) return NativeAlphaUnknown;
+    uint4 offsets=Geometry.Load4(instance*32),counts=Geometry.Load4(instance*32+16);
+    if(offsets.z==0xffffffffu || (offsets.w!=36u && offsets.w!=60u) || primitive>=counts.y/3u)
+        return NativeAlphaUnknown;
     MaterialRecord material=MaterialRecords[binding.materialIndex];
-    if (any(material.identity.xy!=binding.identity) || any(material.identity.zw!=binding.revision) || material.textures[0].x==0xffffffffu) return false;
+    if(any(material.identity.xy!=binding.identity) || any(material.identity.zw!=binding.revision) ||
+       material.textures[0].x>=NativeTextureIndexLimit) return NativeAlphaUnknown;
+    uint comparison=(binding.flags>>24)&7u;
+    if(comparison!=4u && comparison!=6u) return NativeAlphaUnknown;
     uint3 ix=Geometry.Load3(offsets.y+primitive*12u);
-    if (any(ix>=counts.x)) return false;
+    if(any(ix>=counts.x)) return NativeAlphaUnknown;
     float3 weights=float3(1.0-bary.x-bary.y,bary);
     float2 uv=0;
-    [unroll] for (uint i=0;i<3u;++i)
+    [unroll] for(uint i=0u;i<3u;++i)
         uv+=weights[i]*asfloat(Geometry.Load2(offsets.z+ix[i]*offsets.w+12u));
     uv=uv*material.uv[0].zw+material.uv[0].xy;
+    if(!all(isfinite(uv))) return NativeAlphaUnknown;
     float alpha=Tex(material.textures[0].x,uv,material.properties.z).a;
+    if(!isfinite(alpha)) return NativeAlphaUnknown;
     float threshold=float((binding.flags>>16)&255u)/255.0;
-    uint comparison=(binding.flags>>24)&7u;
-    return comparison==4u ? alpha>threshold : comparison==6u && alpha>=threshold;
+    bool accepted=comparison==4u?alpha>threshold:alpha>=threshold;
+    return accepted?NativeAlphaAccepted:NativeAlphaRejected;
+}
+bool AcceptAlpha(uint instance,uint primitive,float2 bary,uint instanceCount)
+{
+    return NativeClassifyAlpha(instance,primitive,bary,instanceCount)==NativeAlphaAccepted;
 }
 
 #endif
