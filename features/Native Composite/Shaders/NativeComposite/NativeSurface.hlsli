@@ -37,6 +37,7 @@ static const uint SurfaceFuzzReadyBinding = 1u << 5;
 static const uint SurfaceFoliageReadyBinding = 1u << 6;
 static const uint SurfaceSecondaryProjectionBinding = 1u << 7;
 static const uint SurfaceSecondaryParallaxBinding = 1u << 30;
+static const uint SurfaceSecondaryV2Binding = 1u << 31;
 struct NativeCoatSample { float4 normalRoughness; float4 colorStrength; float4 f0Colored; float4 subsurface; };
 float4 UnpackNativeLobeHalf4(uint2 v) { return f16tof32(uint4(v.x & 65535u, v.x >> 16, v.y & 65535u, v.y >> 16)); }
 NativeCoatSample ReadNativeCoat(ByteAddressBuffer lobes, uint offset)

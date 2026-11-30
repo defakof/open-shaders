@@ -607,8 +607,23 @@ namespace DX12Native
 					binding.flags |= MaterialFrameContract::kSecondaryProjectionBinding;
 				if ((binding.flags & MaterialFrameContract::kParallaxReadyBinding) && !(flags & (uint64_t(1) << 12))) {
 					capability.issues &= ~NativePBR::ScreenDisplacement;
-					if (!projectedUv) binding.flags |= MaterialFrameContract::kSecondaryParallaxBinding;
+					if (!projectedUv && !(capability.issues & ~(NativePBR::ScreenDisplacement))) binding.flags |= MaterialFrameContract::kSecondaryParallaxBinding;
 				}
+				// A complete base recipe and separately acquired v2 property evidence
+				// can shade a secondary hit even if one optional lobe is missing.
+				// Do not reinterpret unknown metadata, unresolved projection, hair
+				// or glint as supported ray material response.
+				constexpr uint32_t independentFlags=uint32_t(PBRFlags::Subsurface)|uint32_t(PBRFlags::TwoLayer)|
+					uint32_t(PBRFlags::ColoredCoat)|uint32_t(PBRFlags::InterlayerParallax)|uint32_t(PBRFlags::CoatNormal)|
+					uint32_t(PBRFlags::Fuzz)|uint32_t(PBRFlags::ThinSurface);
+				const uint32_t authored=recipe.parameters.pbrFlags;
+				constexpr uint32_t independentIssues=NativePBR::ScreenPbrFeatures|NativePBR::ScreenFeatureTextures|NativePBR::ScreenDisplacement;
+				if (!projectedUv && !(flags & (uint64_t(1)<<12)) && !source.rasterTechniqueLimited &&
+					recipe.parameters.kind==NativePBR::MaterialKind::Mesh && recipe.parameters.textureSetParametersResolved &&
+					(authored&independentFlags)!=0u && !(authored&~independentFlags) &&
+					!recipe.parameters.glint.enabled && !recipe.parameters.projectedGlint.enabled &&
+					!(capability.issues&~independentIssues))
+					binding.flags |= MaterialFrameContract::kSecondaryV2Binding;
 				result->surfaceCapabilities.Observe(recipe, capability, authoredProjectedUv);
 				if (capability.issues) {
 					binding.flags |= MaterialFrameContract::kBaseOnlyBinding;

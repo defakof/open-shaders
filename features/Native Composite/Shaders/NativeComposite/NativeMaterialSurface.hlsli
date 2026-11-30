@@ -631,18 +631,19 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     bool feature1Ready=(authoredRoles&(1u<<6u))==0u || (material.controls.x&(1u<<6u))!=0u;
     bool fuzzHeightReady=(material.controls.y&4u)==0u || (material.controls.x&(1u<<4u))!=0u;
     bool independentSSS=resolved&&(authored&1u)!=0u&&feature0Ready;
-    bool independentThin=resolved&&(authored&384u)!=0u&&((authored&1u)==0u||feature0Ready);
+    bool independentThin=resolved&&(authored&384u)!=0u;
+    bool thinScatterReady=(authored&1u)==0u||feature0Ready;
     bool independentFuzz=resolved&&(authored&32u)!=0u&&feature1Ready&&fuzzHeightReady;
-    bool independentCoat=resolved&&(authored&2u)!=0u&&feature0Ready&&feature1Ready;
+    bool independentCoat=resolved&&(authored&2u)!=0u;
     if((authored&1u)!=0u) NativeSpecializedMarkPresent(specialized,SpecializedSSS);
     if((authored&2u)!=0u) NativeSpecializedMarkPresent(specialized,SpecializedCoat|SpecializedCoatNormal);
     if((authored&4u)!=0u) NativeSpecializedMarkPresent(specialized,SpecializedColoredCoat);
     if((authored&8u)!=0u) NativeSpecializedMarkPresent(specialized,SpecializedInterlayer);
     if((authored&32u)!=0u) NativeSpecializedMarkPresent(specialized,SpecializedFuzz);
     if((authored&384u)!=0u) NativeSpecializedMarkPresent(specialized,SpecializedThin|SpecializedFront|SpecializedBack|SpecializedSpecularControls|SpecializedTransmission);
-    // Only certify absence for a resolved, ordinary raster recipe without
-    // a projected layer. Unimplemented character/terrain techniques stay unknown.
-    if(resolved && triData.rasterLocal && raw.auxiliaryKind==0u && projectionRow==0xffffffffu) {
+    // A resolved geometry-owned mesh recipe can establish absence for a ray
+    // hit too. Do not extend that assertion to unknown raster techniques.
+    if(resolved && (!triData.rasterLocal || raw.auxiliaryKind==0u) && projectionRow==0xffffffffu) {
         if((authored&1u)==0u) NativeSpecializedKnownMissing(specialized,SpecializedSSS);
         if((authored&2u)==0u) NativeSpecializedKnownMissing(specialized,SpecializedCoat|SpecializedCoatNormal);
         if((authored&4u)==0u) NativeSpecializedKnownMissing(specialized,SpecializedColoredCoat);
@@ -712,9 +713,11 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 NativeSpecializedSetThin(specialized,worldFace,saturate(material.surface.y),(authored&128u)!=0u||(binding.flags&SurfaceFoliageReadyBinding)!=0u);
                 // These authored XY values are specular controls, not transmission weights.
                 NativeSpecializedSetSpecularControls(specialized,saturate(material.thinSurface.xy));
-                NativeSpecializedSetFront(specialized,(1.0-thickness)*(1.0-saturate(material.surface.y)));
-                NativeSpecializedSetBack(specialized,(1.0-thickness)*saturate(material.surface.y),max(material.thinSurface.z,0.0));
-                if((material.properties.x&1u)!=0u) NativeSpecializedSetSSS(specialized,scatterColor,thickness);
+                if(thinScatterReady) {
+                    NativeSpecializedSetFront(specialized,(1.0-thickness)*(1.0-saturate(material.surface.y)));
+                    NativeSpecializedSetBack(specialized,(1.0-thickness)*saturate(material.surface.y),max(material.thinSurface.z,0.0));
+                    if((material.properties.x&1u)!=0u) NativeSpecializedSetSSS(specialized,scatterColor,thickness);
+                } else { coat=(NativeCoatSample)0; result.color.a=SurfaceFeatureLimited; }
                 // Physical transmission thickness is not supplied by this source.
 #endif
             }
@@ -783,14 +786,17 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         }
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
         // A bad normal cannot invalidate otherwise evaluated coat parameters.
-        if(isfinite(strength)&&isfinite(coatRoughness)&&isfinite(material.coat.z))
+        if(feature0Ready&&feature1Ready&&isfinite(strength)&&isfinite(coatRoughness)&&isfinite(material.coat.z))
             NativeSpecializedSetCoat(specialized,strength,clamp(coatRoughness,0.045,1.0),saturate(material.coat.z));
-        if((authored&4u)!=0u) NativeSpecializedSetColoredCoat(specialized,coatColor);
+        if((authored&4u)!=0u && feature0Ready) NativeSpecializedSetColoredCoat(specialized,coatColor);
         if(coatValid && ((authored&16u)==0u || material.textures[3].x<NativeTextureIndexLimit)) {
             NativeSpecializedSetCoatNormal(specialized,triData.rasterLocal?coatNormal:mul(coatNormal,worldToObject));
             if(interlayerActive) NativeSpecializedSetInterlayerRefraction(specialized,eta);
         }
 #endif
+        #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
+        if(!feature0Ready || !feature1Ready) coatValid=false;
+        #endif
         if (!coatValid || !all(isfinite(coatColor)) || !isfinite(strength) ||
             !isfinite(coatRoughness) || !isfinite(material.coat.z)) {
             result.color.a=SurfaceFeatureLimited;

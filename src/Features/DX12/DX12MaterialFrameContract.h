@@ -79,6 +79,8 @@ namespace DX12Native::MaterialFrameContract
 	inline constexpr uint32_t kSecondaryProjectionBinding = 1u << 7;
 	// Only screen displacement remains limited; secondary rays can evaluate the resident height field.
 	inline constexpr uint32_t kSecondaryParallaxBinding = 1u << 30;
+	// Native v2 secondary base and independently available authored lobes.
+	inline constexpr uint32_t kSecondaryV2Binding = 1u << 31;
 	inline constexpr uint32_t kCharacterPosedVertexStride = 72u;
 	constexpr bool ValidCharacterPrimitiveLayout(uint32_t vertices, uint32_t triangles, uint32_t parts,
 		uint64_t vertexBytes, uint64_t indexBytes)

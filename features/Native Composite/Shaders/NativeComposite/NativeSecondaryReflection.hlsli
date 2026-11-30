@@ -89,14 +89,14 @@ SecondaryLight ReadSecondaryLight(uint index,float3 world,float3 n,NativeSpecial
 // Shared reflected-hit lighting. Material evaluation may come from a static
 // instance or a separately published posed triangle; no scene IDs are inferred.
 bool ShadeNativeSecondarySurface(Sample s,NativeSpecializedEvaluation evaluated,NativeParallaxShadowSample height,
-    float3x3 worldToObject,bool front,float3 world,float3 rayDirection,float distance,uint2 pixel,
+    float3x3 worldToObject,bool front,bool allowPartial,float3 world,float3 rayDirection,float distance,uint2 pixel,
     uint lobe,uint frame,uint quality,uint instanceCount,uint characters,uint lightCount,
     float4 sunDirection,float4 sunRadiance,uint foliage,out float3 radiance)
 {
     radiance=0;
     if(lightCount>SecondaryMaxLightCount)return false;
     float3 view=-rayDirection;
-    if(s.color.a!=SurfaceEvaluatedBase||!all(isfinite(s.color))||!all(isfinite(s.normal))||
+    if((allowPartial?!HasEvaluatedNativeBase(s.color.a):s.color.a!=SurfaceEvaluatedBase)||!all(isfinite(s.color))||!all(isfinite(s.normal))||
        !all(isfinite(s.f0))||!all(isfinite(s.emission)))return false;
     float3 n=mul(s.normal.xyz,worldToObject);
     if(!all(isfinite(n))||dot(n,n)<1e-8)return false;
@@ -171,7 +171,7 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     radiance=0;
     if(instance>=instanceCount||lightCount>SecondaryMaxLightCount)return false;
     Binding binding=Bindings[instance];
-    // Projected or otherwise incomplete native recipes must retain fallback.
+    // Only explicitly admitted native v2 recipes may shade partial properties.
     if(binding.materialIndex==0xffffffffu||(binding.flags&SurfaceMissingBaseTexturesBinding)!=0u)return false;
     uint projectionRow=0xffffffffu;
     if((binding.flags&SurfaceBaseOnlyBinding)!=0u){
@@ -179,7 +179,7 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
             if(projectionRows==0u)return false;
             projectionRow=ProjectionLookup.Load(instance*4u);
             if(projectionRow>=projectionRows)return false;
-        }else if((binding.flags&SurfaceSecondaryParallaxBinding)==0u)return false;
+        }else if((binding.flags&(SurfaceSecondaryParallaxBinding|SurfaceSecondaryV2Binding))==0u)return false;
     }
     // A conservative ray-cone LOD avoids always sampling mip zero on long,
     // rough reflection rays. Primary raster gradients remain unchanged.
@@ -195,7 +195,7 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     Sample s=EvaluateMaterial(instanceCount,instance,primitive,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,rayDirection*distance),mul(worldToObject,tangent*footprintWorld),mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
         materialControls>>2u,(materialControls&(1u<<7u))!=0u,(materialControls&2u)!=0u,lod,projectionRow,world,noise,materialContext,rawUsed,coat,height,evaluated);
-    return ShadeNativeSecondarySurface(s,evaluated,height,worldToObject,front,world,rayDirection,distance,pixel,
+    return ShadeNativeSecondarySurface(s,evaluated,height,worldToObject,front,(binding.flags&SurfaceSecondaryV2Binding)!=0u,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }
 
@@ -227,7 +227,7 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
     }
     Binding binding=CharacterBindings[part];
     if(binding.materialIndex==0xffffffffu||(binding.flags&(SurfaceMissingBaseTexturesBinding|512u))!=0u||
-       ((binding.flags&SurfaceBaseOnlyBinding)!=0u&&(binding.flags&SurfaceSecondaryParallaxBinding)==0u))return false;
+       ((binding.flags&SurfaceBaseOnlyBinding)!=0u&&(binding.flags&(SurfaceSecondaryParallaxBinding|SurfaceSecondaryV2Binding))==0u))return false;
     MaterialRecord material=CharacterMaterialRecords[binding.materialIndex];
     if(any(material.identity.xy!=binding.identity)||any(material.identity.zw!=binding.revision))return false;
     // Character textures occupy an independent descriptor bank. Only actual
@@ -280,7 +280,7 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
         mul(worldToObject,bitangent*footprintWorld),1.0,distance,worldToObject,objectToWorld,
         materialControls>>2u,(materialControls&(1u<<7u))!=0u,
         (materialControls&2u)!=0u,lod,0xffffffffu,world,noise,materialContext,rawUsed,coat,height,evaluated);
-    return ShadeNativeSecondarySurface(s,evaluated,height,worldToObject,front,world,rayDirection,distance,pixel,
+    return ShadeNativeSecondarySurface(s,evaluated,height,worldToObject,front,(binding.flags&SurfaceSecondaryV2Binding)!=0u,world,rayDirection,distance,pixel,
         lobe,frame,quality,instanceCount,characters,lightCount,sunDirection,sunRadiance,foliage,radiance);
 }
 #endif

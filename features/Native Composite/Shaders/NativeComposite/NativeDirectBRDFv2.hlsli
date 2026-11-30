@@ -56,16 +56,18 @@ void AccumulateSpecializedBRDF(float4 base,float4 f0,float3 n,float3 view,float3
     if(fuzz.weightedAlbedo>0.0) ds+=fuzz.weightedAlbedo*fuzz.color*PBR::FuzzLobe(l,fuzz.ltc);
     dd*=heightVisibility; ds*=heightVisibility; dt*=heightVisibility;
     if(NativeLobeAvailable(s,SpecializedCoat)) {
+        // A valid coat scalar record and a missing authored normal are
+        // independent. Evaluate the available response with the substrate normal.
         float3 cn=s.coatNormal;
         float2 cb=BRDF::EnvBRDF(s.coatRoughness,saturate(abs(dot(cn,coatView))));
         float reflectance=saturate(s.coatF0*cb.x+cb.y);
         float attenuation=1.0-s.coatStrength*reflectance;
         dd*=attenuation; ds*=attenuation; dt*=attenuation;
         if(NativeLobeAvailable(s,SpecializedColoredCoat)) {
-            dd=dd*(1.0-s.coatStrength)+s.coatColor*(1.0-reflectance)*s.coatStrength*saturate(dot(cn,coatLight))*BRDF::Diffuse_Lambert();
+            dd=dd*(1.0-s.coatStrength)+s.coatColor*(1.0-reflectance)*s.coatStrength*saturate(dot(cn,coatLight))*BRDF::Diffuse_Lambert()*heightVisibility;
             ds*=1.0-s.coatStrength; dt*=1.0-s.coatStrength;
         }
-        ds+=SpecializedGGX(s.coatF0.xxx,cn,coatView,coatLight,s.coatRoughness,s,false)*s.coatStrength;
+        ds+=SpecializedGGX(s.coatF0.xxx,cn,coatView,coatLight,s.coatRoughness,s,false)*s.coatStrength*heightVisibility;
     }
     diffuse+=dd*incident; specular+=ds*incident; transmission+=dt*incident;
 }
