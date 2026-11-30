@@ -90,6 +90,13 @@ namespace NativePBR
 			owner.d3d12Device.get() != backend.d3d12Device.get() ||
 			owner.commandQueue.get() != backend.commandQueue.get() || producer.fence12->GetCompletedValue() == UINT64_MAX)
 			return false;
+		// Retired captures of another render extent cannot be reused. Release them
+		// before budget admission rather than requiring both generations to coexist.
+		for (auto& slot : slots) {
+			if (slot && (slot->width != width || slot->height != height) &&
+				slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue))
+				slot.reset();
+		}
 		std::shared_ptr<RawInputFrame>* selected = nullptr;
 		for (auto& slot : slots) {
 			if (slot && slot->readyValue == UINT64_MAX) {
@@ -107,6 +114,8 @@ namespace NativePBR
 		if (!selected) { failure = "Raw input frame pool busy"; failedAllocationFrame = stamp.frame; return false; }
 		auto& slot = *selected;
 		if (!slot || slot->width != width || slot->height != height) {
+			// The selected slot is unleased and its producer fence has retired.
+			slot.reset();
 			const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(kFormat, width, height);
 			const auto planeBytes = owner.d3d12Device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
 			if (planeBytes > UINT64_MAX / InputOnly::kPlaneCount) return false;
