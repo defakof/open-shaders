@@ -117,6 +117,7 @@ namespace DX12Native
             DXGI_FORMAT format=DXGI_FORMAT_R16G16B16A16_FLOAT);
         Group& OpenGroup(bool linear, bool water=false);
         BlendVariant& GetBlend(ID3D11BlendState* original);
+        BlendVariant& GetWaterBlend(ID3D11BlendState* original);
         void BoundaryAt(BoundaryKind kind);
         void SignalCapture(Slot& slot);
         void RecordComposite(Slot& slot);

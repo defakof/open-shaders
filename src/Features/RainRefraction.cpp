@@ -4,6 +4,7 @@
 
 #include "I18n/I18n.h"
 #include "Menu.h"
+#include "Features/DX12/DX12Control.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/D3D.h"
@@ -205,8 +206,15 @@ ID3D11ShaderResourceView* RainRefraction::GetRaindropSRV() const
 
 RainRefraction::PerFrame RainRefraction::GetCommonBufferData()
 {
-	if (!perFrameCacheChecker.IsNewFrame())
-		return perFrameCache;
+    // Background-sampling rain refraction is deferred in Full Native. Ordinary
+    // rain still uses the existing native rain layer, without reading kMAIN.
+    const bool native=globals::features::dx12Control.UsesExclusiveMaterials() &&
+        globals::state && !globals::state->IsWorldMap3DOpen();
+	if (!perFrameCacheChecker.IsNewFrame()){
+        auto cached=perFrameCache;
+        if(native) cached.Enable=false;
+		return cached;
+    }
 
 	PerFrame data{
 		.Enable = settings.Enable,
@@ -218,7 +226,7 @@ RainRefraction::PerFrame RainRefraction::GetCommonBufferData()
 	presetManaged = preset.has_value();
 	if (preset)
 		data = *preset;
-	data.Enable = data.Enable && GetRaindropSRV() && alphaBlendState;
+	data.Enable = !native && data.Enable && GetRaindropSRV() && alphaBlendState;
 	data.WindInfluence = settings.WindInfluence;
 	data.WindResponseSeconds = settings.WindResponseSeconds;
 	data.FallSpeed = GetWeatherFallSpeed();
@@ -246,7 +254,8 @@ bool RainRefraction::IsRefractiveRainPass()
 {
 	auto state = globals::state;
 	// Runs per draw, so reuse the last feature buffer resolve instead of re-querying settings
-	return state->currentPixelDescriptor == static_cast<uint32_t>(SIE::ShaderCache::ParticleShaderTechniques::EnvCubeRain) &&
+	return state && !(globals::features::dx12Control.UsesExclusiveMaterials() && !state->IsWorldMap3DOpen()) &&
+        state->currentPixelDescriptor == static_cast<uint32_t>(SIE::ShaderCache::ParticleShaderTechniques::EnvCubeRain) &&
 	       perFrameCache.Enable;
 }
 
@@ -315,7 +324,8 @@ bool RainRefraction::BindRenderSpace(float2 a_rasterSize, float2 a_sourceScale, 
 	ID3D11ShaderResourceView* srv = nullptr;
 	if (!drawDataFailed) {
 		try {
-			const DrawData next{ a_sourceScale, a_rasterSize, a_testDepth, sceneFrame == globals::state->frameCount };
+			const DrawData next{ a_sourceScale, a_rasterSize, a_testDepth,
+                IsRefractiveRainPass() && sceneFrame == globals::state->frameCount };
 			const auto index = a_testDepth ? 1u : 0u;
 			auto& buffer = drawCB[index];
 			if (!buffer) {

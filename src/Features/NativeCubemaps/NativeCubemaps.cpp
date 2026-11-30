@@ -312,7 +312,7 @@ void NativeCubemaps::Producer::OnDraw()
     if (!waterFrameEligible) {
         if (!cellEligible) {
             ++dryCellSkips;
-            // The destructor retires slots against all three GPU fences.
+            // The destructor retires slots against input and native producer fences.
             // Dry interiors must not retain water-specific allocations.
             waterSSR.reset();
         } else {

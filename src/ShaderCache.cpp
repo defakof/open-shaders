@@ -2131,7 +2131,7 @@ namespace SIE
 			if (HasFullNativeInput(shader.shaderType.get())){
 				suffix += L"_full_native_input_v6_coverage8";
                 if(shader.shaderType.get()==RE::BSShader::Type::Water)
-                    suffix += L"_native_water_surface_v1";
+                    suffix += L"_native_water_surface_v2";
             }
 			if (HasNativeForwardAffine(shader.shaderType.get()))
 				suffix += L"_native_forward_affine_v1";

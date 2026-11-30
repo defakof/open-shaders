@@ -92,14 +92,20 @@ float3 WaterPointSpecular(float3 world,float3 n,float3 v,float power)
 }
 void ComposeWater(uint2 pixel)
 {
+    // Ping-pong output: uncovered pixels preserve the ordered prefix exactly.
+    Scene[pixel]=Opaque.Load(int3(pixel,0));
     uint2 identity=WaterIdentity.Load(int3(pixel,0));
     if(identity.x==0 || identity.x>=WaterMaterialCount) return;
     WaterMaterial material=WaterMaterials[identity.x];
     float4 surface=Radiance.Load(int3(pixel,0));
     float4 parameters=Transmission.Load(int3(pixel,0));
     if(!all(isfinite(surface)) || !all(isfinite(parameters))) return;
-    float3 receiver=WaterReceiver(pixel,surface.w);
-    float3 n=normalize(surface.xyz);
+    float3 receiver=WaterReceiver(pixel,surface.y);
+    uint packed=uint(surface.x);
+    float2 oct=float2(packed&4095u,packed>>12u)/4095.0*2.0-1.0;
+    float3 n=float3(oct,1.0-abs(oct.x)-abs(oct.y));
+    if(n.z<0.0) n.xy=(1.0-abs(n.yx))*float2(n.x>=0.0?1.0:-1.0,n.y>=0.0?1.0:-1.0);
+    n=normalize(n);
     float3 v=normalize(-receiver);
     uint technique=(identity.y>>11u)&15u;
     bool underwater=technique==8u;
@@ -112,7 +118,7 @@ void ComposeWater(uint2 pixel)
     uint2 q=min(uint2(uv*float2(Size)),Size-1u);
     float depth=OpaqueDepth.Load(int3(q,0));
     // Refraction cannot reveal an opaque surface in front of the water.
-    if(!isfinite(depth) || (ReverseDepth?depth>surface.w:depth<surface.w)) q=pixel;
+    if(!isfinite(depth) || (ReverseDepth?depth>surface.y:depth<surface.y)) q=pixel;
     float3 background=DecodeWaterRadiance(Opaque.Load(int3(q,0)).rgb,1u);
     float opacity=saturate(parameters.z*WaterSettings2.x);
     float3 tint=lerp(WaterTint(material.shallowFresnel.rgb),WaterTint(material.deepAlpha.rgb),saturate(parameters.w));

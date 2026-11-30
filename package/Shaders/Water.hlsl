@@ -1324,7 +1324,13 @@ PS_OUTPUT main(PS_INPUT input)
 #					endif
         }
 #				endif
-        psout.Lighting=float4(normal,input.HPosition.z);
+        // Two 12-bit octahedral coordinates fit exactly into an FP32 integer.
+        // Depth remains FP32; do not quantize it at far-water distances.
+        float3 oct=normal/max(dot(abs(normal),float3(1,1,1)),1e-6);
+        float2 encoded=oct.xy;
+        if(oct.z<0.0) encoded=(1.0-abs(encoded.yx))*float2(encoded.x>=0.0?1.0:-1.0,encoded.y>=0.0?1.0:-1.0);
+        uint2 packed=uint2(round(saturate(encoded*0.5+0.5)*4095.0));
+        psout.Lighting=float4(float(packed.x+packed.y*4096u),input.HPosition.z,0.0,0.0);
         psout.NativeWaterParameters=float4(uv,distanceMul.x,distanceMul.y);
         psout.NativeWaterIdentity=uint2(NativeWaterMaterialIndex,NativeWaterDescriptor);
         return psout;
