@@ -1,6 +1,6 @@
 #include "NativeWaterSSR.h"
 #include "NativeCubemapPolicy.h"
-#include "Features/DX12/DX12FullNativeReconstruction.h"
+#include "Features/DX12/DX12FullNativeFinalColor.h"
 #include "Features/DX12/DX12NativeScene.h"
 #include <cstring>
 #include "Features/DX12/DX12GpuRetirement.h"
@@ -24,7 +24,7 @@ namespace
         float4 positionAdjust;
         uint32_t width,height,outputWidth,outputHeight;
         uint32_t sky,encoding,quality,frame;
-        uint32_t instanceCount,characterEnabled,rayPitch,tokenCount;
+        uint32_t instanceCount,characterEnabled,hasOpaqueColor,padding;
         float emitterRadius;
         uint32_t hasHistory,staticEnabled,historyChanged;
         Matrix previousViewProjection;
@@ -67,7 +67,7 @@ struct NativeCubemaps::WaterSSR::Slot
     winrt::com_ptr<ID3D12Resource> constants;
     std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
     std::shared_ptr<const DirectLightingFrame> direct;
-    std::shared_ptr<const FullNativeReconstructionFrame> native;
+    std::shared_ptr<const FullNativeFinalColorFrame> native;
     std::shared_ptr<Slot> historyInput;
     Policy::WaterHistoryIdentity historyIdentity{};
     uint32_t sourceMask=0;
@@ -112,24 +112,23 @@ void NativeCubemaps::WaterSSR::Initialize(const GraphicsBackend& backend)
     CD3DX12_DESCRIPTOR_RANGE accelerationRanges[2];
     accelerationRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,5);
     accelerationRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,521);
-    CD3DX12_ROOT_PARAMETER params[18];
+    CD3DX12_ROOT_PARAMETER params[15];
     params[0].InitAsDescriptorTable(6,ranges);
     params[1].InitAsConstantBufferView(0);
     params[2].InitAsConstants(1,1);
     params[3].InitAsDescriptorTable(1,&accelerationRanges[0]);
     for(UINT i=1;i<4;++i)params[3+i].InitAsShaderResourceView(5+i);
     params[7].InitAsDescriptorTable(1,&accelerationRanges[1]);
-    for(UINT i=1;i<4;++i)params[7+i].InitAsShaderResourceView(521+i);
-    params[11].InitAsShaderResourceView(528);
-    params[12].InitAsShaderResourceView(529);
-    for(UINT i=0;i<4;++i)params[13+i].InitAsShaderResourceView(i,1);
-    params[17].InitAsShaderResourceView(516,1);
+    params[8].InitAsShaderResourceView(528);
+    params[9].InitAsShaderResourceView(529);
+    for(UINT i=0;i<4;++i)params[10+i].InitAsShaderResourceView(i,1);
+    params[14].InitAsShaderResourceView(516,1);
     std::array<CD3DX12_STATIC_SAMPLER_DESC,4> samplers;
     for(UINT i=0;i<samplers.size();++i)
         samplers[i]=CD3DX12_STATIC_SAMPLER_DESC(i,D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             (i&2)?D3D12_TEXTURE_ADDRESS_MODE_WRAP:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             (i&1)?D3D12_TEXTURE_ADDRESS_MODE_WRAP:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-    const CD3DX12_ROOT_SIGNATURE_DESC signature(18,params,UINT(samplers.size()),samplers.data());
+    const CD3DX12_ROOT_SIGNATURE_DESC signature(15,params,UINT(samplers.size()),samplers.data());
     winrt::com_ptr<ID3DBlob> blob,errors;
     winrt::com_ptr<ID3D12RootSignature> nextRoot;
     winrt::com_ptr<ID3D12PipelineState> nextPipeline;
@@ -163,7 +162,7 @@ void NativeCubemaps::WaterSSR::Poll()
 }
 
 void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeWorldFrame& world,std::shared_ptr<const EnvironmentFrame> environment,
-    std::shared_ptr<const DirectLightingFrame> direct,std::shared_ptr<const FullNativeReconstructionFrame> native,EnvironmentEncoding encoding,bool skyVisible,uint32_t quality,float emitterRadius,ID3D11PixelShader* expected)
+    std::shared_ptr<const DirectLightingFrame> direct,std::shared_ptr<const FullNativeFinalColorFrame> native,EnvironmentEncoding encoding,bool skyVisible,uint32_t quality,float emitterRadius,ID3D11PixelShader* expected)
 {
     using namespace MaterialFrameContract;
     if (!GraphicsBackend::CheckNativeDeviceHealth(backend.d3d12Device.get(), backend.d3d11Device.get())) return;
@@ -179,10 +178,9 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
     }
     const auto& material=*materialInput;
     const auto stamp=RasterIdentityStamp{world.engineFrame,material.scope,material.geometryRevision,material.materialRevision};
-    // The integer raw input planes are not legacy 16-bit token evidence.
-    // Inline secondary shading and cube misses remain active; do not admit
-    // optional screen hit reuse until integer correspondence is ported.
-    native.reset();
+    if (native && (native->frame != world.engineFrame || native->width != world.width ||
+        native->height != world.height || !native->color))
+        native.reset();
     const auto characters=direct && direct->characters && direct->characters->Submitted(world.engineFrame,material.scope)
         ? direct->characters : nullptr;
     // Coherent primary materials do not imply secondary geometry availability.
@@ -305,7 +303,8 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         view(previousSignal,DXGI_FORMAT_R16G16B16A16_FLOAT,kHistoryOffset+2);
         auto* opaqueDepth=material.raster->depth->resource.get();
         view(opaqueDepth,DXGI_FORMAT_R32_FLOAT,3);
-        view(nullptr,DXGI_FORMAT_R16G16B16A16_UNORM,4);
+        auto* opaqueColor = native ? native->color.get() : nullptr;
+        view(opaqueColor,DXGI_FORMAT_R16G16B16A16_FLOAT,4);
         const auto writeTextures=[&](const NativeMaterialEvaluation* eval,UINT offset){
             if(eval)eval->WriteTextureViews(device,{cpu.ptr+SIZE_T(offset)*step});
             else for(UINT i=0;i<NativePBR::kGpuTextureDescriptorCapacity;++i)
@@ -338,12 +337,13 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         Transition(cmd,slot->result->resource.get(),common,write);
         Transition(cmd,slot->sparse->resource.get(),common,write);
         Transition(cmd,opaqueDepth,common,read);
+        if(opaqueColor)Transition(cmd,opaqueColor,common,read);
         if(previous){Transition(cmd,previous->raw->resource.get(),common,read);Transition(cmd,previous->mask->resource.get(),common,read);Transition(cmd,previousSignal,common,read);}
         ID3D12DescriptorHeap* heaps[]{slot->descriptors.get()};cmd->SetDescriptorHeaps(1,heaps);cmd->SetComputeRootSignature(root.get());
         cmd->SetComputeRootDescriptorTable(0,slot->descriptors->GetGPUDescriptorHandleForHeapStart());
         const Constants constants{world.camera.CameraProj,world.camera.CameraProjInverse,world.camera.CameraViewInverse,world.camera.CameraView,
             world.camera.CameraPosAdjust,world.width,world.height,ow,oh,uint32_t(bool(sky)),uint32_t(encoding),quality,world.engineFrame,
-            evaluation?evaluation->instanceCount:0u,uint32_t(bool(characters)),material.rayIdentityRowPitch,0u,
+            evaluation?evaluation->instanceCount:0u,uint32_t(bool(characters)),uint32_t(bool(native)),0u,
             emitterRadius,uint32_t(bool(previous)),uint32_t(bool(scene)),uint32_t(historyChanged),previous?previous->viewProjection:Matrix{},previous?previous->positionAdjust:float4{},
             direct?direct->directional.direction:float4{},direct?direct->directional.radiance:float4{},
             direct?direct->lightCount:0u,uint32_t(direct && direct->foliageScattering),
@@ -360,16 +360,13 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         cmd->SetComputeRootShaderResourceView(5,evaluation?evaluation->records->GetGPUVirtualAddress():unusedAddress);
         cmd->SetComputeRootShaderResourceView(6,evaluation?evaluation->bindings->GetGPUVirtualAddress():unusedAddress);
         cmd->SetComputeRootDescriptorTable(7,{gpu.ptr+UINT64(kAccelerationOffset+1)*step});
-        cmd->SetComputeRootShaderResourceView(8,material.rayIdentity->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(9,material.rayIdentity->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(10,native?native->environmentRadiance->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(11,direct?direct->lights->GetGPUVirtualAddress():unusedAddress);
-        cmd->SetComputeRootShaderResourceView(12,projection?material.projectionLookup->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(13,actor?actor->positions->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(14,actor?actor->indices->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
-        cmd->SetComputeRootShaderResourceView(15,actorEvaluation?actorEvaluation->records->GetGPUVirtualAddress():unusedAddress);
-        cmd->SetComputeRootShaderResourceView(16,actorEvaluation?actorEvaluation->bindings->GetGPUVirtualAddress():unusedAddress);
-        cmd->SetComputeRootShaderResourceView(17,characterView.movers?characterView.movers->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(8,direct?direct->lights->GetGPUVirtualAddress():unusedAddress);
+        cmd->SetComputeRootShaderResourceView(9,projection?material.projectionLookup->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(10,actor?actor->positions->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(11,actor?actor->indices->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(12,actorEvaluation?actorEvaluation->records->GetGPUVirtualAddress():unusedAddress);
+        cmd->SetComputeRootShaderResourceView(13,actorEvaluation?actorEvaluation->bindings->GetGPUVirtualAddress():unusedAddress);
+        cmd->SetComputeRootShaderResourceView(14,characterView.movers?characterView.movers->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
         TransitionProjectionViews(cmd,projection.get(),common,read);
         cmd->SetComputeRoot32BitConstant(2,0,0);
         cmd->Dispatch((ShadowPhysicalWidth(ShadowLogicalExtent(ow,quality),quality)+kGroup-1)/kGroup,
@@ -384,6 +381,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         Transition(cmd,slot->result->resource.get(),write,common);
         Transition(cmd,slot->sparse->resource.get(),write,common);
         Transition(cmd,opaqueDepth,read,common);
+        if(opaqueColor)Transition(cmd,opaqueColor,read,common);
         if(previous){Transition(cmd,previous->raw->resource.get(),read,common);Transition(cmd,previous->mask->resource.get(),read,common);Transition(cmd,previousSignal,read,common);}
         DX::ThrowIfFailed(cmd->Close());
         // Capture only engine water coverage and native-depth values.

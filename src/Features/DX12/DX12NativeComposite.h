@@ -67,7 +67,6 @@ namespace DX12Native
 			if (fullNativeReconstruction) fullNativeReconstruction->Poll(frame);
 		}
 		void ResetFullNative() { fullNativeFinalColor.reset(); fullNativeReconstruction.reset(); }
-		bool ApplyFullNativeOpaque(uint32_t frame, ID3D11UnorderedAccessView* target);
 		std::shared_ptr<const FullNativeFinalColorFrame> GetFullNativeFinalColor(uint32_t frame) const;
 		~NativeComposite();
 		/** @brief Release completed input publications on the render thread. */

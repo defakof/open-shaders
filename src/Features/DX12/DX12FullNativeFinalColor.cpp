@@ -19,8 +19,7 @@ namespace DX12Native
 			if (!slot)
 				continue;
 			std::vector<FenceDependency> dependencies{
-				FencePoint(slot->readyFence.get(), slot->readyValue),
-				FencePoint(slot->consumedFence.get(), slot->consumedValue)
+				FencePoint(slot->readyFence.get(), slot->readyValue)
 			};
 			RetireAfterFences(std::move(slot), owner.d3d12Device, std::move(dependencies));
 		}
@@ -30,8 +29,7 @@ namespace DX12Native
 	{
 		if (pipeline) {
 			if (owner.d3d12Device.get() != backend.d3d12Device.get() ||
-				owner.commandQueue.get() != backend.commandQueue.get() ||
-				owner.d3d11Context.get() != backend.d3d11Context.get())
+				owner.commandQueue.get() != backend.commandQueue.get())
 				throw std::runtime_error("Full Native final color backend changed");
 			return;
 		}
@@ -56,8 +54,10 @@ namespace DX12Native
 		pso.CS = { shader.data(), shader.size() };
 		DX::ThrowIfFailed(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(newPipeline.put())));
 		owner = backend;
-		producer.Create(device, backend.d3d11Device.get(), "NativeComposite::FullNativeColorProducer");
-		consumer.Create(device, backend.d3d11Device.get(), "NativeComposite::FullNativeColorConsumer");
+		DX::ThrowIfFailed(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(producer.put())));
+		producer->SetName(L"NativeComposite::OpaqueColorReady");
+		newRoot->SetName(L"NativeComposite::OpaqueColorRoot");
+		newPipeline->SetName(L"NativeComposite::OpaqueColorPipeline");
 		root = std::move(newRoot);
 		pipeline = std::move(newPipeline);
 	}
@@ -69,19 +69,11 @@ namespace DX12Native
 		for (auto& slot : slots) {
 			if (!slot)
 				continue;
-			if (slot->readyValue == UINT64_MAX && producer.fence12 && owner.commandQueue &&
-				producer.fence12->GetCompletedValue() != UINT64_MAX) {
-				const auto rescue = producer.Next();
-				if (SUCCEEDED(owner.commandQueue->Signal(producer.fence12.get(), rescue)))
+			if (slot->readyValue == UINT64_MAX && producer && owner.commandQueue &&
+				producer->GetCompletedValue() != UINT64_MAX) {
+				const auto rescue = ++producerValue;
+				if (SUCCEEDED(owner.commandQueue->Signal(producer.get(), rescue)))
 					slot->readyValue = rescue;
-			}
-			if (slot->consumedValue == UINT64_MAX && consumer.fence12 && owner.d3d11Context &&
-				consumer.fence12->GetCompletedValue() != UINT64_MAX) {
-				const auto rescue = consumer.Next();
-				if (SUCCEEDED(owner.d3d11Context->Signal(consumer.fence11.get(), rescue))) {
-					owner.d3d11Context->Flush();
-					slot->consumedValue = rescue;
-				}
 			}
 			// Release the reconstruction chain before the next upstream
 			// material/reconstruction dispatch chooses a slot.
@@ -121,13 +113,12 @@ namespace DX12Native
 		try {
 			Initialize(backend);
 			for (auto& slot : slots) {
-				if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue) &&
-						GpuFenceRetired(slot->consumedFence.get(), slot->consumedValue))) {
+				if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue))) {
 					if (!selected || (slot && slot->width == input->width && slot->height == input->height))
 						selected = &slot;
 				}
 			}
-			if (!selected || producer.fence12->GetCompletedValue() == UINT64_MAX || consumer.fence12->GetCompletedValue() == UINT64_MAX)
+			if (!selected || producer->GetCompletedValue() == UINT64_MAX)
 				return;
 			auto& slot = *selected;
 			auto* device = backend.d3d12Device.get();
@@ -138,22 +129,21 @@ namespace DX12Native
 				if (bytes == UINT64_MAX || bytes > budget.Query(device, 0).effectiveBytes)
 					return;
 				auto replacement = std::make_shared<FullNativeFinalColorFrame>();
-				D3D11_TEXTURE2D_DESC shared{};
-				shared.Width = input->width;
-				shared.Height = input->height;
-				shared.MipLevels = shared.ArraySize = shared.SampleDesc.Count = 1;
-				shared.Format = format;
-				shared.Usage = D3D11_USAGE_DEFAULT;
-				shared.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-				replacement->color = std::make_unique<WrappedResource>(shared, backend.d3d11Device.get(), device, "NativeComposite::FullNativeFinalColor");
+				const CD3DX12_HEAP_PROPERTIES properties(D3D12_HEAP_TYPE_DEFAULT);
+				DX::ThrowIfFailed(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(replacement->color.put())));
+				replacement->color->SetName(L"NativeComposite::FullNativeFinalColor");
 				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(replacement->descriptors.put())));
+				replacement->descriptors->SetName(L"NativeComposite::OpaqueColorDescriptors");
 				D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
 				view.Format = format;
 				view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-				device->CreateUnorderedAccessView(replacement->color->resource.get(), nullptr, &view, replacement->descriptors->GetCPUDescriptorHandleForHeapStart());
+				device->CreateUnorderedAccessView(replacement->color.get(), nullptr, &view, replacement->descriptors->GetCPUDescriptorHandleForHeapStart());
 				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
+				replacement->allocator->SetName(L"NativeComposite::OpaqueColorAllocator");
 				DX::ThrowIfFailed(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
+				replacement->commands->SetName(L"NativeComposite::OpaqueColorCommands");
 				slot = std::move(replacement);
 			} else {
 				DX::ThrowIfFailed(slot->allocator->Reset());
@@ -163,15 +153,12 @@ namespace DX12Native
 			slot->frame = slot->input->frame;
 			slot->width = slot->input->width;
 			slot->height = slot->input->height;
-			slot->applied = false;
 			slot->root = root;
 			slot->pipeline = pipeline;
-			slot->readyFence = producer.fence12;
-			slot->consumedFence = consumer.fence12;
+			slot->readyFence = producer;
 			slot->readyValue = UINT64_MAX;
-			slot->consumedValue = 0;
 			auto* cmd = slot->commands.get();
-			auto* texture = slot->color->resource.get();
+			auto* texture = slot->color.get();
 			ID3D12DescriptorHeap* heaps[]{ slot->descriptors.get() };
 			cmd->SetDescriptorHeaps(1, heaps);
 			cmd->SetComputeRootSignature(root.get());
@@ -192,8 +179,8 @@ namespace DX12Native
 			ID3D12CommandList* lists[]{ cmd };
 			owner.commandQueue->ExecuteCommandLists(1, lists);
 			submitted = true;
-			const auto ready = producer.Next();
-			DX::ThrowIfFailed(owner.commandQueue->Signal(producer.fence12.get(), ready));
+			const auto ready = ++producerValue;
+			DX::ThrowIfFailed(owner.commandQueue->Signal(producer.get(), ready));
 			slot->readyValue = ready;
 			current = slot;
 			if (slot->frame % 120u == 0u) logger::info("[D01] frame={} final color submitted fence={}", slot->frame, ready);
@@ -205,53 +192,6 @@ namespace DX12Native
 				logger::warn("[NativeComposite] Full Native final color composition unavailable");
 				failureLogged = true;
 			}
-		}
-	}
-
-	bool FullNativeFinalColor::Apply(uint32_t frame, ID3D11UnorderedAccessView* target)
-	{
-		if (!Get(frame) || !target || current->applied ||
-			!globals::state || globals::state->isMapMenuOpen)
-			return false;
-		try {
-			if (!applyShader) {
-				const auto path = Util::PathHelpers::GetShadersPath() / "NativeComposite" / "ApplyFullNative.cs.hlsl";
-				applyShader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(path.c_str(), {}, "cs_5_0")));
-			}
-			if (!applyShader)
-				return false;
-			winrt::com_ptr<ID3D11Resource> resource;
-			target->GetResource(resource.put());
-			const auto texture = resource.try_as<ID3D11Texture2D>();
-			D3D11_TEXTURE2D_DESC desc{};
-			if (!texture)
-				return false;
-			texture->GetDesc(&desc);
-			if (desc.Width < current->width || desc.Height < current->height || desc.ArraySize != 1 || desc.SampleDesc.Count != 1)
-				return false;
-			auto* context = owner.d3d11Context.get();
-			DX::ThrowIfFailed(context->Wait(producer.fence11.get(), current->readyValue));
-			ID3D11ShaderResourceView* srv = current->color->srv;
-			context->CSSetShaderResources(0, 1, &srv);
-			context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
-			globals::state->BindSharedDataCS(context);
-			context->CSSetShader(applyShader.get(), nullptr, 0);
-			current->consumedValue = UINT64_MAX;
-			context->Dispatch((current->width + 7) / 8, (current->height + 7) / 8, 1);
-			current->applied = true;
-			ID3D11ShaderResourceView* nullSrv = nullptr;
-			ID3D11UnorderedAccessView* nullUav = nullptr;
-			context->CSSetShaderResources(0, 1, &nullSrv);
-			context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
-			context->CSSetShader(nullptr, nullptr, 0);
-			const auto consumed = consumer.Next();
-			DX::ThrowIfFailed(context->Signal(consumer.fence11.get(), consumed));
-			current->consumedValue = consumed;
-			context->Flush();
-			return true;
-		} catch (...) {
-			logger::warn("[NativeComposite] Full Native final color application unavailable");
-			return false;
 		}
 	}
 }

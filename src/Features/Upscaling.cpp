@@ -3909,6 +3909,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		DX12Native::lastCompositeShadowResult.store(DX12Native::CompositeShadowResult::NotCaptured, std::memory_order_relaxed);
 	}
 	if (nativeActive && upscaling.loaded && !globals::game::isVR &&
+		!(globals::features::dx12Control.UsesExclusiveMaterials() && globals::state->IsWorldMap3DOpen()) &&
 		(globals::features::dx12Control.UsesExclusiveMaterials() ||
 			globals::features::dx12NativeScene.GetFrameNativeMode() != DX12::SCMNativeMode::Disabled) &&
 		globals::game::graphicsState &&
@@ -3933,16 +3934,9 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 				upscaling.dx12SwapChain.commandQueue.get(), scene, globals::state->frameCount,
 				static_cast<uint32_t>(renderSize.x), static_cast<uint32_t>(renderSize.y),
 				transfer, shadow, !runtimeFSRReads);
-		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
-			const auto engineFrame = globals::game::graphicsState->GetFrameCount();
-			if (engineFrame % 120u == 0u) {
-				const auto opaque = upscaling.nativeComposite.GetFullNativeFinalColor(engineFrame);
-				logger::info("[D01] frame={} pluginFrame={} late color captured={} opaque published={} opaque application submitted={}", engineFrame, globals::state->frameCount, bool(upscaling.nativeCompositeFrame), bool(opaque), opaque && opaque->applied);
-			}
-		}
 	}
 
-	if (globals::features::dx12Control.UsesExclusiveMaterials())
+	if (globals::features::dx12Control.UsesExclusiveMaterials() && !globals::state->IsWorldMap3DOpen())
 		upscaling.PublishNativeFrameParameters(uint32_t(nrRenderSize.x), uint32_t(nrRenderSize.y));
 	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA) {
 		upscaling.PerformUpscaling();

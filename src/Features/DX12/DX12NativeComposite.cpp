@@ -593,13 +593,6 @@ namespace DX12Native
 		return fullNativeFinalColor ? fullNativeFinalColor->Get(frame) : nullptr;
 	}
 
-	bool NativeComposite::ApplyFullNativeOpaque(uint32_t frame, ID3D11UnorderedAccessView* target)
-	{
-		if (!globals::features::dx12Control.WantsMaterialPreparation() || !fullNativeFinalColor)
-			return false;
-		return fullNativeFinalColor->Apply(frame, target);
-	}
-
 	bool NativeComposite::Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value)
 	{
 		if (!frame || !fence || !value)

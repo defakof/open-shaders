@@ -5,7 +5,7 @@ Texture2D<float> Raw : register(t0);
 Texture2D<float> Coverage : register(t1);
 TextureCube<float4> Sky : register(t2);
 Texture2D<float> OpaqueDepth : register(t3);
-Texture2D<float4> Tokens : register(t4);
+Texture2D<float4> OpaqueColor : register(t4);
 RaytracingAccelerationStructure Scene : register(t5);
 #define NATIVE_GEOMETRY_REGISTER t6
 #define NATIVE_RECORD_REGISTER t7
@@ -14,9 +14,6 @@ RaytracingAccelerationStructure Scene : register(t5);
 #define NATIVE_CHARACTER_REFLECTION
 #include "NativeMaterialAlpha.hlsli"
 RaytracingAccelerationStructure CharacterScene : register(t521);
-ByteAddressBuffer RayIdentity : register(t522);
-ByteAddressBuffer TokenTable : register(t523);
-ByteAddressBuffer Radiance : register(t524);
 Texture2D<float> PreviousRaw : register(t525);
 Texture2D<float> PreviousMask : register(t526);
 Texture2D<float4> PreviousResult : register(t527);
@@ -38,8 +35,8 @@ cbuffer Constants : register(b0)
     uint Frame;
     uint InstanceCount;
     uint CharacterEnabled;
-    uint RayPitch;
-    uint TokenCount;
+    uint HasOpaqueColor;
+    uint Padding;
     float EmitterRadius;
     uint HasHistory;
     uint StaticEnabled;
@@ -85,6 +82,42 @@ float4 Fallback(float3 direction)
     // Distinguish environment from static hit and dynamic hit in history.
     return all(isfinite(c))?float4(clamp(c,0,65504),3):0;
 }
+float4 ScreenReflection(RayDesc ray)
+{
+    if (HasOpaqueColor == 0u) return Fallback(ray.Direction);
+    float3 start = ray.Origin + ray.Direction * ray.TMin - PositionAdjust.xyz;
+    float4 clip = mul(Projection, mul(View, float4(start, 1)));
+    float4 delta = mul(Projection, mul(View, float4(ray.Direction, 0)));
+    if (!all(isfinite(clip)) || !all(isfinite(delta)) || clip.w <= 0) return Fallback(ray.Direction);
+    float3 ndc = clip.xyz / clip.w;
+    float3 origin = float3((ndc.xy * float2(0.5, -0.5) + 0.5) * Size, ndc.z);
+    float3 slope = (delta.xyz - delta.w * ndc) * float3(float2(Size) * float2(0.5, -0.5), 1);
+    float major = max(abs(slope.x), abs(slope.y));
+    if (major == 0 || !all(isfinite(origin)) || !all(isfinite(slope))) return Fallback(ray.Direction);
+    slope /= major;
+    float limit = max(Size.x, Size.y);
+    if (delta.w > 0) limit = min(limit, major / delta.w);
+    static const uint MaxScreenSamples = 96;
+    float2 edge = float2(slope.x >= 0 ? Size.x : 0, slope.y >= 0 ? Size.y : 0);
+    if (slope.x != 0) limit = min(limit, (edge.x - origin.x) / slope.x);
+    if (slope.y != 0) limit = min(limit, (edge.y - origin.y) / slope.y);
+    float stride = max(1.0, limit / MaxScreenSamples);
+    [loop] for (uint i = 1; i <= MaxScreenSamples; ++i) {
+        float travel = i * stride;
+        float3 samplePos = origin + slope * travel;
+        if (travel >= limit || any(samplePos.xy < 0) || any(samplePos.xy >= Size) ||
+            samplePos.z <= 0 || samplePos.z >= 1) break;
+        int2 pixel = int2(samplePos.xy);
+        float depth = OpaqueDepth.Load(int3(pixel, 0));
+        if (!(depth > 0 && depth < 1) || slope.z == 0) continue;
+        float hit = (depth - origin.z) / slope.z;
+        if (!(hit > 0 && hit < limit) || any(floor(origin.xy + slope.xy * hit) != pixel)) continue;
+        float4 color = OpaqueColor.Load(int3(pixel, 0));
+        if (color.a == 1 && all(isfinite(color)))
+            return float4(clamp(EncodeRadiance(color.rgb), 0, 65504), 4);
+    }
+    return Fallback(ray.Direction);
+}
 float4 Trace(uint2 receiver,float3 world,float3 incident)
 {
     // Flat world-space water; the normal is oriented toward the receiver side.
@@ -127,7 +160,7 @@ float4 Trace(uint2 receiver,float3 world,float3 incident)
             return dynamicFallback;
         }
     }
-    [branch] if(!staticHit)return Fallback(direction);
+    [branch] if(!staticHit)return ScreenReflection(ray);
     float3 hitPosition=ray.Origin+direction*distance;
     float3 secondary;
     if(ShadeNativeSecondary(query.CommittedInstanceID(),query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics(),
@@ -135,24 +168,7 @@ float4 Trace(uint2 receiver,float3 world,float3 incident)
         hitPosition,direction,distance,EmitterRadius,receiver,0u,Frame,Quality,InstanceCount,CharacterEnabled,
         SecondaryLightCount,SecondarySunDirection,SecondarySunRadiance,SecondaryFoliage,SecondaryMaterialControls,SecondaryProjectionRows,secondary))
         return float4(clamp(EncodeRadiance(secondary),0,65504),1);
-    if(TokenCount==0u)return Fallback(direction);
-    float4 clip=mul(Projection,mul(View,float4(hitPosition-PositionAdjust.xyz,1)));
-    if(!all(isfinite(clip))||abs(clip.w)<1e-5)return Fallback(direction);
-    float2 uv=clip.xy/clip.w*float2(0.5,-0.5)+0.5;
-    float depth=clip.z/clip.w;
-    if(any(uv<0)||any(uv>=1)||depth<=0||depth>=1)return Fallback(direction);
-    uint2 p=Pixel(uv);
-    float observed=OpaqueDepth.Load(int3(p,0));
-    if(!isfinite(observed)||abs(observed-depth)>0.0005)return Fallback(direction);
-    uint token=uint(round(saturate(Tokens.Load(int3(p,0)).b)*65535.0));
-    if(token==0||token>TokenCount)return Fallback(direction);
-    uint2 identity=RayIdentity.Load2(p.y*RayPitch+p.x*8u);
-    uint2 committed=uint2(query.CommittedInstanceID(),query.CommittedPrimitiveIndex());
-    if(any(identity==0xffffffffu)||any(uint2(identity.x,identity.y&0x7fffffffu)!=committed)||
-       any(TokenTable.Load2((token-1u)*8u)!=committed))return Fallback(direction);
-    float4 color=UnpackNativeLobeHalf4(Radiance.Load2((p.y*Size.x+p.x)*8u));
-    if(!all(isfinite(color))||color.a!=float(ContributionDirectDiffuse))return Fallback(direction);
-    return float4(clamp(EncodeRadiance(color.rgb),0,65504),1);
+    return Fallback(direction);
 }
 float4 Accumulate(float4 current,float3 world,float3 lo,float3 hi)
 {

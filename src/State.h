@@ -532,6 +532,8 @@ public:
 	bool flatWorldMapLoaded = false;
 	/** @brief The map menu is open with a flat map mod using FlatMapMarkersSSE. */
 	bool IsFlatWorldMapOpen() const { return isMapMenuOpen && flatWorldMapLoaded; }
+	/** @brief True while the engine renders the three-dimensional map view. */
+	bool IsWorldMap3DOpen() const { return isMapMenuOpen && !flatWorldMapLoaded; }
 	/** @brief Returns true if the cached main-menu or loading-menu state is open. */
 	bool IsMainOrLoadingMenuOpen() const { return isMainMenuOpen || isLoadingMenuOpen; }
 	/** @brief Returns true if main/loading menu is open, with a live fallback query via the UI pointer. */

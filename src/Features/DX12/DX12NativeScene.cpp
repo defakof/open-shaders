@@ -3195,8 +3195,7 @@ json DX12NativeScene::GetStatus() const
 			{ "availableContributions", reconstructed ? reconstructed->available : 0u },
 			{ "winnerCertified", reconstructed && reconstructed->rasterWinnerCertified },
 			{ "completeLightingCoverage", reconstructed && reconstructed->completeLightingCoverage },
-			{ "finalColorPublished", finalColor != nullptr },
-			{ "applicationSubmitted", finalColor && finalColor->applied } };
+			{ "finalColorPublished", finalColor != nullptr } };
 	}
 	status["ownership"] = { { "granted", ownershipGranted.load(std::memory_order_relaxed) },
 		{ "coveredCasterChecks", coveredCasterChecks.load(std::memory_order_relaxed) },
