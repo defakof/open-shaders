@@ -143,6 +143,23 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 		wetness.puddles={finite(weather.PuddleWetness,0.0f,0.0f,1.0f),finite(weather.settings.MaxPuddleWetness,0.0f,0.0f,16.0f),finite(weather.settings.PuddleRadius,1.0f,0.001f,1000.0f),finite(weather.settings.PuddleMaxAngle,0.95f,0.001f,0.9999f)};
 		const auto& sky=globals::features::skylighting;
 		wetness.evidence={finite(weather.settings.PuddleMinWetness,0.85f,0.0f,0.9999f),sky.loaded&&sky.settings.EnableSkylighting?1.0f:0.0f,0.0f,0.0f};
+		// Weather already publishes a latched game-time clock and reciprocal
+		// grid/interval settings. Native compute consumes only this CPU snapshot.
+		const auto& rainSettings = weather.settings;
+		if (rainSettings.EnableRaindropFx && weather.Raining > 0.0f && std::isfinite(weather.Time)) {
+			wetness.impact = {weather.Time, finite(rainSettings.RaindropGridSize,0.25f,0.001f,100.0f),
+				finite(rainSettings.RaindropInterval,1.0f,0.001f,100.0f),
+				finite(rainSettings.RaindropChance,0.0f,0.0f,1.0f)};
+			wetness.ripple = {rainSettings.EnableRipples && std::isfinite(rainSettings.RippleLifetime) &&
+				 rainSettings.RippleLifetime > 0.0f ? finite(rainSettings.RippleStrength,0.0f,0.0f,16.0f) : 0.0f,
+				finite(rainSettings.RippleRadius,1.0f,0.0f,1.0f),
+				finite(rainSettings.RippleBreadth,0.5f,0.001f,1.0f),
+				finite(rainSettings.RippleLifetime,2.0f,0.001f,1000.0f)};
+			const float minimum = finite(rainSettings.SplashesMinRadius,0.3f,0.0f,1.0f);
+			wetness.splash = {finite(rainSettings.SplashesLifetime,10.0f,0.001f,1000.0f),
+				rainSettings.EnableSplashes ? finite(rainSettings.SplashesStrength,0.0f,0.0f,16.0f) : 0.0f,
+				minimum, std::max(minimum,finite(rainSettings.SplashesMaxRadius,0.5f,0.0f,1.0f))};
+		}
 		wetness.shore[0]=finite(weather.settings.MaxShoreWetness,0.0f,0.0f,16.0f);
 		wetness.shore[1]=float(std::max(weather.settings.ShoreRange,1u));
 		// Sample actual containing exterior cells, not a nearest-eye water plane.

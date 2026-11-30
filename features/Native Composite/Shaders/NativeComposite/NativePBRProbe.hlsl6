@@ -74,6 +74,7 @@ cbuffer ProbeCamera : register(b1)
     float4 NativeFresnelControls, NativeFresnelScalars;
     float4 NativeRain, NativePuddles, NativeWetnessEvidence;
     float4 NativeShore, NativeWaterCells[25], NativeSkyTiles[9];
+    float4 NativeImpact, NativeRipple, NativeSplash;
 };
 // A distinct static zenith visibility estimate, not baseline SH equivalence.
 // Unknown alpha candidates or absent coverage cannot certify open sky.
@@ -121,8 +122,71 @@ bool NativeShoreFactors(float3 world,out float shore,out float shoreAlbedo,out b
     shoreAlbedo=submerged?1.0:shore;
     return true;
 }
+// Native compute version of the baseline nine-cell rain impact evaluation.
+// All parameters are immutable CPU inputs; no SharedData or DX11 views.
+float3 NativeRainReorient(float3 detail,float3 baseNormal)
+{
+    float3 a=detail+float3(0,0,1);
+    float3 b=baseNormal*float3(-1,-1,1);
+    return a*dot(a,b)/max(a.z,1e-5)-b;
+}
+float NativeRainFade(float t)
+{
+    float v=1.0-saturate((t-0.5)*2.0);
+    return v*v;
+}
+float NativeRainSmoothDerivative(float x) { return 6.0*x*(1.0-x); }
+float4 NativeEvaluateRainImpacts(float3 world,float flatness)
+{
+    float3 rippleNormal=float3(0,0,1);
+    float splash=0.0;
+    const float uintToFloat=rcp(4294967295.0);
+    float2 gridUV=world.xy*NativeImpact.y;
+    int2 grid=int2(floor(gridUV));
+    gridUV-=float2(grid);
+    [loop] for(int i=-1;i<=1;++i) {
+        [loop] for(int j=-1;j<=1;++j) {
+            int2 cell=grid+int2(i,j);
+            float phase=float(Random::iqint3(cell))*uintToFloat+world.z*0.001;
+            if(NativeSplash.y>0.0) {
+                float clock=NativeImpact.x*NativeImpact.z/NativeSplash.x+phase;
+                float residual=frac(clock);
+                uint step=asuint(int(floor(clock)));
+                uint3 hash=Random::pcg3d(uint3(asuint(cell),step));
+                float3 random=float3(hash)*uintToFloat;
+                if(random.z<NativeImpact.w) {
+                    float2 delta=float2(i,j)+random.xy-gridUV;
+                    float radius=lerp(NativeSplash.z,NativeSplash.w,float(Random::iqint3(hash.yz))*uintToFloat);
+                    if(dot(delta,delta)<radius*radius)
+                        splash=max(splash,NativeRainFade(residual));
+                }
+            }
+            if(NativeRipple.x>0.0 && flatness>0.0) {
+                float clock=NativeImpact.x*NativeImpact.z+phase;
+                float residual=frac(clock);
+                uint step=asuint(int(floor(clock)));
+                uint3 hash=Random::pcg3d(uint3(asuint(cell),step));
+                float3 random=float3(hash)*uintToFloat;
+                float age=residual*NativeRipple.w;
+                if(random.z<NativeImpact.w && age<1.0) {
+                    float2 delta=float2(i,j)+random.xy-gridUV;
+                    float distSq=dot(delta,delta);
+                    float radius=NativeRipple.y*lerp(0.7,1.3,float(Random::iqint3(hash.xy))*uintToFloat);
+                    float band=(sqrt(distSq)-(radius*age-NativeRipple.z))/NativeRipple.z;
+                    if(band>0.0 && band<1.0 && distSq>1e-10) {
+                        float derivative=(band<0.5?NativeRainSmoothDerivative(band*2.0):
+                            -NativeRainSmoothDerivative(2.0-band*2.0))*NativeRipple.x*flatness*(1.0-age*age);
+                        float3 detail=normalize(float3(delta*rsqrt(distSq)*derivative,1.0));
+                        rippleNormal=NativeRainReorient(detail,rippleNormal);
+                    }
+                }
+            }
+        }
+    }
+    return float4(normalize(rippleNormal),splash*NativeSplash.y);
+}
 // CPU weather state and exterior cell height are authoritative inputs.
-// Dynamic skin wetness, ripples and model-attached drops remain independent.
+// Dynamic skin wetness and model-attached drops remain independent.
 void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 world,float viewZ)
 {
     surface.waterFilm=float4(0,0,0,-1);
@@ -142,6 +206,18 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     float puddleWet=NativePuddles.x*angle;
     float shore,shoreAlbedo; bool submerged;
     bool shoreKnown=NativeShoreFactors(world,shore,shoreAlbedo,submerged);
+    float exposure=0.0;
+    const float nearFactor=1.0-smoothstep(0.0,10240.0,viewZ);
+    const float flatness=smoothstep(NativePuddles.w,1.0,angle);
+    const bool impactActive=vertex.z>0.0 && NativeImpact.w>0.0 &&
+        (NativeSplash.y>0.0 || (NativeRipple.x>0.0 && flatness>0.0));
+    const bool needsExposure=nearFactor>0.0 &&
+        (rain>0.0 || shore*NativeShore.x>0.0 || puddleWet>0.0 || impactActive);
+    const bool exposureKnown=!needsExposure || NativeRainExposure(world,exposure);
+    float4 impacts=float4(0,0,1,0);
+    if(impactActive && nearFactor>0.0 && exposureKnown && exposure>0.5)
+        impacts=NativeEvaluateRainImpacts(world,flatness);
+    rain=max(rain,impacts.w);
     float wet=max(rain,shore*NativeShore.x);
     float puddle=wet;
     if(wet>0.0 || puddleWet>0.0) {
@@ -150,9 +226,6 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
         puddle=puddle*((angle/NativePuddles.w)*NativePuddles.y*0.25)+0.5;
         puddle*=lerp(wet,puddleWet,saturate(puddle-0.25));
     }
-    float exposure=0.0;
-    const float nearFactor=1.0-smoothstep(0.0,10240.0,viewZ);
-    const bool exposureKnown=puddle<=0.0 || nearFactor<=0.0 || NativeRainExposure(world,exposure);
     puddle*=exposureKnown?exposure*nearFactor:0.0;
     if(!isfinite(puddle)) return;
     float albedoWet=max(puddle,shoreAlbedo*NativeShore.x);
@@ -170,7 +243,6 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     // unless both contributing domains are known.
     if(!exposureKnown) return;
     if(puddle<=0.0) { if(shoreKnown) surface.waterFilm=0.0; return; }
-    float flatness=smoothstep(NativePuddles.w,1.0,angle);
     float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
     // Contact comes directly from the native mesh or terrain march that
     // displaced the material UV, independently of the height-shadow setting.
@@ -181,8 +253,15 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     float coverage=smoothstep(0.02,0.1,standingWater);
     float3 film=lerp(normal,vertex,saturate(puddle)*flatness);
     film=lerp(film,float3(0,0,1),coverage);
-    if(dot(film,film)>1e-8 && all(isfinite(film)))
-        surface.waterFilm=float4(normalize(film),max(saturate(1.0-puddle),0.05));
+    if(dot(film,film)>1e-8 && all(isfinite(film))) {
+        film=normalize(film);
+        if(flatness>0.0 && all(isfinite(impacts.xyz))) {
+            float3 detail=normalize(lerp(float3(0,0,1),impacts.xyz,lerp(puddleFlatness,1.0,0.5)));
+            float3 rippled=NativeRainReorient(detail,film);
+            if(all(isfinite(rippled)) && dot(rippled,rippled)>1e-8) film=normalize(rippled);
+        }
+        surface.waterFilm=float4(film,max(saturate(1.0-puddle),0.05));
+    }
 }
 RWByteAddressBuffer ProbeCounts : register(u1);
 RWByteAddressBuffer ScreenOutput : register(u2);

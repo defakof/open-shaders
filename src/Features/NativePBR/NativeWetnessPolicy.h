@@ -12,7 +12,14 @@ namespace NativePBR
         std::array<std::array<float,4>,25> waterCells{};
         // Complete prepared static tile XY bounds. Zero extent is unavailable.
         std::array<std::array<float,4>,9> skyTiles{};
+        // Immutable animation inputs, sampled from CPU weather only.
+        // Time, grid reciprocal, interval reciprocal, precipitation probability.
+        std::array<float,4> impact{};
+        // Ripple strength, radius, breadth, lifetime reciprocal.
+        std::array<float,4> ripple{};
+        // Splash lifetime, strength, minimum/maximum radius.
+        std::array<float,4> splash{};
         bool Enabled() const { return rain[0]>0.5f; }
     };
-    static_assert(sizeof(WetnessPolicy)==608);
+    static_assert(sizeof(WetnessPolicy)==656);
 }
