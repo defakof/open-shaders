@@ -5,7 +5,6 @@
 #include "GraphicsBackend.h"
 #include "VideoMemoryBudget.h"
 #include "GraphicsInterop.h"
-#include "DX12NativeWorldFrame.h"
 #include "Features/NativeCubemaps/NativeWaterSSR.h"
 #include <array>
 #include <memory>
@@ -69,7 +68,6 @@ namespace DX12Native
             std::shared_ptr<const FullNativeFinalColorFrame> opaque;
             std::shared_ptr<const RasterFrame> raster;
             std::unique_ptr<WrappedResource> sky;
-            std::shared_ptr<const NativeWorldFrame> world;
             std::shared_ptr<const DirectLightingFrame> waterLights;
             std::shared_ptr<const NativeCubemaps::WaterSSR::ReflectionFrame> waterReflection;
             std::shared_ptr<const EnvironmentFrame> waterEnvironment;

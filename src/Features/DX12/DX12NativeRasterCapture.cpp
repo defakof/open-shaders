@@ -24,7 +24,7 @@ namespace DX12Native
 	}
 
 	void RasterCapture::Capture(const GraphicsBackend& a_backend, ID3D11ShaderResourceView* a_depth, const globals::FrameBuffer* a_camera, uint32_t a_frame,
-		ID3D11Texture2D* motion, MaterialFrameContract::PixelJitter jitter)
+		ID3D11Texture2D* motion, MaterialFrameContract::PixelJitter jitter, bool reverseZ)
 	{
 		CS_GPU_PASS("DX12NativeScene::CaptureOpaqueRaster");
 		current.reset();
@@ -169,6 +169,7 @@ namespace DX12Native
 			backend.d3d11Context->Flush();
 			DX::ThrowIfFailed(backend.commandQueue->Wait(producer.fence12.get(), ready));
 			slot->cameraValid = a_camera != nullptr;
+			slot->reverseZ = reverseZ;
 			if (a_camera)
 				slot->camera = *a_camera;
 			slot->readyFence = producer.fence12;

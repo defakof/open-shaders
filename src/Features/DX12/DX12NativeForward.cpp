@@ -176,7 +176,6 @@ namespace DX12Native
             if (slot && GpuFenceRetired(slot->fence.fence12.get(), slot->lastUse)) {
                 slot->opaque.reset();
                 slot->raster.reset();
-                slot->world.reset();
                 slot->waterLights.reset();
                 slot->waterReflection.reset();
                 slot->waterEnvironment.reset();
@@ -248,13 +247,9 @@ namespace DX12Native
         }
         active->opaque = std::move(opaque);
         active->raster = active->opaque->input->material->raster;
-        const auto world = globals::features::dx12NativeScene.GetWorldFrame(active->engineFrame, active->pluginFrame);
-        if (!world) {
-            active->failed = true;
-            return;
-        }
-        active->reverseDepth = world->reverseZ;
-        active->world = world;
+        // Opaque color owns the exact depth/camera snapshot that produced it.
+        // Never require a second, independently published world-camera lease.
+        active->reverseDepth = active->raster->reverseZ;
         auto direct=globals::features::dx12NativeScene.GetFullNativeDirect(active->engineFrame);
         if(direct && direct->frame==active->engineFrame && direct->lights && direct->readyFence &&
             MaterialFrameContract::ValidProducerSignal(direct->readyValue,direct->readyFence->GetCompletedValue()) &&
@@ -439,6 +434,12 @@ namespace DX12Native
                 return;
             }
             if (type == Type::Water) {
+                // Only water's spatial reconstruction needs camera matrices.
+                // Keep missing water coverage explicit; do not reject opaque or affine color.
+                if (!active->raster || !active->raster->cameraValid) {
+                    BoundaryAt(BoundaryKind::Water);
+                    return;
+                }
                 const uint32_t descriptor=state->modifiedPixelDescriptor;
                 const uint32_t technique=(descriptor>>11u)&0xfu;
                 if(technique>11u || technique==10u || views[kWaterIdentitySlot] ||
@@ -672,7 +673,7 @@ namespace DX12Native
                 {slot.waterLights?slot.waterLights->lightCount:0u,
                     slot.waterReflection?uint32_t(slot.waterReflection->encoding)+1u:0u,
                     slot.waterCube?uint32_t(slot.waterEnvironment->stamp.encoding)+1u:0u,0u},
-                slot.world->camera.CameraViewProjInverse,slot.world->camera.CameraPosAdjust,
+                slot.raster->camera.CameraViewProjInverse,slot.raster->camera.CameraPosAdjust,
                 slot.waterLights?slot.waterLights->directional.direction:float4{},
                 slot.waterLights?slot.waterLights->directional.radiance:float4{}};
             cmd->SetComputeRootDescriptorTable(0, gpu);
@@ -744,14 +745,13 @@ namespace DX12Native
             if(!slot->hasWater) slot->waterPrefix=nullptr;
             // A missing independent contribution must not invalidate native opaque color.
             // Keep the missing coverage explicit; never substitute engine scene color.
-            if (!slot->sealed || !slot->opaque || !slot->raster || !slot->world) {
+            if (!slot->sealed || !slot->opaque || !slot->raster) {
                 if (slot->pluginFrame % 120u == 0u)
-                    logger::info("[NativeForward] frame={} rejected: sealed={} opaque={} raster={} world={}",
-                        slot->pluginFrame, slot->sealed, bool(slot->opaque), bool(slot->raster), bool(slot->world));
+                    logger::info("[NativeForward] frame={} rejected: sealed={} opaque={} raster={}",
+                        slot->pluginFrame, slot->sealed, bool(slot->opaque), bool(slot->raster));
                 // No native commands reference the opaque chain in this case.
                 slot->opaque.reset();
                 slot->raster.reset();
-                slot->world.reset();
                 slot->waterLights.reset();
                 return {};
             }

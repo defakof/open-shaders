@@ -825,7 +825,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 		if (!raster.Get(frame)) {
 			auto* renderer = globals::game::renderer;
 			auto* motion = renderer ? Util::AsReal(renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR].texture) : nullptr;
-			raster.Capture(*backend, Util::GetCurrentSceneDepthSRV(false), &world->camera, frame, motion, world->jitter);
+			raster.Capture(*backend, Util::GetCurrentSceneDepthSRV(false), &world->camera, frame, motion, world->jitter, world->reverseZ);
 		}
 		if (!GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(), backend->d3d11Device.get())) return;
 		globals::features::nativePBR.Dispatch(*backend, raster.Get(frame), scene, frame, uint32_t(viewport.x), uint32_t(viewport.y), opaqueReady, FullNativeFrameQuality(frame), rawInputCapture.GetForFrame(frame), acquisition, &acceleration);
@@ -874,9 +874,10 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 	const auto frame = globals::game::graphicsState->GetFrameCount();
 	if (!backend)
 		return;
-	const auto world = GetWorldFrame(frame, globals::state->frameCount);
+	// The material already owns its current raster camera. Optional environment
+	// publication must not gate native reconstruction and final color.
 	const auto material = GetFullNativeMaterial(frame);
-	if (!world || !material || !material->scope)
+	if (!material || !material->scope)
 		return;
 	if (!globals::features::dx12Control.UsesLegacyReflectionCapture() &&
 		globals::features::nativeCubemaps.loaded && globals::features::nativeIBL.loaded) {

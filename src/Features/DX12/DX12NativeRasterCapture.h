@@ -19,7 +19,7 @@ namespace DX12Native
 		bool motionValid = false;
 		uint64_t motionBytes = 0;
 		globals::FrameBuffer camera{};
-		bool cameraValid = false;
+		bool cameraValid = false, reverseZ = false;
 		winrt::com_ptr<ID3D12Fence> readyFence;
 		uint64_t readyValue = 0, allocationBytes = 0;
 		uint32_t frame = 0, width = 0, height = 0;
@@ -32,7 +32,7 @@ namespace DX12Native
 		~RasterCapture();
 		/** @brief Captures one coherent frame; callers retain returned frames until GPU consumption completes. */
 		void Capture(const GraphicsBackend& a_backend, ID3D11ShaderResourceView* a_depth, const globals::FrameBuffer* a_camera, uint32_t a_frame,
-			ID3D11Texture2D* motion = nullptr, MaterialFrameContract::PixelJitter jitter = {});
+			ID3D11Texture2D* motion = nullptr, MaterialFrameContract::PixelJitter jitter = {}, bool reverseZ = false);
 		/** @brief Borrows a matching snapshot, whose ready fence must be waited on by the consumer queue. */
 		std::shared_ptr<const RasterFrame> Get(uint32_t a_frame) const;
 		/** @brief Invalidates publication while retaining slots for GPU retirement. */
