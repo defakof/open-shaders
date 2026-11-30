@@ -13,6 +13,20 @@ namespace NativeCubemaps
     class WaterSSR
     {
     public:
+        // Immutable, same-frame reflection signal (RGB in encoding, alpha source tag).
+        // The aliasing shared_ptr leases the underlying slot. Consumers must keep
+        // it alive until their GPU work retires and wait on readyFence before
+        // transitioning color, using the producer queue to serialize transitions.
+        struct ReflectionFrame
+        {
+            winrt::com_ptr<ID3D12Resource> color;
+            winrt::com_ptr<ID3D12Fence> readyFence;
+            winrt::com_ptr<ID3D12CommandQueue> queue;
+            uint64_t readyValue=0;
+            uint32_t engineFrame=0,pluginFrame=0,width=0,height=0;
+            DX12Native::EnvironmentEncoding encoding{};
+        };
+        std::shared_ptr<const ReflectionFrame> GetReflection(uint32_t engineFrame,uint32_t pluginFrame) const;
         ~WaterSSR();
         void Poll();
         void Draw(const GraphicsBackend&, const DX12Native::NativeWorldFrame&, std::shared_ptr<const DX12Native::EnvironmentFrame>,

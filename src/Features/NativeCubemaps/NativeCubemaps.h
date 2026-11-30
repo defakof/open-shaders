@@ -62,6 +62,10 @@ namespace NativeCubemaps
         void EndForward();
         void BeginWaterSSR();
         void EndWaterSSR();
+        std::shared_ptr<const WaterSSR::ReflectionFrame> GetWaterReflection(uint32_t engineFrame,uint32_t pluginFrame) const
+        {
+            return waterSSR ? waterSSR->GetReflection(engineFrame,pluginFrame) : nullptr;
+        }
         void OnRuntimeDisabled() override { InvalidateGeneration(); Release(); }
         void ClearShaderCache() override { InvalidateGeneration(); Release(); }
         DX12Native::EnvironmentStamp Prepare(uint32_t scope,uint32_t frame,bool& changed);
