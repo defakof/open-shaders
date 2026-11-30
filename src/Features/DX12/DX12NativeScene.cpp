@@ -32,7 +32,6 @@
 #include "../LightLimitFix/Common.h"
 #include "../LightLimitFix/RadiusMath.h"
 #include "../Upscaling.h"
-#include "../Upscaling/WorldCameraLookup.h"
 #include "../ReverseZ.h"
 #include "DX12Control.h"
 #include "DX12Resources.h"
@@ -726,29 +725,27 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 	const auto engine = globals::game::graphicsState->GetFrameCount();
 	const auto plugin = state->frameCount;
 	if (GetWorldFrame(engine, plugin)) return;
-	const auto world = UpscalingCamera::GetWorldCameraFrame();
 	const auto* identity = RE::Main::WorldRootCamera();
-	// The camera table identifies the engine's world root independently of the
-	// most recently uploaded buffer. Check the actual upload against it.
-	const auto sameMatrix = [](const Matrix& a, const Matrix& b) {
+	// The in-world upload is the actual GPU constant buffer after feature fixups.
+	// Do not compare it with a separately timed engine camera-table entry: the
+	// two can differ legitimately, especially in their previous-frame matrices.
+	const auto finiteMatrix = [](const Matrix& m) {
 		for (uint32_t row = 0; row < 4; ++row)
-			for (uint32_t col = 0; col < 4; ++col) {
-				const float x = a.m[row][col], y = b.m[row][col];
-				if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x-y) > 0.00001f * std::max(1.0f, std::abs(y)))
-					return false;
-			}
+			for (uint32_t col = 0; col < 4; ++col)
+				if (!std::isfinite(m.m[row][col])) return false;
 		return true;
 	};
-	if (!world || !identity || !std::isfinite(camera.CameraPosAdjust.x) || !std::isfinite(camera.CameraPosAdjust.y) ||
-		!std::isfinite(camera.CameraPosAdjust.z) || !std::isfinite(world->origin.x) || !std::isfinite(world->origin.y) ||
-		!std::isfinite(world->origin.z) || !sameMatrix(camera.CameraViewProjUnjittered.Transpose(), world->viewProjection) ||
-		!sameMatrix(camera.CameraPreviousViewProjUnjittered.Transpose(), world->previousViewProjection) ||
-		std::abs(camera.CameraPosAdjust.x-world->origin.x) > 0.001f ||
-		std::abs(camera.CameraPosAdjust.y-world->origin.y) > 0.001f ||
-		std::abs(camera.CameraPosAdjust.z-world->origin.z) > 0.001f) {
+	if (!identity || !finiteMatrix(camera.CameraViewProj) || !finiteMatrix(camera.CameraViewProjInverse) ||
+		!std::isfinite(camera.CameraPosAdjust.x) || !std::isfinite(camera.CameraPosAdjust.y) ||
+		!std::isfinite(camera.CameraPosAdjust.z)) {
 		++rejectedWorldCameraUploads;
 		return;
 	}
+	// Invalid historical data resets temporal consumers, never current color.
+	const bool historyFinite = finiteMatrix(camera.CameraPreviousViewProjUnjittered) &&
+		std::isfinite(camera.CameraPreviousPosAdjust.x) &&
+		std::isfinite(camera.CameraPreviousPosAdjust.y) &&
+		std::isfinite(camera.CameraPreviousPosAdjust.z);
 	const auto& upscaling = globals::features::upscaling;
 	const auto size = upscaling.GetNativeRenderSize(plugin, {});
 	if (!std::isfinite(size.x) || !std::isfinite(size.y) || size.x < 1 || size.y < 1 ||
@@ -758,6 +755,10 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 	if (!jitter.valid) return;
 	auto frame = std::make_shared<NativeWorldFrame>();
 	frame->camera = camera;
+	if (!historyFinite) {
+		frame->camera.CameraPreviousViewProjUnjittered = camera.CameraViewProjUnjittered;
+		frame->camera.CameraPreviousPosAdjust = camera.CameraPosAdjust;
+	}
 	frame->engineFrame = engine; frame->pluginFrame = plugin;
 	frame->cameraIdentity = reinterpret_cast<uintptr_t>(identity);
 	frame->width = uint32_t(size.x); frame->height = uint32_t(size.y);
@@ -769,7 +770,7 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 	if (!std::isfinite(frame->cameraNear) || !std::isfinite(frame->cameraFar) || !std::isfinite(frame->cameraFov) ||
 		frame->cameraNear <= 0 || frame->cameraFar <= frame->cameraNear || frame->cameraFov <= 0) return;
 	const auto previous = worldFrame.load(std::memory_order_acquire);
-	const bool consecutive = previous && previous->engineFrame + 1u == engine && previous->pluginFrame + 1u == plugin &&
+	const bool consecutive = historyFinite && previous && previous->engineFrame + 1u == engine && previous->pluginFrame + 1u == plugin &&
 		previous->cameraIdentity == frame->cameraIdentity && previous->width == frame->width && previous->height == frame->height &&
 		previous->displayWidth == frame->displayWidth && previous->displayHeight == frame->displayHeight &&
 		previous->reverseZ == frame->reverseZ && previous->cameraNear == frame->cameraNear &&
