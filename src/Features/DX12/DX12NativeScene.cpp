@@ -2508,10 +2508,20 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		const auto world = globals::state ? GetWorldFrame(draws.stamp.frame, globals::state->frameCount) : nullptr;
 		// Worker 05 still receives the same value rows; the retired frame
 		// slot reuses each unchanged immutable source without copying strings.
-		std::vector<uint64_t> historyIdentities;
-		historyIdentities.reserve(draws.geometryBindings.size());
-		for (const auto* binding : draws.geometryBindings)
-			historyIdentities.push_back(binding ? binding->historyIdentity : 0u);
+		std::vector<uint32_t> historyIdentities(draws.drawRecords.size(),0u);
+		{
+			ZoneScopedN("NativeTemporal::PublishDrawIdentities");
+			for (size_t i=0; i<draws.drawRecords.size(); ++i) {
+				const auto& draw=draws.drawRecords[i];
+				if (!draw.geometryOrdinal || draw.geometryOrdinal>draws.geometryBindings.size() ||
+					!draw.indexed || draw.instanceCount!=1u || draw.firstInstance || draw.reserved ||
+					!draw.primitiveCount || !draw.indexCount) continue;
+				auto* binding=draws.geometryBindings[draw.geometryOrdinal-1u];
+				if (!binding) continue;
+				historyIdentities[i]=acceleration.HistoryDrawIdentity(*binding, {draw.primitiveCount,draw.primitiveBase,
+					draw.indexCount,draw.startIndex,draw.indexBufferByteOffset,draw.indexElementBytes,uint32_t(draw.baseVertex),draw.vertexDescriptor});
+			}
+		}
 		rawInputCapture.Publish(*backend, Util::AsReal(targets[MASKS2].texture), inputs, draws.stamp, draws.drawRecords, historyIdentities, draws.materialSources, draws.drawSourceViews, draws.draws,
 			world ? world->width : 0u, world ? world->height : 0u,
 			draws.allWritersKnown && draws.knownWriters != 0 && world != nullptr,

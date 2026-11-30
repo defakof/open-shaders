@@ -1,5 +1,6 @@
 #include "DX12FullNativeReconstruction.h"
 #include "DX12NativeDiagnosticGates.h"
+#include <algorithm>
 #include <unordered_map>
 #include "DX12Control.h"
 #include "Globals.h"
@@ -15,54 +16,24 @@ namespace DX12Native
 	using Eval = NativeMaterialEvaluation;
 	using namespace MaterialFrameContract;
 
-	// Only immutable shape identity plus unchanged geometry can map instance
-	// ordinals across independently published acceleration generations.
-	// Header 1 = same immutable scene, 0 = explicit remap, UINT32_MAX = absent.
-	// Canonical classes compare the full original indexed draw range, not
-	// draw ordinals. Only lifetime-owned static topology tokens are admitted.
-	using HistoryDrawKey = std::array<uint64_t, 9>;
-	struct HistoryDrawHash {
-		size_t operator()(const HistoryDrawKey& key) const noexcept
-		{
-			size_t result=0;
-			for(auto value:key) result ^= std::hash<uint64_t>{}(value)+size_t(0x9e3779b9u)+(result<<6u)+(result>>2u);
-			return result;
-		}
-	};
+	// Direct comparison of lifetime-owned draw-range tokens; no per-frame
+	// hash table or cross-frame recipe/topology matching in reconstruction.
 	static std::vector<uint32_t> BuildHistoryDrawRemap(const NativePBR::RawInputFrame* now, const NativePBR::RawInputFrame* old)
 	{
-		if(!now || !old || !now->evidence || !old->evidence || !now->evidence->winnerCertified || !old->evidence->winnerCertified)
+		if (!now || !old || !now->evidence || !old->evidence || !now->evidence->winnerCertified || !old->evidence->winnerCertified)
 			return {0u,0u};
 		ZoneScopedN("NativeTemporal::DrawRemap");
-		const auto nc=uint32_t(now->drawRecords.size()), oc=uint32_t(old->drawRecords.size());
-		if(uint64_t(nc)+oc+2u>UINT32_MAX/4u) return {0u,0u};
-		std::vector<uint32_t> result(size_t(nc)+oc+2u,0u);
-		result[0]=nc; result[1]=oc;
-		std::unordered_map<HistoryDrawKey,uint32_t,HistoryDrawHash> classes;
-		classes.reserve(oc);
-		const auto key=[](const NativePBR::RawInputFrame& frame,const NativePBR::RasterDrawRecord& draw) -> std::optional<HistoryDrawKey> {
-			if(!draw.geometryOrdinal || draw.geometryOrdinal>frame.historyGeometryIdentities.size() ||
-				!draw.indexed || draw.instanceCount!=1u || draw.firstInstance || draw.reserved ||
-				!draw.primitiveCount || !draw.indexCount) return {};
-			const auto identity=frame.historyGeometryIdentities[draw.geometryOrdinal-1u];
-			if(!identity) return {};
-			return HistoryDrawKey{identity, draw.primitiveCount,draw.primitiveBase,draw.indexCount,
-				draw.startIndex,draw.indexBufferByteOffset,draw.indexElementBytes,uint32_t(draw.baseVertex),draw.vertexDescriptor};
-		};
-		for(uint32_t i=0;i<oc;++i) {
-			if(auto k=key(*old,old->drawRecords[i])) {
-				const auto [it,inserted]=classes.try_emplace(*k,i+1u);
-				result[size_t(nc)+2u+i]=it->second;
-			}
-		}
-		for(uint32_t i=0;i<nc;++i) {
-			if(auto k=key(*now,now->drawRecords[i])) {
-				if(auto it=classes.find(*k);it!=classes.end()) result[2u+i]=it->second;
-			}
-		}
+		const auto nc=now->historyDrawIdentities.size(), oc=old->historyDrawIdentities.size();
+		if (nc!=now->drawRecords.size() || oc!=old->drawRecords.size() ||
+			uint64_t(nc)+oc+2u>UINT32_MAX/4u) return {0u,0u};
+		std::vector<uint32_t> result(nc+oc+2u);
+		result[0]=uint32_t(nc); result[1]=uint32_t(oc);
+		std::copy(now->historyDrawIdentities.begin(),now->historyDrawIdentities.end(),result.begin()+2u);
+		std::copy(old->historyDrawIdentities.begin(),old->historyDrawIdentities.end(),result.begin()+2u+nc);
 		return result;
 	}
 
+	// Header 1 = same immutable geometry order, 0 = explicit remap, UINT32_MAX = absent.
 	static std::vector<uint32_t> BuildHistoryGeometryRemap(const TopLevel* now, const TopLevel* old)
 	{
 		if (!now || !old || !now->inputs || !old->inputs) return { UINT32_MAX };

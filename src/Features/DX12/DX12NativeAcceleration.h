@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace NativePBR { struct MaterialCatalogSnapshot; }
@@ -154,6 +155,8 @@ namespace DX12Native
 			uintptr_t property = 0, material = 0;
 			DX12::CasterSource historyTopology{};
 			uint64_t historyIdentity = 0;
+			// Exact ranges belong to the live topology, not the frame draw ordinal.
+			std::vector<std::pair<std::array<uint32_t,8>,uint32_t>> historyDrawRanges;
 			SceneMaterialObservation sceneObservation;
 			DX12::PreparedMaterialSource scalars;
 			std::shared_ptr<const NativePBR::TextureSetSnapshot> textures;
@@ -213,12 +216,26 @@ namespace DX12Native
 			if (!source.Valid()) {
 				binding.historyTopology = {};
 				binding.historyIdentity = 0;
+				binding.historyDrawRanges.clear();
 				return;
 			}
 			if (!binding.historyIdentity || binding.historyTopology != source) {
 				binding.historyTopology = source;
 				binding.historyIdentity = ++nextHistoryIdentity;
+				binding.historyDrawRanges.clear();
 			}
+		}
+		// Intern exact draw ranges once per geometry/topology lifetime. Tokens are
+		// never recycled while earlier immutable frames may reference them.
+		uint32_t HistoryDrawIdentity(GeometryMaterialBinding& binding, const std::array<uint32_t,8>& range)
+		{
+			if (!binding.historyIdentity) return 0u;
+			for (const auto& [key, id] : binding.historyDrawRanges)
+				if (key == range) return id;
+			if (nextHistoryDrawIdentity == UINT32_MAX) return 0u; // Never wrap into an existing identity.
+			const auto id = ++nextHistoryDrawIdentity;
+			binding.historyDrawRanges.emplace_back(range, id);
+			return id;
 		}
 		// Missing-data requests originate from a published scene binding. The
 		// live snapshot already belongs to this geometry; only retain a reference.
@@ -246,6 +263,7 @@ namespace DX12Native
 	private:
 		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
 		uint64_t materialRetirementRevision=0, nextHistoryIdentity=0, sceneObservationRevision=0;
+		uint32_t nextHistoryDrawIdentity=0;
 		struct State;
 		void RequestImpl(std::shared_ptr<const DX12::Grid> a_grid, bool staged);
 		static void TrySchedule(const std::shared_ptr<State>& a_state);
