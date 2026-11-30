@@ -703,8 +703,8 @@ namespace DX12Native
 						const CD3DX12_TEXTURE_COPY_LOCATION source(snow->records.get(),0u),target(recordResource,0u);
 						const D3D12_BOX constantsBox{1u,snow->row,0u,7u,snow->row+1u,1u};
 						commands->CopyTextureRegion(&target,1u,i,0u,&source,&constantsBox);
-						std::swap(sourceBarrier.Transition.StateBefore,sourceBarrier.Transition.StateAfter);
-						commands->ResourceBarrier(1,&sourceBarrier);
+						const auto sourceRestore=CD3DX12_RESOURCE_BARRIER::Transition(snow->records.get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+						commands->ResourceBarrier(1,&sourceRestore);
 						D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 						footprint.Offset=uint64_t(i)*D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 						footprint.Footprint={DXGI_FORMAT_R32G32B32A32_UINT,kProjectedRecordColumns,1u,1u,D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
@@ -713,8 +713,8 @@ namespace DX12Native
 						commands->CopyTextureRegion(&target,0u,i,0u,&patch,&metadataBox);
 						commands->CopyTextureRegion(&target,7u,i,0u,&patch,&texturesBox);
 					}
-					std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
-					commands->ResourceBarrier(1,&barrier);
+					const auto recordRestore=CD3DX12_RESOURCE_BARRIER::Transition(recordResource,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
+					commands->ResourceBarrier(1,&recordRestore);
 				}
 				// Acquire complete native coverage once. The new storage is
 				// separate from the recycled projection frame texture.
