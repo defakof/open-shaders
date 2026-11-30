@@ -35,24 +35,25 @@ void NativeIBL::Producer::Dispatch(const GraphicsBackend& backend,
 	if (!loaded || !globals::features::dx12Control.WantsMaterialPreparation() ||
 		!material || material->scope != stamp.scope || material->frame != stamp.engineFrame)
 		return;
-	// Consume Worker 07\'s immutable, completed prior-frame generation only.
-	const bool usable = environment && environment->base && environment->base->IsReadyFor(stamp) &&
+	// Completed native cubemaps are optional independent radiance inputs.
+	// Missing or stale generations must not suppress DALC or native ray hits.
+	const bool usable = environment &&
 		NativeCubemaps::Policy::CompletedGenerationFresh(environment->stamp.SameEnvironment(stamp),
 			environment->stamp.engineFrame,stamp.engineFrame) && environment->producerFence &&
 		environment->producerValue && environment->producerFence->GetCompletedValue()!=UINT64_MAX &&
 		environment->producerFence->GetCompletedValue()>=environment->producerValue;
-	waitingForEnvironment = !usable;
-	if (!usable) {
-		// No fabricated publication: the direct/material producers remain independent.
-		if (lighting) lighting->Poll(stamp.engineFrame);
-		return;
-	}
+	waitingForEnvironment = !usable || !environment->base || !environment->base->IsReadyFor(stamp);
+	if (!usable)
+		environment.reset();
 	if (!lighting)
 		lighting = std::make_unique<NativeIndirectLighting>();
 	const auto color = globals::features::linearLighting.GetCommonBufferData();
 	const auto resolved = IBLInput::ResolveSettings(settings);
 	const auto utility = globals::features::csUtility.GetCommonBufferData();
 	NativeAmbientParameters ambient;
+	// Encode the current CPU environment context in the reserved constant word.
+	// No synthetic cubemap frame is manufactured when resources are missing.
+	ambient.pad0 = (uint32_t(stamp.encoding) << 1u) | uint32_t(stamp.interior);
 	ambient.dalcValid = globals::state->GetAmbientSH(stamp.engineFrame, stamp.pluginFrame, ambient.dalc);
 	ambient.environmentSaturation = resolved.EnvIBLSaturation;
 	ambient.skySaturation = resolved.SkyIBLSaturation;
@@ -84,12 +85,12 @@ json NativeIBL::Producer::GetDiagnostics()
 	const auto publication = Get(frame);
 	return { { "indirectPublished", bool(publication) },
 		{ "waitingForEnvironment", waitingForEnvironment },
-		{ "basePublished", publication && publication->environment && bool(publication->environment->base) },
+		{ "basePublished", publication && bool(publication->baseSH) },
 		{ "reflectionPublished", publication && publication->environment && bool(publication->environment->reflection) },
 		{ "baseSH", publication && bool(publication->baseSH) },
 		{ "skySH", publication && bool(publication->skySH) },
 		{ "environmentContentRevision", publication ? publication->environmentContentRevision : 0u },
-        { "skyPublished", publication && bool(publication->environment->sky) },
+        { "skyPublished", publication && publication->environment && bool(publication->skySH) },
 		{ "availableContributions", publication ? publication->available : 0u },
 		{ "environmentRevision", publication && publication->environment ? publication->environment->revision : 0u },
 		{ "skyVisibilityTraced", publication && publication->skyVisibilityTraced },
