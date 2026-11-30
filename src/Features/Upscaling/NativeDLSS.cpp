@@ -24,14 +24,18 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 {
 	const bool resumed = !active;
 	active = false;
+	if (!globals::features::dx12Control.IsActive())
+		return false;
+	if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+		const auto& device = globals::features::upscaling.dx12SwapChain.d3d12Device;
+		if (!device || FAILED(device->GetDeviceRemovedReason()))
+			return false;
+	}
 	if (resetPending) {
 		ServiceReset();
 		if (resetPending)
 			return false;
 	}
-	if (!globals::features::dx12Control.IsActive())
-		return false;
-
 	auto& upscaling = globals::features::upscaling;
 	auto* state = globals::state;
 	const auto composite = upscaling.nativeCompositeFrame;
@@ -204,6 +208,8 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		transition(true);
 		streamline.pendingHistoryReset |= resumed || (prepared && prepared->frame == state->frameCount && prepared->resetHistory);
 		const bool evaluated = streamline.EvaluateDLSSDX12(commandList, inputs[0], output, inputs[1], inputs[2], inputs[3], inputs[4], a_extentIn, a_extentOut);
+		if (!evaluated && globals::features::dx12Control.RequiresNativeUpscaler())
+			return abandon("the DX12 DLSS evaluate failed before submission");
 		transition(false);
 		if (evaluated && sharpen) {
 			auto& rcas = *rcasResources;
@@ -304,6 +310,12 @@ void NativeDLSS::ServiceReset()
 		context.rcas.reset();
 		context.rain.reset();
 		context.refraction.reset();
+		if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+			// A failed, unsubmitted list must not be reset while still recording.
+			context.commandList = nullptr;
+			context.allocator = nullptr;
+			context.fenceValue = 0;
+		}
 	}
 	sharedDescs = {};
 	sharedBytes = 0;
@@ -515,6 +527,13 @@ bool NativeDLSS::SubmittedComplete() const
 
 void NativeDLSS::Latch(std::string a_reason)
 {
+	if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+		if (!resetPending)
+			logger::warn("[Upscaling] Native DLSS generation failed; retiring for DX12 retry: {}", a_reason);
+		active = false;
+		resetPending = true;
+		return;
+	}
 	if (!failure.empty())
 		return;
 	failure = std::move(a_reason);

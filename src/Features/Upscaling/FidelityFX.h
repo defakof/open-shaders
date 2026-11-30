@@ -217,6 +217,10 @@ private:
 	bool runtimeUpgradeFailureLatched = false;
 	// A provider fault can leave DX12 state unsafe, so resource recreation must not re-arm it.
 	bool runtimeUpscalerQuarantined = false;
+	// Full Native retires a failed generation and re-arms the selected provider.
+	bool runtimeNativeRecoveryPending = false;
+	// Only an actual failed provider teardown prevents unsafe re-entry.
+	bool runtimeNativeRecoveryTeardownFailed = false;
 	uint32_t runtimeFallbackResetDispatchesRemaining = 0;
 	bool runtimeUpscalerLastFramePathValid = false;
 	uint32_t runtimeUpscalerLastFrameIndex = 0;
@@ -243,6 +247,7 @@ private:
 	// failure flag immediately (so no eye attempts it again this frame) and marks it
 	// quarantined so a later ResetRuntimeUpscalerTracking(true) cannot re-arm it.
 	void QuarantineRuntimeUpscalerForSession(const char* a_reason);
+	bool ServiceNativeRuntimeRecovery();
 	RuntimeUpscalerFramePath GetRuntimeUpscalerProviderFramePath(uint32_t a_requestedVersion) const;
 	void RecordRuntimeUpscalerFramePath(RuntimeUpscalerFramePath a_path);
 	bool EnsureRuntimeCommandContexts();

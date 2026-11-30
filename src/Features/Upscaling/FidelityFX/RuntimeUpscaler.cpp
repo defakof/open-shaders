@@ -400,6 +400,11 @@ void FidelityFX::ResetRuntimeUpscalerTracking(bool a_invalidateProviderCache)
 
 void FidelityFX::LatchRuntimeUpscalerFailure()
 {
+	if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+		runtimeNativeHistoryDiscontinuous = true;
+		runtimeFallbackResetDispatchesRemaining = std::max(runtimeFallbackResetDispatchesRemaining, 1u);
+		return;
+	}
 	if (runtimeUpscalerFailureLatched)
 		return;
 
@@ -410,6 +415,13 @@ void FidelityFX::LatchRuntimeUpscalerFailure()
 
 void FidelityFX::QuarantineRuntimeUpscalerForSession(const char* a_reason)
 {
+	if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+		if (!runtimeNativeRecoveryPending)
+			logger::warn("[FidelityFX] Full Native provider generation failed; retiring for native retry: {}", a_reason ? a_reason : "unknown failure");
+		runtimeNativeRecoveryPending = true;
+		LatchRuntimeUpscalerFailure();
+		return;
+	}
 	LatchRuntimeUpscalerFailure();
 	if (runtimeUpscalerQuarantined)
 		return;
@@ -417,6 +429,67 @@ void FidelityFX::QuarantineRuntimeUpscalerForSession(const char* a_reason)
 	runtimeUpscalerQuarantined = true;
 	runtimeUpgradeUnavailableReason = std::format("Runtime upscaler unavailable this session: {}. Using host FSR3 fallback.", a_reason ? a_reason : "unknown failure");
 	logger::error("[FidelityFX] Quarantining runtime upscaler provider for this session: {}", a_reason ? a_reason : "unknown reason");
+}
+
+bool FidelityFX::ServiceNativeRuntimeRecovery()
+{
+	if (!runtimeNativeRecoveryPending)
+		return true;
+	if (runtimeNativeRecoveryTeardownFailed)
+		return false;
+	auto& swapChain = globals::features::upscaling.dx12SwapChain;
+	if (!swapChain.d3d12Device || !swapChain.commandQueue ||
+		FAILED(swapChain.d3d12Device->GetDeviceRemovedReason()))
+		return false;
+	try {
+		// One ordered DX11 -> DX12 retirement point, polled without stalling.
+		// Never regard a removed device or failed signal as completion.
+		if (runtimeFence.fence12) {
+			if (!pendingRuntimeTeardownD3D12FenceValue) {
+				if (runtimeFence.fence11 && swapChain.d3d11Context) {
+					if (!pendingRuntimeTeardownD3D11FenceValue) {
+						const auto inputDone = runtimeFence.Next();
+						DX::ThrowIfFailed(swapChain.d3d11Context->Signal(runtimeFence.fence11.get(), inputDone));
+						swapChain.d3d11Context->Flush();
+						pendingRuntimeTeardownD3D11FenceValue = inputDone;
+					}
+					DX::ThrowIfFailed(swapChain.commandQueue->Wait(runtimeFence.fence12.get(), pendingRuntimeTeardownD3D11FenceValue));
+				}
+				const auto retired = runtimeFence.Next();
+				DX::ThrowIfFailed(swapChain.commandQueue->Signal(runtimeFence.fence12.get(), retired));
+				pendingRuntimeTeardownD3D12FenceValue = retired;
+			}
+			const auto completed = runtimeFence.fence12->GetCompletedValue();
+			if (completed == UINT64_MAX || completed < pendingRuntimeTeardownD3D12FenceValue)
+				return false;
+		} else if (HasRuntimeUpscalerResources()) {
+			return false;
+		}
+	} catch (...) {
+		return false;
+	}
+	try {
+		DWORD faultCode = 0;
+		if (!Util::SehGuarded([&] { DestroyRuntimeUpscalerContexts(false); }, &faultCode)) {
+			runtimeNativeRecoveryTeardownFailed = true;
+			logger::critical("[FidelityFX] Native provider retirement faulted (0x{:08X}); unsafe provider state cannot be re-entered", static_cast<uint32_t>(faultCode));
+			return false;
+		}
+		DestroyRuntimeUpscalerResources(false);
+		ResetRuntimeCommandContexts();
+	} catch (...) {
+		runtimeNativeRecoveryTeardownFailed = true;
+		logger::critical("[FidelityFX] Native provider retirement failed; unsafe provider state cannot be re-entered");
+		return false;
+	}
+	pendingRuntimeTeardownD3D11FenceValue = pendingRuntimeTeardownD3D12FenceValue = 0;
+	ResetRuntimeUpscalerTracking(false);
+	runtimeUpscalerFailureLatched = runtimeUpscalerQuarantined = runtimeUpgradeFailureLatched = false;
+	runtimeNativeRecoveryPending = false;
+	runtimeNativeHistoryDiscontinuous = true;
+	runtimeFallbackResetDispatchesRemaining = 1u;
+	logger::info("[FidelityFX] Native provider generation retired; retrying selected DX12 provider");
+	return true;
 }
 
 void FidelityFX::LatchRuntimeUpgradeFailure()
@@ -548,6 +621,8 @@ bool FidelityFX::RuntimeUpscalerReadsComposite()
 
 bool FidelityFX::CanUseRuntimeUpscalerPath()
 {
+	if (globals::features::dx12Control.RequiresNativeUpscaler())
+		return !runtimeNativeRecoveryPending && !runtimeUpscalerQuarantined && !runtimeUpscalerFailureLatched;
 	if (runtimeUpscalerQuarantined || runtimeUpscalerFailureLatched)
 		return false;
 	return true;
@@ -759,8 +834,11 @@ void FidelityFX::DestroyRuntimeUpscalerContexts(bool a_waitForIdle)
 		WaitForRuntimeUpscalerIdle();
 
 	for (uint32_t i = 0; i < std::size(runtimeUpscalerContexts); ++i) {
-		if (runtimeUpscalerContexts[i])
-			(void)ffx::DestroyContext(runtimeUpscalerContexts[i]);
+		if (runtimeUpscalerContexts[i]) {
+			const auto result = ffx::DestroyContext(runtimeUpscalerContexts[i]);
+			if (runtimeNativeRecoveryPending && result != ffx::ReturnCode::Ok)
+				throw std::runtime_error("native runtime provider context destruction failed");
+		}
 		runtimeUpscalerContexts[i] = nullptr;
 	}
 
@@ -1333,7 +1411,7 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 				commandContext->fenceValue = 0;
 				runtimeFallbackResetDispatchesRemaining = std::max(runtimeFallbackResetDispatchesRemaining, runtimeUpscalerContextCount);
 				QuarantineRuntimeUpscalerForSession("runtime upscaler dispatch fault");
-				logger::critical("[FidelityFX] Runtime upscaler dispatch faulted for eye {} (exception 0x{:08X}); the provider will not be used again this session", a_contextIndex, static_cast<uint32_t>(faultCode));
+				logger::critical("[FidelityFX] Runtime upscaler dispatch faulted for eye {} (exception 0x{:08X})", a_contextIndex, static_cast<uint32_t>(faultCode));
 				return false;
 			}
 			if (dispatchOk) {
@@ -1352,6 +1430,11 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 				}
 			}
 
+			if (!dispatchOk && globals::features::dx12Control.RequiresNativeUpscaler()) {
+				// Do not submit a command list partially recorded by a failed SDK call.
+				QuarantineRuntimeUpscalerForSession("native runtime dispatch returned a failure code");
+				return false;
+			}
 			std::array<D3D12_RESOURCE_BARRIER, 6> endBarriers = {
 				CD3DX12_RESOURCE_BARRIER::Transition(color12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
 				CD3DX12_RESOURCE_BARRIER::Transition(depth12, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
@@ -1474,10 +1557,16 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 	// A quarantined provider's contexts/resources are never dispatched into again; release
 	// them at this natural per-call boundary rather than inside the exception handler that
 	// discovered the quarantine, where GPU/command-list state is mid-teardown already.
-	if (runtimeUpscalerQuarantined && HasRuntimeUpscalerResources())
-		ResetRuntimeUpscalerResources(false);
-
 	const bool nativeOnly = globals::features::dx12Control.RequiresNativeUpscaler();
+	if (nativeOnly) {
+		// Boot-time probes can run before Full Native authority is latched.
+		if (runtimeUpscalerQuarantined || runtimeUpscalerFailureLatched)
+			runtimeNativeRecoveryPending = true;
+		if (!ServiceNativeRuntimeRecovery())
+			return false;
+	} else if (runtimeUpscalerQuarantined && HasRuntimeUpscalerResources()) {
+		ResetRuntimeUpscalerResources(false);
+	}
 	const bool runtimeUpgradeRequested = (!a_forceHostPath || nativeOnly) && ShouldRequestRuntimeUpgrade();
 	const bool runtimeRequested = (!a_forceHostPath || nativeOnly) && (runtimeUpgradeRequested || ShouldUseRuntimeUpscalerForFSR());
 	const uint32_t requestedRuntimeVersion = runtimeUpgradeRequested ? kRuntimePreferredVersion : Fsr3Version;
@@ -1530,6 +1619,15 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 
 		if (tryRuntimeUpscaler(requestedRuntimeVersion, fullRenderWidth, fullRenderHeight))
 			return true;
+
+		if (nativeOnly) {
+			// Missing inputs, temporary allocation pressure and a busy command pool
+			// are frame failures, never grounds for a session latch or downgrade.
+			// Actual SDK faults scheduled retirement above. Retry the same selected
+			// DX12 provider with a temporal reset on the next coherent frame.
+			LatchRuntimeUpscalerFailure();
+			return false;
+		}
 
 		if (runtimeCommandContextBusy) {
 			// A busy pool is not a provider fault. Keep the provider armed and reset
