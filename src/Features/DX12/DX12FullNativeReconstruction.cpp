@@ -401,10 +401,10 @@ namespace DX12Native
 			remapView.Buffer.NumElements = static_cast<UINT>(std::max<size_t>(1u, remap.size()));
 			remapView.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 			device->CreateShaderResourceView(slot->historyGeometryRemap.get(), &remapView, { cpu.ptr + SIZE_T(6) * increment });
-			const auto oldEvidence=previous ? previous->rasterEvidence : nullptr;
-			auto* oldIdentity=oldEvidence ? oldEvidence->planes[0]->resource.get() : nullptr;
+			const auto previousRasterEvidence=previous ? previous->rasterEvidence : nullptr;
+			auto* oldIdentity=previousRasterEvidence ? previousRasterEvidence->planes[0]->resource.get() : nullptr;
 			device->CreateShaderResourceView(oldIdentity,&integerView,{cpu.ptr+SIZE_T(7)*increment});
-			const auto drawRemap=historyValid ? BuildHistoryDrawRemap(evidence.get(),oldEvidence.get()) : std::vector<uint32_t>{};
+			const auto drawRemap=historyValid ? BuildHistoryDrawRemap(evidence.get(),previousRasterEvidence.get()) : std::vector<uint32_t>{};
 			slot->historyDrawRemap=nullptr;
 			if (!drawRemap.empty()) slot->historyDrawRemap=Eval::Table(device,drawRemap);
 			remapView.Buffer.NumElements=static_cast<UINT>(std::max<size_t>(2u, drawRemap.size()));
