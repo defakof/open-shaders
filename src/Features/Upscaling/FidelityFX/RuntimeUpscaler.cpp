@@ -645,6 +645,7 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 		commandContext.fenceValue = 0;
 		commandContext.prepared.reset();
 		commandContext.rain.reset();
+		commandContext.refraction.reset();
 		runtimeCommandContextCursor = (index + 1) % commandContextCount;
 		return &commandContext;
 	}
@@ -678,6 +679,7 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 	commandContext.fenceValue = 0;
 	commandContext.prepared.reset();
 	commandContext.rain.reset();
+	commandContext.refraction.reset();
 	runtimeCommandContextCursor = (waitIndex + 1) % commandContextCount;
 	return &commandContext;
 }
@@ -697,6 +699,12 @@ void FidelityFX::ResetRuntimeCommandContexts()
 				{ DX12Native::FencePoint(runtimeFence.fence12.get(), commandContext.fenceValue) });
 		}
 		commandContext.rain.reset();
+		if (commandContext.refraction && !DX12Native::GpuFenceRetired(runtimeFence.fence12.get(), commandContext.fenceValue)) {
+			auto device = commandContext.refraction->resources->device;
+			DX12Native::RetireAfterFences(std::move(commandContext.refraction), std::move(device),
+				{ DX12Native::FencePoint(runtimeFence.fence12.get(), commandContext.fenceValue) });
+		}
+		commandContext.refraction.reset();
 		commandContext.commandList = nullptr;
 		commandContext.commandAllocator = nullptr;
 		commandContext.fenceValue = 0;
@@ -1266,6 +1274,8 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			logger::error("[FidelityFX] Runtime upscaler shared-resource copy failed for eye {}", a_contextIndex);
 			dispatchOk = false;
 		} else {
+			if (fullNative)
+				commandContext->refraction = upscaling.nativeRefraction.Acquire(runtimeOutputShared[a_contextIndex]->resource.get(), a_renderWidth, a_renderHeight, a_displayWidth, a_displayHeight);
 			const uint64_t d3d11SubmitFence = runtimeFence.Next();
 			DX::ThrowIfFailed(swapChain.d3d11Context->Signal(runtimeFence.fence11.get(), d3d11SubmitFence));
 			DX::ThrowIfFailed(swapChain.commandQueue->Wait(runtimeFence.fence12.get(), d3d11SubmitFence));
@@ -1353,6 +1363,8 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			commandList->ResourceBarrier(static_cast<UINT>(endBarriers.size()), endBarriers.data());
 			if (dispatchOk && fullNative)
 				commandContext->rain = upscaling.rainLayer.RecordNative(commandList, runtimeOutputShared[a_contextIndex]->resource.get(), a_displayWidth, a_displayHeight);
+			if (dispatchOk && commandContext->refraction)
+				NativeRefraction::Record(commandList, *commandContext->refraction);
 
 			DX::ThrowIfFailed(commandList->Close());
 
@@ -1383,6 +1395,8 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 					outputBox.bottom = copyHeight;
 					outputBox.back = 1;
 					swapChain.d3d11Context->CopySubresourceRegion(a_output, 0, 0, 0, 0, runtimeOutputShared[a_contextIndex]->resource11, 0, &outputBox);
+					if (commandContext->refraction && copyWidth == a_displayWidth && copyHeight == a_displayHeight)
+						upscaling.nativeRefractionFrame = state->frameCount;
 				}
 			}
 		}

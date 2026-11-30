@@ -6,6 +6,7 @@
 #include "Upscaling/FidelityFX.h"
 #include "Upscaling/FoveatedRender.h"
 #include "Upscaling/NativeDLSS.h"
+#include "Upscaling/NativeRefraction.h"
 #include "Upscaling/NativeFramePreparation.h"
 #include "Upscaling/NeuralRendering.h"
 #include "Upscaling/PerfMode.h"
@@ -483,6 +484,8 @@ public:
 	static inline FoveatedRender foveatedRender;  ///< VR-only: foveated subrect DLSS
 	NeuralRendering neuralRendering;
 	RainLayer rainLayer;
+	NativeRefraction nativeRefraction;
+	uint32_t nativeRefractionFrame = UINT32_MAX;
 
 	Util::LazyShader<ID3D11PixelShader> copyDepthToSharedBufferPS;
 

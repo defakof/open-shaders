@@ -5,6 +5,7 @@
 #include "GraphicsInterop.h"
 #include "Streamline.h"
 #include "RainLayer.h"
+#include "NativeRefraction.h"
 
 #include <array>
 #include <d3d11_4.h>
@@ -79,6 +80,7 @@ private:
 		std::shared_ptr<const DX12Native::UpscalerGuideSet> prepared;
 		std::shared_ptr<RCASResources> rcas;
 		std::shared_ptr<const RainLayer::NativeFrame> rain;
+		std::shared_ptr<const NativeRefraction::Frame> refraction;
 	};
 
 	/** @brief Keys the DLSS feature the way Streamline does; a change recreates it. */

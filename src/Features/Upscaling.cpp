@@ -2575,6 +2575,8 @@ void Upscaling::SetupResources()
 void Upscaling::ClearShaderCache()
 {
 	rainLayer.ClearShaderCache();
+	nativeRefraction.Reset();
+	nativeRefractionFrame = UINT32_MAX;
 	neuralRendering.ClearShaderCache();
 	foveatedRender.ClearShaderCache();
 	vrClearHMDMaskCS.Reset();
@@ -3900,6 +3902,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	upscaling.frameGenerationPrepared = false;
 	upscaling.nativeFrameGenerationFrame = UINT32_MAX;
 	upscaling.nativePreparedFrame.reset();
+	upscaling.nativeRefractionFrame = UINT32_MAX;
 	if (engineMapView) {
 		upscaling.nativeCompositeFrame.reset();
 		// Gameplay resumes with a new temporal history after the separate map view.
@@ -3979,6 +3982,10 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 									  upscaling.perfMode.GetTestTextureUAV() :
 									  Util::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kMAIN].UAV));
 	Util::SetTemporal(upscaleMethod == UpscaleMethod::kTAA);
+	// Refresh the shared constant after successful native handoff, before the
+	// engine image-space route can execute ISRefraction a second time.
+	if (globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView && upscaling.nativeRefractionFrame == globals::state->frameCount)
+		globals::state->UpdateSharedData(false, false);
 
 	// Redirect kFRAMEBUFFER to float texture before ISHDR runs so HDR values >1.0 survive
 	// When HDR Display is not loaded, ISHDR writes to vanilla kFRAMEBUFFER (SDR path)

@@ -165,6 +165,8 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		else
 			for (uint32_t i = 0; i < kOutput; ++i)
 				context11->CopySubresourceRegion(shared[i]->resource11, 0, 0, 0, 0, sources[i], 0, &inputBox);
+		if (globals::features::dx12Control.UsesExclusiveMaterials())
+			commandContext->refraction = upscaling.nativeRefraction.Acquire(shared[kOutput]->resource.get(), a_extentIn.width, a_extentIn.height, a_extentOut.width, a_extentOut.height);
 		const uint64_t inputsCopied = fence.Next();
 		// The DX11 acquisitions are submitted work, even if DX12 never dispatches.
 		DX::ThrowIfFailed(context11->Signal(fence.fence11.get(), inputsCopied));
@@ -225,6 +227,8 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		}
 		if (evaluated && globals::features::dx12Control.UsesExclusiveMaterials())
 			commandContext->rain = upscaling.rainLayer.RecordNative(commandList, shared[kOutput]->resource.get(), a_extentOut.width, a_extentOut.height);
+		if (evaluated && commandContext->refraction)
+			NativeRefraction::Record(commandList, *commandContext->refraction);
 		DX::ThrowIfFailed(commandList->Close());
 
 		ID3D12CommandList* lists[]{ commandList };
@@ -242,6 +246,8 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 
 		const D3D11_BOX outputBox{ 0, 0, 0, a_extentOut.width, a_extentOut.height, 1 };
 		context11->CopySubresourceRegion(a_colorOut, 0, 0, 0, 0, shared[kOutput]->resource11, 0, &outputBox);
+		if (commandContext->refraction)
+			upscaling.nativeRefractionFrame = state->frameCount;
 		active = true;
 		return true;
 	} catch (const std::exception& e) {
@@ -297,6 +303,7 @@ void NativeDLSS::ServiceReset()
 		context.prepared.reset();
 		context.rcas.reset();
 		context.rain.reset();
+		context.refraction.reset();
 	}
 	sharedDescs = {};
 	sharedBytes = 0;
@@ -496,6 +503,7 @@ NativeDLSS::CommandContext* NativeDLSS::AcquireCommandContext()
 	oldest.prepared.reset();
 	oldest.rcas.reset();
 	oldest.rain.reset();
+	oldest.refraction.reset();
 	return &oldest;
 }
 

@@ -2641,6 +2641,7 @@ void State::UpdateSharedData([[maybe_unused]] bool a_inWorld, [[maybe_unused]] b
 
 		data.HDRData = globals::features::hdrDisplay.GetSharedDataHDR();
 		data.RefractionScale = refractionScale;
+		data.NativeRefractionApplied = globals::features::dx12Control.UsesExclusiveMaterials() && !IsWorldMap3DOpen() && upscaling.nativeRefractionFrame == frameCount;
 
 		// VR foveated shader detail (consumed by foveated SSR). Default to off; populate from the
 		// active foveation region only when SSR foveation is enabled and SSR is actually running.

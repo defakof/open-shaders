@@ -40,7 +40,8 @@ namespace SharedData
 		float4 VRFoveationCenterOffsets;  // xy=left eye center offset, zw=right eye center offset
 		float4 HDRData;
 		float RefractionScale;
-		float3 pad1;
+		uint NativeRefractionApplied;
+		float2 pad1;
 		WindField::WindTuning WindFieldTuning;
 		float4 WindFieldAmbient;
 		float4 WindFieldPreviousAmbient;
