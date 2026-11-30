@@ -73,11 +73,52 @@ cbuffer ProbeCamera : register(b1)
     uint AuthoredEnvironmentEnabled;
     float4 NativeFresnelControls, NativeFresnelScalars;
     float4 NativeRain, NativePuddles, NativeWetnessEvidence;
+    float4 NativeShore, NativeWaterCells[25], NativeSkyTiles[9];
 };
-// CPU weather state is authoritative. The initial native implementation
-// evaluates steady rain/puddles only when exposure is known without SH.
-// Shore height, dynamic skin wetness, ripples and model-attached drops are
-// independent unavailable domains; do not invent them from material color.
+// A distinct static zenith visibility estimate, not baseline SH equivalence.
+// Unknown alpha candidates or absent coverage cannot certify open sky.
+bool NativeRainExposure(float3 world,out float exposure)
+{
+    exposure=0.0;
+    if(NativeWetnessEvidence.y<=0.5) { exposure=1.0; return true; }
+    if(HasSecondaryScene==0u || InstanceCount==0u) return false;
+    bool covered=false;
+    [unroll] for(uint i=0u;i<9u;++i) {
+        float4 bounds=NativeSkyTiles[i];
+        covered=covered || (all(bounds.zw>bounds.xy) && all(world.xy>=bounds.xy) && all(world.xy<bounds.zw));
+    }
+    if(!covered) return false;
+    RayDesc ray;
+    ray.Origin=world+float3(0,0,1);
+    ray.Direction=float3(0,0,1);
+    ray.TMin=0.5; ray.TMax=10000.0;
+    bool unknownAlpha=false;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(ProbeScene,RAY_FLAG_NONE,0xff,ray);
+    while(q.Proceed()) {
+        if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) unknownAlpha=true;
+    }
+    if(q.CommittedStatus()==COMMITTED_TRIANGLE_HIT) return true;
+    if(unknownAlpha) return false;
+    exposure=1.0;
+    return true;
+}
+bool NativeShoreFactors(float3 world,out float shore,out float shoreAlbedo,out bool submerged)
+{
+    shore=shoreAlbedo=0.0; submerged=false;
+    if(NativeShore.x<=0.0) return true;
+    int2 cell=int2(floor(world.xy/4096.0)-NativeShore.zw);
+    if(any(cell<0)||any(cell>=5)) return false;
+    float4 water=NativeWaterCells[cell.y*5+cell.x];
+    if(water.y==2.0) return true;
+    if(water.y!=1.0 || !isfinite(water.x)) return false;
+    submerged=world.z<water.x;
+    shore=saturate(1.0-abs(world.z-water.x)/max(NativeShore.y,1.0));
+    shoreAlbedo=submerged?1.0:shore;
+    return true;
+}
+// CPU weather state and exterior cell height are authoritative inputs.
+// Dynamic skin wetness, ripples and model-attached drops remain independent.
 void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 world,float viewZ)
 {
     surface.waterFilm=float4(0,0,0,-1);
@@ -85,7 +126,7 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
         if(raw.valid) surface.waterFilm=0.0;
         return;
     }
-    if(NativeWetnessEvidence.y>0.5 || (raw.extraDescriptor&((1u<<31u)|(1u<<30u)|(1u<<29u)))!=0u ||
+    if((raw.extraDescriptor&((1u<<31u)|(1u<<30u)|(1u<<29u)))!=0u ||
        (raw.vertexDescriptor&2u)!=0u || (raw.auxiliaryKind!=0u && raw.auxiliaryKind!=1u && raw.auxiliaryKind!=2u)) return;
     if((surface.proceduralFlags&ProceduralIceEvaluated)!=0u || surface.snowCoverage>0.0) return;
     float3 vertex=raw.normal,normal=surface.normal.xyz;
@@ -95,20 +136,33 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     float angle=saturate(max(NativeRain.w,vertex.z));
     float rain=NativeRain.y*angle*NativeRain.z;
     float puddleWet=NativePuddles.x*angle;
-    float puddle=rain;
-    if(rain>0.0 || puddleWet>0.0) {
+    float shore,shoreAlbedo; bool submerged;
+    bool shoreKnown=NativeShoreFactors(world,shore,shoreAlbedo,submerged);
+    float wet=max(rain,shore*NativeShore.x);
+    float puddle=wet;
+    if(wet>0.0 || puddleWet>0.0) {
         float3 coords=(world*0.5+0.5)*0.01/NativePuddles.z;
         puddle=Random::perlinNoise(coords)*0.5+0.5;
         puddle=puddle*((angle/NativePuddles.w)*NativePuddles.y*0.25)+0.5;
-        puddle*=lerp(rain,puddleWet,saturate(puddle-0.25));
+        puddle*=lerp(wet,puddleWet,saturate(puddle-0.25));
     }
-    puddle*=1.0-smoothstep(0.0,10240.0,viewZ);
+    float exposure=0.0;
+    const float nearFactor=1.0-smoothstep(0.0,10240.0,viewZ);
+    const bool exposureKnown=puddle<=0.0 || nearFactor<=0.0 || NativeRainExposure(world,exposure);
+    puddle*=exposureKnown?exposure*nearFactor:0.0;
     if(!isfinite(puddle)) return;
-    if(puddle<=0.0) { surface.waterFilm=0.0; return; }
+    float albedoWet=max(puddle,shoreAlbedo*NativeShore.x);
+    if(submerged) puddle*=shore;
+    if(albedoWet<=0.0 && puddle<=0.0) {
+        if(shoreKnown && exposureKnown) surface.waterFilm=0.0;
+        return;
+    }
     float porosity=raw.auxiliaryKind==1u?1.0-sqrt(saturate(surface.f0.a)):surface.wetnessPorosity;
     if(porosity<0.0 || !isfinite(porosity)) return;
-    float darkening=saturate(porosity)*puddle*puddle;
+    float darkening=saturate(porosity)*albedoWet*albedoWet;
     if(darkening>0.0) surface.color.rgb=lerp(surface.color.rgb,pow(abs(surface.color.rgb),1.0+darkening),0.5);
+    if(!exposureKnown || !shoreKnown) return;
+    if(puddle<=0.0) { surface.waterFilm=0.0; return; }
     float flatness=smoothstep(NativePuddles.w,1.0,angle);
     float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
     float coverage=smoothstep(0.02,0.1,puddleFlatness);

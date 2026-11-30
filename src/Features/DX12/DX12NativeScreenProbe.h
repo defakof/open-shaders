@@ -55,7 +55,7 @@ namespace DX12Native
 		};
 		static_assert(offsetof(Camera,fresnel)==240);
 		static_assert(offsetof(Camera,wetness)==272);
-		static_assert(sizeof(Camera)==320);
+		static_assert(sizeof(Camera)==880);
 		static constexpr uint32_t kCameraBytes=(sizeof(Camera)+255u)&~255u;
 		struct OutputAllocation
 		{
@@ -1020,6 +1020,22 @@ namespace DX12Native
 					slot->timing.Initialize(device,backend.commandQueue.get());
 				}
 				slot->camera=Eval::Buffer(device,kCameraBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+				// A clear zenith ray is useful only inside a fully enumerated
+				// resident static tile. It is not a certificate of dynamic coverage.
+				if(wetness.Enabled() && wetness.evidence[1]>0.5f && slot->scene &&
+					slot->scene->inputs && slot->scene->inputs->residency) {
+					const auto& grid=*slot->scene->inputs->residency;
+					if(!grid.wholeCell && grid.size && slot->scene->bottoms.size()==slot->scene->inputs->geometry.size()) {
+						for(size_t i=0;i<grid.resident.size();++i) {
+							const auto& tile=grid.resident[i];
+							if(!tile || tile->key!=grid.requested[i] || tile->state!=DX12::Tile::State::Ready ||
+								!tile->preparationValidated || !tile->enumerationComplete || tile->hasUnattachedCells ||
+								tile->failedShapes || tile->unlocalizedRejections) continue;
+							const float x=float(double(tile->key.x)*grid.size),y=float(double(tile->key.y)*grid.size);
+							wetness.skyTiles[i]={x,y,x+float(grid.size),y+float(grid.size)};
+						}
+					}
+				}
 				const Camera constants{slot->raster->camera.CameraProjInverse,slot->raster->camera.CameraViewInverse,
 					slot->raster->camera.CameraPosAdjust,width,height,gridWidth,gridHeight,collectStats ? 1u : 0u,materialPolicy,parallaxWarpFixEnabled ? 1u : 0u,(shadowPlane ? 1u : 0u)|(terrainShadowPlane ? 2u : 0u),std::isfinite(mipBias) ? mipBias : 0.0f,slot->projection ? slot->projection->rowCount : 0u,frame,slot->rawInputs ? slot->rawInputs->ConsumerDrawCount({frame,slot->scope,mappedScene ? slot->scene->geometryRevision : 0u,mappedScene ? evaluation.revision : 0u}) : 0u, SanitizeNativeQuality(quality), transformCount,
 					slot->rasterEvaluation ? slot->rasterEvaluation->instanceCount : 0u,

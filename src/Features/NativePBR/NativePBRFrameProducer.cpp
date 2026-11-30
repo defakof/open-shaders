@@ -132,6 +132,29 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 		wetness.puddles={finite(weather.PuddleWetness,0.0f,0.0f,1.0f),finite(weather.settings.MaxPuddleWetness,0.0f,0.0f,16.0f),finite(weather.settings.PuddleRadius,1.0f,0.001f,1000.0f),finite(weather.settings.PuddleMaxAngle,0.95f,0.001f,0.9999f)};
 		const auto& sky=globals::features::skylighting;
 		wetness.evidence={finite(weather.settings.PuddleMinWetness,0.85f,0.0f,0.9999f),sky.loaded&&sky.settings.EnableSkylighting?1.0f:0.0f,0.0f,0.0f};
+		wetness.shore[0]=finite(weather.settings.MaxShoreWetness,0.0f,0.0f,16.0f);
+		wetness.shore[1]=float(std::max(weather.settings.ShoreRange,1u));
+		// Sample actual containing exterior cells, not a nearest-eye water plane.
+		// A missing cell must not become a water surface at zero height.
+		if(wetness.shore[0]>0.0f && !Util::IsInterior() && globals::game::tes && globals::game::shadowState) {
+			const auto eye=Util::GetEyePosition(0);
+			if(std::isfinite(eye.x)&&std::isfinite(eye.y)&&std::isfinite(eye.z)) {
+				constexpr float cellSize=4096.0f;
+				const float minX=std::floor(eye.x/cellSize)-2.0f,minY=std::floor(eye.y/cellSize)-2.0f;
+				wetness.shore[2]=minX; wetness.shore[3]=minY;
+				for(uint32_t y=0;y<5;++y) for(uint32_t x=0;x<5;++x) {
+					auto position=eye;
+					position.x=(minX+float(x)+0.5f)*cellSize;
+					position.y=(minY+float(y)+0.5f)*cellSize;
+					if(auto* cell=globals::game::tes->GetCell(position)) {
+						const float height=cell->GetExteriorWaterHeight();
+						auto& row=wetness.waterCells[y*5u+x];
+						if(height<=-RE::NI_INFINITY) row[1]=2.0f;
+						else if(std::isfinite(height)) row={height,1.0f,0.0f,0.0f};
+					}
+				}
+			}
+		}
 	}
 	const bool collectCoverage = globals::state && globals::state->IsDeveloperMode() && frame % kDeveloperCoverageInterval == 0;
 	probe->Dispatch(backend, std::move(raster), std::move(scene), frame, width, height, true, true, collectCoverage,
