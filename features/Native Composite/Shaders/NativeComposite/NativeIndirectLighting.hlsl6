@@ -139,7 +139,8 @@ float3 EnvironmentRatio()
 
 float3 EnvironmentIrradiance(float3 direction)
 {
-    if (DALCMode >= 2u) return EngineAmbient(direction, DALCAmount);
+    if (DALCMode >= 2u && DALCValid != 0u) return EngineAmbient(direction, DALCAmount);
+    if (EnvironmentMipCount == 0u) return 0.0;
     return SaturateColor(BaseIrradiance(direction), EnvironmentSaturation) * EnvironmentRatio() * EnvironmentScale;
 }
 
@@ -152,6 +153,8 @@ float3 SkyIrradiance(float3 direction)
 
 float3 CubemapSpecularMiss(float3 direction, float roughness)
 {
+    // A missing cube is not a black, valid environment. The caller owns validity.
+    if (EnvironmentMipCount == 0u) return 0.0;
     const float level = saturate(roughness) * float(EnvironmentMipCount - 1u);
     float3 base = DecodeEnvironmentRadiance(Environment.SampleLevel(ClampClamp,-direction,level).rgb,ColorEncoding);
     if (!all(isfinite(base))) return base;
@@ -218,8 +221,9 @@ bool SSREvidence(uint2 p, out uint2 identity)
     identity=uint2(hit.x,hit.y&0x7fffffffu);
     return all(hit!=0xffffffffu) && all(SSRTokenTable.Load2((token-1u)*8u)==identity);
 }
-float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 direction,float roughness,uint lobe,float3 fallback)
+float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 direction,float roughness,uint lobe,float3 fallback,out bool resolved)
 {
+    resolved=EnvironmentMipCount!=0u;
     // Zero static instances explicitly means the primary material frame has
     // no ray scene. Environment-only evaluation never touches a null TLAS.
     [branch] if (SSREnabled==0 || InstanceCount==0u || roughness>=0.99) return fallback;
@@ -257,7 +261,10 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
                 ray.Origin+d*hitDistance,d,hitDistance,roughness,receiver,lobe,FrameIndex,QualityMode,
                 InstanceCount,CharacterCastersEnabled,SecondaryLightCount,SecondarySunDirection,SecondarySunRadiance,
                 SecondaryFoliage,SecondaryMaterialControls,CharacterVertexCount,CharacterTriangleCount,CharacterPartCount,CharacterMoverCount,characterRadiance))
-                return lerp(fallback,characterRadiance,saturate(1.0-roughness));
+            {
+                resolved=true;
+                return EnvironmentMipCount!=0u?lerp(fallback,characterRadiance,saturate(1.0-roughness)):characterRadiance;
+            }
             return fallback;
         }
     }
@@ -268,7 +275,10 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
         (float3x3)query.CommittedWorldToObject3x4(),(float3x3)query.CommittedObjectToWorld3x4(),query.CommittedTriangleFrontFace(),
         ray.Origin+d*distance,d,distance,roughness,receiver,lobe,FrameIndex,QualityMode,InstanceCount,CharacterCastersEnabled,
         SecondaryLightCount,SecondarySunDirection,SecondarySunRadiance,SecondaryFoliage,SecondaryMaterialControls,SecondaryProjectionRows,secondary))
-        return lerp(fallback,secondary,saturate(1.0-roughness));
+    {
+        resolved=true;
+        return EnvironmentMipCount!=0u?lerp(fallback,secondary,saturate(1.0-roughness)):secondary;
+    }
     if (SSRTokenCount==0u) return fallback;
     uint2 hit,hitIdentity; float2 uv; float projectedDepth;
     if (!SSRProject(ray.Origin+d*distance,hit,uv,projectedDepth) ||
@@ -289,6 +299,7 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
     float3 radiance=max(diffuse.rgb+transmission.rgb+e.rgb,0.0);
     if (!all(isfinite(radiance)) || any(radiance>65504.0)) return fallback;
     float edge=saturate(min(min(uv.x,uv.y),min(1-uv.x,1-uv.y))*12.0);
+    if(EnvironmentMipCount==0u) return fallback; // screen reuse requires the existing complete miss response
     return lerp(fallback,radiance,edge*saturate(1.0-roughness));
 }
 
@@ -440,18 +451,24 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         float3 r = reflect(-baseView, reflectionNormal);
         // Eye environment direction is not a replacement for the direct BRDF normal.
-        float3 radiance = ResolveRayReflection(pixel,world,n,r,roughness,0u,CubemapSpecularMiss(r,roughness));
+        bool baseResolved;
+        float3 radiance = ResolveRayReflection(pixel,world,n,r,roughness,0u,CubemapSpecularMiss(r,roughness),baseResolved);
+        bool specularResolved=baseResolved || !any(lobes.specular>0.0);
         float3 specularRadiance = radiance * lobes.specular;
         if (hasCoat) {
             float3 cr=reflect(-view,cn);
-            float3 crRadiance=ResolveRayReflection(pixel,world,cn,cr,coatRoughness,1u,CubemapSpecularMiss(cr,coatRoughness));
+            bool coatResolved;
+            float3 crRadiance=ResolveRayReflection(pixel,world,cn,cr,coatRoughness,1u,CubemapSpecularMiss(cr,coatRoughness),coatResolved);
+            specularResolved=specularResolved&&(coatResolved || !any(coatSpecularWeight>0.0));
             specularRadiance += crRadiance*coatSpecularWeight;
         }
         if(NativeWaterFilmValid(film)) {
             float3 wn=normalize(film.xyz),wr=reflect(-view,wn);
-            float3 waterRadiance=ResolveRayReflection(pixel,world,wn,wr,film.w,2u,CubemapSpecularMiss(wr,film.w));
+            bool waterResolved;
+            float3 waterRadiance=ResolveRayReflection(pixel,world,wn,wr,film.w,2u,CubemapSpecularMiss(wr,film.w),waterResolved);
+            specularResolved=specularResolved&&(waterResolved || !any(waterWeight>0.0));
             specularRadiance+=waterRadiance*waterWeight;
         }
-        Lighting.Store2(outputOffset + 8u, PackOpaqueRadiance(specularRadiance, ContributionIndirectSpecular));
+        if(specularResolved) Lighting.Store2(outputOffset + 8u, PackOpaqueRadiance(specularRadiance, ContributionIndirectSpecular));
     }
 }
