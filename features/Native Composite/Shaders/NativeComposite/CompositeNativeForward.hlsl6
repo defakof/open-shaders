@@ -4,6 +4,15 @@ Texture2D<float4> Opaque : register(t0);
 Texture2D<float> OpaqueDepth : register(t1);
 Texture2D<float4> Radiance : register(t2);
 Texture2D<float4> Transmission : register(t3);
+Texture2D<uint2> WaterIdentity : register(t4);
+Texture2D<float4> WaterReflection : register(t5);
+TextureCube<float4> WaterEnvironment : register(t6);
+struct WaterMaterial {
+    float4 shallowFresnel,deepAlpha,reflectionAmount,parameters,fog;
+};
+StructuredBuffer<WaterMaterial> WaterMaterials : register(t7);
+ByteAddressBuffer WaterLights : register(t8);
+SamplerState WaterSampler : register(s0);
 RWTexture2D<float4> Scene : register(u0);
 
 cbuffer NativeForwardConstants : register(b0)
@@ -15,6 +24,11 @@ cbuffer NativeForwardConstants : register(b0)
     uint ACEScg;
     uint GroupLinear;
     uint HasSky;
+    uint WaterMaterialCount,WaterLightCount,ReflectionEncoding,EnvironmentEncoding;
+    row_major float4x4 InverseViewProjection;
+    float4 PositionAdjust,SunDirection,SunRadiance;
+    float4 WaterSettings; // brightness, reflection, Fresnel min/max
+    float4 WaterSettings2; // muddiness, gamma offset, saturation, sun specular
 };
 
 float3 ToGamma(float3 linear)
@@ -27,6 +41,105 @@ float3 ToWorking(float3 gamma)
 {
     float3 c = (LinearLighting ? sign(gamma) : float3(1, 1, 1)) * pow(abs(gamma), 1.6);
     return LinearLighting && ACEScg ? sRGBToAP1(c) : c;
+}
+
+float3 DecodeWaterRadiance(float3 c,uint encoding)
+{
+    if(encoding==1u) return pow(max(c,0.0),1.6);
+    if(encoding==3u) return max(AP1TosRGB(c),0.0);
+    return max(c,0.0);
+}
+float3 WaterTint(float3 c)
+{
+    c=pow(max(c,0.0),clamp(1.6+WaterSettings2.y,0.1,4.0));
+    return max(lerp(dot(c,float3(0.2126,0.7152,0.0722)).xxx,c,WaterSettings2.z),0.0);
+}
+float3 WaterReceiver(uint2 pixel,float depth)
+{
+    float2 uv=(float2(pixel)+0.5)/float2(Size);
+    float4 p=mul(InverseViewProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));
+    return p.xyz/(abs(p.w)>1e-8?p.w:1e-8);
+}
+float3 WaterPointSpecular(float3 world,float3 n,float3 v,float power)
+{
+    float3 sum=0;
+    [loop] for(uint i=0;i<WaterLightCount;++i){
+        uint offset=i*112u; // native direct-light inventory: seven float4 rows
+        float4 light=asfloat(WaterLights.Load4(offset));
+        float4 color=asfloat(WaterLights.Load4(offset+16u));
+        float4 params=asfloat(WaterLights.Load4(offset+32u));
+        float3 delta=light.xyz-world;
+        float d2=dot(delta,delta);
+        if(d2<=0.25 || d2>=light.w*light.w) continue;
+        float distance=sqrt(d2);
+        float3 l=delta/distance;
+        if(dot(n,l)<=0.0) continue;
+        float fade=saturate((light.w-distance)*max(params.y,0.0));
+        float attenuation=params.z!=0.0?fade*fade*(3.0-2.0*fade)/max(d2+params.x*params.x,1.0):
+            1.0-saturate(d2/(light.w*light.w));
+        if(params.w!=0.0){
+            float4 clip=world.x*asfloat(WaterLights.Load4(offset+48u))+world.y*asfloat(WaterLights.Load4(offset+64u))+
+                world.z*asfloat(WaterLights.Load4(offset+80u))+asfloat(WaterLights.Load4(offset+96u));
+            if(clip.w<=0.0) continue;
+            float2 xy=clip.xy/clip.w;
+            attenuation*=saturate(1.0-dot(xy,xy));
+        }
+        float3 h=l+v;
+        float h2=dot(h,h);
+        if(h2>1e-8) sum+=max(color.rgb,0.0)*attenuation*pow(saturate(dot(n,h*rsqrt(h2))),max(power,1.0));
+    }
+    return sum;
+}
+void ComposeWater(uint2 pixel)
+{
+    uint2 identity=WaterIdentity.Load(int3(pixel,0));
+    if(identity.x==0 || identity.x>=WaterMaterialCount) return;
+    WaterMaterial material=WaterMaterials[identity.x];
+    float4 surface=Radiance.Load(int3(pixel,0));
+    float4 parameters=Transmission.Load(int3(pixel,0));
+    if(!all(isfinite(surface)) || !all(isfinite(parameters))) return;
+    float3 receiver=WaterReceiver(pixel,surface.w);
+    float3 n=normalize(surface.xyz);
+    float3 v=normalize(-receiver);
+    uint technique=(identity.y>>11u)&15u;
+    bool underwater=technique==8u;
+    bool refracts=(identity.y&8u)!=0u && technique!=9u;
+    bool interior=(identity.y&32u)!=0u;
+    if(underwater) n=-n;
+    float fresnel=lerp(saturate(material.shallowFresnel.w),1.0,pow(1.0-saturate(dot(n,v)),5.0));
+    fresnel=saturate(lerp(WaterSettings.z,WaterSettings.w,fresnel));
+    float2 uv=saturate(parameters.xy);
+    uint2 q=min(uint2(uv*float2(Size)),Size-1u);
+    float depth=OpaqueDepth.Load(int3(q,0));
+    // Refraction cannot reveal an opaque surface in front of the water.
+    if(!isfinite(depth) || (ReverseDepth?depth>surface.w:depth<surface.w)) q=pixel;
+    float3 background=DecodeWaterRadiance(Opaque.Load(int3(q,0)).rgb,1u);
+    float opacity=saturate(parameters.z*WaterSettings2.x);
+    float3 tint=lerp(WaterTint(material.shallowFresnel.rgb),WaterTint(material.deepAlpha.rgb),saturate(parameters.w));
+    float3 reflection=WaterTint(material.reflectionAmount.rgb);
+    float3 reflectedDirection=reflect(-v,n);
+    if(EnvironmentEncoding!=0u)
+        reflection=DecodeWaterRadiance(WaterEnvironment.SampleLevel(WaterSampler,reflectedDirection,0).rgb,EnvironmentEncoding);
+    if(ReflectionEncoding!=0u){
+        uint rw,rh; WaterReflection.GetDimensions(rw,rh);
+        uint2 rp=min(uint2((float2(pixel)+0.5)*float2(rw,rh)/float2(Size)),uint2(rw,rh)-1u);
+        float4 rt=WaterReflection.Load(int3(rp,0));
+        if(rt.a>0.0 && all(isfinite(rt))) reflection=DecodeWaterRadiance(rt.rgb,ReflectionEncoding);
+    }
+    reflection*=max(material.reflectionAmount.w*WaterSettings.y,0.0);
+    float3 diffuse=refracts?lerp(background,tint,opacity):tint;
+    float3 specular=WaterPointSpecular(receiver+PositionAdjust.xyz,n,v,material.parameters.x)*fresnel;
+    if(!interior && !underwater && SunDirection.w!=0.0){
+        float sun=pow(saturate(dot(reflectedDirection,normalize(SunDirection.xyz))),max(material.parameters.y,1.0));
+        specular+=max(SunRadiance.rgb,0.0)*sun*max(WaterSettings2.w,0.0)*(1.0-exp(-max(material.parameters.w,0.0)));
+    }
+    float3 result=lerp(diffuse,reflection,fresnel)+specular;
+    if(underwater){
+        float fog=saturate(length(receiver)/max(material.fog.y,1e-3))*saturate(material.fog.z);
+        result=lerp(result,WaterTint(material.deepAlpha.rgb),fog);
+    }
+    result=pow(max(result*WaterSettings.x,0.0),1.0/1.6);
+    Scene[pixel]=float4(clamp(result,0.0,65504.0),1.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -55,6 +168,8 @@ void main(uint2 pixel : SV_DispatchThreadID)
         if (GroupLinear)
             color = ToGamma(color);
         Scene[pixel] = float4(clamp(color, -65504.0, 65504.0), 1.0);
+    } else if (Mode == 3u) {
+        ComposeWater(pixel);
     } else if (LinearLighting) {
         Scene[pixel] = float4(clamp(ToWorking(Scene[pixel].rgb), -65504.0, 65504.0), 1.0);
     }

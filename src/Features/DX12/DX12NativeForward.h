@@ -5,6 +5,8 @@
 #include "GraphicsBackend.h"
 #include "VideoMemoryBudget.h"
 #include "GraphicsInterop.h"
+#include "DX12NativeWorldFrame.h"
+#include "Features/NativeCubemaps/NativeWaterSSR.h"
 #include <array>
 #include <memory>
 #include <unordered_map>
@@ -46,15 +48,24 @@ namespace DX12Native
         void ObserveTargets(UINT count, ID3D11RenderTargetView* const* views);
         void ResetBindings() { mainBound = false; }
         void BeginDraw(DrawScope& scope, ID3D11DeviceContext* context) noexcept;
+        uint32_t BeginWaterPass(const RE::BSRenderPass* pass);
+        void EndWaterPass(uint32_t previous) { waterMaterial = previous; }
         std::shared_ptr<const Frame> Finish();
         bool Retain(const std::shared_ptr<const Frame>& frame, ID3D12Fence* fence, uint64_t value);
         void Abort();
 
     private:
+        // Content-addressed authored material revisions; index zero is uncovered.
+        struct WaterMaterial
+        {
+            std::array<float,4> shallowFresnel, deepAlpha, reflectionAmount, parameters, fog;
+            bool operator==(const WaterMaterial&) const = default;
+        };
+        static_assert(sizeof(WaterMaterial)==80);
         struct Group
         {
-            std::unique_ptr<WrappedResource> radiance, transmission;
-            bool linear = false;
+            std::unique_ptr<WrappedResource> radiance, transmission, waterIdentity;
+            bool linear = false, water = false;
         };
         enum class BoundaryKind : uint8_t { Water, BackgroundSampling, Unsupported };
         struct Boundary { size_t beforeGroup; BoundaryKind kind; };
@@ -64,6 +75,14 @@ namespace DX12Native
             std::shared_ptr<const FullNativeFinalColorFrame> opaque;
             std::shared_ptr<const RasterFrame> raster;
             std::unique_ptr<WrappedResource> sky;
+            std::shared_ptr<const NativeWorldFrame> world;
+            std::shared_ptr<const DirectLightingFrame> waterLights;
+            std::shared_ptr<const NativeCubemaps::WaterSSR::ReflectionFrame> waterReflection;
+            std::shared_ptr<const EnvironmentFrame> waterEnvironment;
+            std::shared_ptr<const EnvironmentCube> waterCube;
+            winrt::com_ptr<ID3D12Resource> waterPrefix, waterMaterialBuffer;
+            size_t waterMaterialCount=0;
+            bool hasWater=false;
             std::vector<Group> groups;
             std::vector<Boundary> boundaries;
             size_t usedGroups = 0;
@@ -83,7 +102,7 @@ namespace DX12Native
         };
         struct BlendVariant
         {
-            winrt::com_ptr<ID3D11BlendState> original, modified;
+            winrt::com_ptr<ID3D11BlendState> original, modified, waterCapture;
             uint32_t source = 0, destination = 0, enabled = 0;
             bool supported = false;
         };
@@ -94,8 +113,9 @@ namespace DX12Native
         };
 
         void Initialize();
-        std::unique_ptr<WrappedResource> MakeCapture(uint32_t width, uint32_t height, const char* name);
-        Group& OpenGroup(bool linear);
+        std::unique_ptr<WrappedResource> MakeCapture(uint32_t width, uint32_t height, const char* name,
+            DXGI_FORMAT format=DXGI_FORMAT_R16G16B16A16_FLOAT);
+        Group& OpenGroup(bool linear, bool water=false);
         BlendVariant& GetBlend(ID3D11BlendState* original);
         void BoundaryAt(BoundaryKind kind);
         void SignalCapture(Slot& slot);
@@ -108,6 +128,8 @@ namespace DX12Native
         winrt::com_ptr<ID3D12PipelineState> pipeline;
         winrt::com_ptr<ID3D11Buffer> blendCB;
         std::unordered_map<ID3D11BlendState*, BlendVariant> blends;
+        std::vector<WaterMaterial> waterMaterials{ WaterMaterial{} };
+        uint32_t waterMaterial=0;
         ID3D11RenderTargetView* mainView = nullptr;
         bool mainBound = false, loggedFailure = false;
     };

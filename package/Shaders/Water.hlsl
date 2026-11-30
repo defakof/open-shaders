@@ -381,6 +381,10 @@ struct PS_OUTPUT
 {
 #	if defined(UNDERWATER) || defined(SIMPLE) || defined(LOD) || defined(SPECULAR)
 	float4 Lighting: SV_Target0;
+#		if defined(FULL_NATIVE_INPUT) && !defined(VR)
+	float4 NativeWaterParameters: SV_Target6;
+	uint2 NativeWaterIdentity: SV_Target7;
+#		endif
 #	endif
 
 #	if defined(STENCIL)
@@ -390,6 +394,17 @@ struct PS_OUTPUT
 };
 
 #	ifdef PSHADER
+
+#		if defined(FULL_NATIVE_INPUT) && !defined(VR) && !defined(STENCIL)
+cbuffer NativeWaterDraw : register(b13)
+{
+    uint NativeWaterMaterialIndex;
+    uint NativeWaterDescriptor;
+    uint NativeWaterMode;
+    uint NativeWaterPadding;
+    float4 NativeWaterUnused;
+};
+#		endif
 
 SamplerState ReflectionSampler : register(s0);
 SamplerState RefractionSampler : register(s1);
@@ -1189,8 +1204,11 @@ float3 GetSunColor(float3 normal, float3 viewDirection, float3 worldPosition, ui
 
 PS_OUTPUT main(PS_INPUT input)
 {
-	PS_OUTPUT psout;
+	PS_OUTPUT psout = (PS_OUTPUT)0;
 
+#		if defined(FULL_NATIVE_INPUT) && !defined(VR) && !defined(STENCIL)
+    if(NativeWaterMode==0x57415453u) return psout;
+#		endif
 	uint eyeIndex = Stereo::GetEyeIndexPS(input.HPosition, VPOSOffset);
 	float2 screenPosition = FrameBuffer::DynamicResolutionParams1.xy * (FrameBuffer::DynamicResolutionParams2.xy * input.HPosition.xy);
 
@@ -1276,6 +1294,42 @@ PS_OUTPUT main(PS_INPUT input)
 #			endif
 
 	float3 normal = waterData.normal;
+
+#			if defined(FULL_NATIVE_INPUT) && !defined(VR)
+    // The native compositor owns all color. FXC publishes receiver evidence
+    // and the refraction projection, never reads background radiance.
+    if(NativeWaterMode==0x57415452u){
+        float2 uv=FrameBuffer::DynamicResolutionParams2.xy*input.HPosition.xy*VPOSOffset.xy+VPOSOffset.zw;
+#				if defined(REFRACTIONS) && !defined(LOD) && !(defined(SPECULAR) && NUM_SPECULAR_LIGHTS != 0)
+        float4 projected=mul(transpose(TextureProj[eyeIndex]),float4(
+            VarAmounts.w*SharedData::csUtilitySettings.waterRefractionAmount*depthControl.y*normal.xy+input.MPosition.xy,input.MPosition.z,1));
+        if(abs(projected.w)>1e-6){
+            float2 candidate=float2(projected.x,projected.w-projected.y)/projected.w;
+            candidate=clamp(candidate,0.5*VPOSOffset.xy,1.0-0.5*VPOSOffset.xy);
+#					if defined(DEPTH) && !defined(VERTEX_ALPHA_DEPTH)
+            float2 p=FrameBuffer::DynamicResolutionParams1.xy*(candidate/VPOSOffset.xy);
+            float z=GetScreenDepthWater(p);
+            float distance=length(float3((candidate*2-1)*z/ProjData.xy,z));
+            float3 direction=-viewDirection*distance;
+            float angle=dot(direction,ReflectPlane[eyeIndex].xyz);
+            if(abs(angle)>1e-6){
+                float plane=1-ReflectPlane[eyeIndex].w/angle;
+                if(plane>=0){
+                    uv=candidate;
+                    distanceMul=saturate(plane*float4(length(direction).xx,abs(angle).xx)/max(FogParam.z,1e-6));
+                }
+            }
+#					else
+            uv=candidate;
+#					endif
+        }
+#				endif
+        psout.Lighting=float4(normal,input.HPosition.z);
+        psout.NativeWaterParameters=float4(uv,distanceMul.x,distanceMul.y);
+        psout.NativeWaterIdentity=uint2(NativeWaterMaterialIndex,NativeWaterDescriptor);
+        return psout;
+    }
+#			endif
 
 #			if defined(SKYLIGHTING)
 	sh2 specularLobe = SphericalHarmonics::FauxSpecularLobe(normal, -viewDirection, 0.0);

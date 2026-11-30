@@ -2128,8 +2128,11 @@ namespace SIE
 			const auto suffixNarrow = Util::GetShaderDefinesSuffix(globals::state->GetDefinesString());
 			std::wstring suffix(suffixNarrow.begin(), suffixNarrow.end());
 			// The same boot-latched predicate selects input defines and disk identity.
-			if (HasFullNativeInput(shader.shaderType.get()))
+			if (HasFullNativeInput(shader.shaderType.get())){
 				suffix += L"_full_native_input_v6_coverage8";
+                if(shader.shaderType.get()==RE::BSShader::Type::Water)
+                    suffix += L"_native_water_surface_v1";
+            }
 			if (HasNativeForwardAffine(shader.shaderType.get()))
 				suffix += L"_native_forward_affine_v1";
 
