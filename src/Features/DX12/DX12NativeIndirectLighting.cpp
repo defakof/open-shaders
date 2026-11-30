@@ -217,29 +217,31 @@ namespace DX12Native
         std::shared_ptr<const DirectLightingFrame> ssrDirect)
     {
         CS_GPU_PASS("NativeLighting::Indirect");
-        if (!material || !environment || !enabled) return;
+        if (!material || !enabled) return;
         if (current && current->material == material) return;
         Poll(material->frame);
         if (!material->IsCoherent(material->frame, material->width, material->height) ||
-            material->scope != environment->stamp.scope ||
             !std::isfinite(environmentScale) || !std::isfinite(skyScale)) {
             failure = "Incoherent indirect inputs"; return;
         }
-        const auto& envStamp = environment->stamp;
-        if (!environment->base || !environment->base->IsReadyFor(envStamp) ||
+        // A generation lease is optional. Never bind stale or incomplete cube
+        // resources; native DALC and independently shaded ray hits can proceed.
+        if (environment && (material->scope != environment->stamp.scope ||
             !environment->producerFence || !environment->producerValue ||
             environment->producerFence->GetCompletedValue() == UINT64_MAX ||
-            environment->producerFence->GetCompletedValue() < environment->producerValue ||
-            (environment->reflection && !environment->reflection->IsReadyFor(envStamp)) ||
-            (environment->sky && !environment->sky->IsReadyFor(envStamp))) {
-            failure = "Waiting for completed native environment"; return;
-        }
+            environment->producerFence->GetCompletedValue() < environment->producerValue))
+            environment.reset();
+        const auto readyCube = [&](const std::shared_ptr<const EnvironmentCube>& cube) {
+            return cube && cube->IsReadyFor(environment->stamp);
+        };
+        const auto baseCube = environment && readyCube(environment->base) ? environment->base : nullptr;
+        const auto reflectionCube = baseCube && readyCube(environment->reflection) ? environment->reflection : nullptr;
+        const auto skyCube = environment && !environment->stamp.interior && !environment->stamp.skyHidden &&
+            readyCube(environment->sky) ? environment->sky : nullptr;
         if (!ambient.iblEnabled || ((ambient.dalcMode >= 2 || ambient.dalcAmount != 0) && !ambient.dalcValid)) {
             failure = "Incoherent native irradiance policy"; return;
         }
-        uint32_t available = enabled & (uint32_t(IndirectDiffuse) | uint32_t(IndirectSpecular));
-        if ((enabled & Transmission) && (available & IndirectDiffuse)) available |= Transmission;
-        if (!available) { failure = "Waiting for completed environment inputs"; return; }
+        const bool dalcDiffuse = ambient.dalcValid && ambient.dalcMode >= 2u;
         const uint32_t width = material->width, height = material->height;
         const RasterIdentityStamp stamp{material->frame, material->scope, material->geometryRevision, material->materialRevision};
         if (!ssrDirect || ssrDirect->material != material || ssrDirect->frame != material->frame ||
@@ -249,6 +251,12 @@ namespace DX12Native
             ssrDirect->samples->GetDesc().Width < uint64_t(ssrDirect->rowPitch)*height ||
             !ssrDirect->readyFence || !ValidProducerSignal(ssrDirect->readyValue,ssrDirect->readyFence->GetCompletedValue()))
             ssrDirect.reset();
+        const bool raySpecular = material->HasSecondaryGeometry() && bool(ssrDirect);
+        uint32_t available = 0;
+        if (baseCube || dalcDiffuse) available |= enabled & uint32_t(IndirectDiffuse);
+        if (baseCube || raySpecular) available |= enabled & uint32_t(IndirectSpecular);
+        if ((enabled & Transmission) && (available & IndirectDiffuse)) available |= Transmission;
+        if (!available) { failure = "Waiting for independent native indirect sources"; return; }
         // Integer raw inputs cannot supply retired 16-bit token evidence.
         // Inline ray/secondary shading and the environment miss remain active.
         const uint64_t bytes = uint64_t(width) * height * kLightingStride;
@@ -271,14 +279,13 @@ namespace DX12Native
                 const auto desc = CD3DX12_RESOURCE_DESC::Buffer(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 return device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
             };
-            const bool needsBaseSH = (available & (IndirectDiffuse | IndirectSpecular)) != 0;
-            const bool needsSkySH = ambient.iblEnabled && (available & IndirectDiffuse) && !environment->stamp.interior &&
-                !environment->stamp.skyHidden && bool(environment->sky);
+            const bool needsBaseSH = bool(baseCube);
+            const bool needsSkySH = (available & IndirectDiffuse) && bool(skyCube);
             // A temporarily absent sky is not consumed. Retain its cached lease until
             // a different source arrives or an environment epoch is invalidated.
-            const bool projectBase = needsBaseSH && (!baseCache || baseCache->cube != environment->base);
+            const bool projectBase = needsBaseSH && (!baseCache || baseCache->cube != baseCube);
             const bool projectSky = needsSkySH &&
-                (!skyCache || skyCache->cube != environment->sky);
+                (!skyCache || skyCache->cube != skyCube);
             const uint64_t outputAllocation = fresh ? allocation(bytes) : 0;
             const uint64_t shAllocation = (projectBase || projectSky) ? allocation(kSHBytes) : 0;
             if (outputAllocation == UINT64_MAX || shAllocation == UINT64_MAX) throw std::runtime_error("Indirect allocation unsupported");
@@ -328,12 +335,14 @@ namespace DX12Native
             slot->root = root; slot->pipeline = pipeline;
             slot->projectionRoot = projectionRoot; slot->projectionPipeline = projectionPipeline;
             slot->readyFence = completion; slot->readyValue = UINT64_MAX;
-            const auto& env = *slot->environment;
-            // Stable content key for Worker 09: optional sources can disappear
-            // without changing the producer\'s base-generation revision.
-            slot->environmentContentRevision = NativeIBL::Policy::EnvironmentContentKey(
-                env.stamp.epoch, env.revision, uint32_t(env.stamp.encoding), env.base->revision,
-                env.reflection ? env.reflection->revision : 0u, env.sky ? env.sky->revision : 0u);
+            const auto* env = slot->environment.get();
+            // Keep the current frame's CPU environment context even when no
+            // radiance resource is admitted. The context is not a cube lease.
+            const uint32_t interior = env ? uint32_t(env->stamp.interior) : (ambient.pad0 & 1u);
+            const uint32_t encoding = env ? uint32_t(env->stamp.encoding) : ((ambient.pad0 >> 1u) & 3u);
+            slot->environmentContentRevision = env ? NativeIBL::Policy::EnvironmentContentKey(
+                env->stamp.epoch, env->revision, encoding, baseCube ? baseCube->revision : 0u,
+                reflectionCube ? reflectionCube->revision : 0u, skyCube ? skyCube->revision : 0u) : 0u;
             const auto& raster = *slot->material->raster;
             auto* cmd = slot->commands.get();
             const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -344,9 +353,9 @@ namespace DX12Native
             depthView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; depthView.Texture2D.MipLevels = 1;
             auto* depth = raster.depth->resource.get();
             device->CreateShaderResourceView(depth, &depthView, cpu(0));
-            CubeView(device, env.base.get(), cpu(1));
-            CubeView(device, env.reflection ? env.reflection.get() : env.base.get(), cpu(2));
-            CubeView(device, env.sky ? env.sky.get() : env.base.get(), cpu(3));
+            CubeView(device, baseCube.get(), cpu(1));
+            CubeView(device, reflectionCube ? reflectionCube.get() : baseCube.get(), cpu(2));
+            CubeView(device, skyCube.get(), cpu(3));
             const auto* scene = hasSecondary ? slot->material->scene.get() : nullptr;
             const auto& sceneEvaluation = scene ? *scene->materialEvaluation : *slot->material->rasterMaterialEvaluation;
             sceneEvaluation.WriteTextureViews(device, cpu(4));
@@ -387,12 +396,12 @@ namespace DX12Native
                 Transition(cmd, resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
                 return sh;
             };
-            slot->baseSH = needsBaseSH ? (projectBase ? project(env.base, 1) : baseCache) : nullptr;
-            slot->skySH = needsSkySH ? (projectSky ? project(env.sky, 3) : skyCache) : nullptr;
+            slot->baseSH = needsBaseSH ? (projectBase ? project(baseCube, 1) : baseCache) : nullptr;
+            slot->skySH = needsSkySH ? (projectSky ? project(skyCube, 3) : skyCache) : nullptr;
             const Constants constants{ raster.camera.CameraProjInverse, raster.camera.CameraViewInverse,
-                width, height, slot->material->rowPitch, slot->rowPitch, enabled, available, env.base ? env.base->mipCount : 0u,
-                env.reflection ? env.reflection->mipCount : 0u, environmentScale, skyScale,
-                env.stamp.interior ? 1u : 0u, uint32_t(env.stamp.encoding), ambient,
+                width, height, slot->material->rowPitch, slot->rowPitch, enabled, available, baseCube ? baseCube->mipCount : 0u,
+                reflectionCube ? reflectionCube->mipCount : 0u, environmentScale, skyScale,
+                interior, encoding, ambient,
                 raster.camera.CameraPosAdjust, scene ? sceneEvaluation.instanceCount : 0u, slot->characters ? 1u : 0u, slot->quality, slot->frame,
                 raster.camera.CameraProj, raster.camera.CameraView, slot->screenSpaceReflections ? 1u : 0u,
                 slot->screenSpaceReflections ? slot->ssrDirect->rowPitch : 0u, slot->material->rayIdentityRowPitch,
@@ -407,8 +416,8 @@ namespace DX12Native
             void* mapped = nullptr; const D3D12_RANGE noRead{};
             Eval::Check(slot->constants->Map(0, &noRead, &mapped));
             std::memcpy(mapped, &constants, sizeof(constants)); slot->constants->Unmap(0, nullptr);
-            auto* base = env.base ? env.base->resource.get() : nullptr;
-            auto* reflection = env.reflection ? env.reflection->resource.get() : base;
+            auto* base = baseCube ? baseCube->resource.get() : nullptr;
+            auto* reflection = reflectionCube ? reflectionCube->resource.get() : base;
             Transition(cmd, depth, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (base) Transition(cmd, base, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (reflection != base) Transition(cmd, reflection, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -454,9 +463,10 @@ namespace DX12Native
             Eval::Check(cmd->Close());
             Eval::Check(backend.commandQueue->Wait(slot->material->producerFence.get(), slot->material->producerValue));
             if (slot->characters) Eval::Check(backend.commandQueue->Wait(slot->characters->readyFence.get(), slot->characters->readyValue));
-            Eval::Check(backend.commandQueue->Wait(env.producerFence.get(), env.producerValue));
-            // Sky has a separate acquisition fence; base/reflection use the completed generation.
-            if (env.sky) Eval::Check(backend.commandQueue->Wait(env.sky->readyFence.get(), env.sky->readyValue));
+            if (env && (baseCube || skyCube))
+                Eval::Check(backend.commandQueue->Wait(env->producerFence.get(), env->producerValue));
+            // Sky has a separate acquisition fence; only admitted sources are waited on.
+            if (skyCube) Eval::Check(backend.commandQueue->Wait(skyCube->readyFence.get(), skyCube->readyValue));
             if (projection) Eval::Check(backend.commandQueue->Wait(projection->readyFence.get(),projection->readyValue));
             if (slot->screenSpaceReflections) {
                 Eval::Check(backend.commandQueue->Wait(slot->ssrDirect->readyFence.get(), slot->ssrDirect->readyValue));
