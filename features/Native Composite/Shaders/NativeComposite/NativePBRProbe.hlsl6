@@ -439,8 +439,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     // CPU row bits originate from the engine textureIsSnow array and
     // exact-path-verified borrowed seam sources. Never use PackedSnow or
     // the snow-normal mask enable bit as a coverage fraction.
-    const bool proceduralTerrain=NATIVE_PROCEDURAL_SNOW!=0 &&
-        ((raw.pixelDescriptor>>24u)&63u)==8u && snowMask!=0u;
+    const bool proceduralTerrain=snowMask!=0u;
     NativeSnowSurface terrainSnow=(NativeSnowSurface)0;
     bool terrainSnowReady=false;
     if(proceduralTerrain) {
@@ -723,7 +722,10 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
                 parameter=parameter*parameter*(3.0-2.0*parameter)*0.8;
                 float fade=0.8333333*(parameter*(0.37-mask)+mask)+0.37;
                 if (all(isfinite(c)) && isfinite(fade) && isfinite(factor)) {
-                    blended.color.rgb=lerp(blended.color.rgb,c*fade,factor);
+                    float nativeShare=terrainSnowReady?saturate(proceduralWeight/used):0.0;
+                    float3 snowContribution=terrainSnow.diffuseReflectance*nativeShare;
+                    blended.color.rgb=snowContribution+lerp(max(blended.color.rgb-snowContribution,0.0),c*fade*(1.0-nativeShare),factor);
+                    factor*=1.0-nativeShare;
                     blended.normal.xyz=normalize(lerp(blended.normal.xyz,raw.normal,factor));
                     blended.normal.w=lerp(blended.normal.w,1.0,factor);
                     blended.f0*=1.0-factor;
@@ -736,9 +738,14 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         }
     }
     float3 prior=blended.color.rgb;
-    blended.color.rgb*=terrainTint*lerp(1.0.xxx,float3(0.86,0.89,0.93),saturate(raw.packedSnow));
+    float nativeShare=terrainSnowReady?saturate(proceduralWeight/used):0.0;
+    float3 snowContribution=terrainSnow.diffuseReflectance*nativeShare;
+    float snowRoughness=terrainSnow.roughness*nativeShare;
+    blended.color.rgb=snowContribution+max(prior-snowContribution,0.0)*
+        terrainTint*lerp(1.0.xxx,float3(0.86,0.89,0.93),saturate(raw.packedSnow));
     blended.f0.rgb=max(blended.f0.rgb+(blended.color.rgb-prior)*saturate(blended.f0.a),0.0);
-    blended.normal.w=clamp(blended.normal.w*lerp(1.0,0.8,saturate(raw.packedSnow)),0.045,1.0);
+    blended.normal.w=clamp(snowRoughness+max(blended.normal.w-snowRoughness,0.0)*
+        lerp(1.0,0.8,saturate(raw.packedSnow)),0.045,1.0);
     blended.color.a=SurfaceFeatureLimited;
     rawUsed=true;
     return blended;

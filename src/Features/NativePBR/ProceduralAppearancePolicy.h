@@ -21,7 +21,7 @@ namespace NativePBR
 	}
 
 	// Additional authored projector equations: TreeAnim and LODObjectHD.
-	// These are raster-only and retain appearance resources until validated.
+	// These are raster-only; their authored coverage is independent of appearance.
 	inline constexpr bool IsSpecialSnowProjector(uint32_t descriptor)
 	{
 		const uint32_t technique=(descriptor>>24u)&63u;

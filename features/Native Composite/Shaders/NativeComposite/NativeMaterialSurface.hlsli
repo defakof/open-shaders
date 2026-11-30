@@ -929,7 +929,6 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     if(snowCoverage>0.0) {
         if(result.authoredEnvironment.a==1.0) result.authoredEnvironment.rgb*=1.0-snowCoverage;
         float3 snowBase=snow.diffuseReflectance;
-        if((binding.flags&1u)!=0u) snowBase*=SrgbToLinear(color);
         result.color.rgb=lerp(result.color.rgb,snowBase,snowCoverage);
         float3 mixture=lerp(result.normal.xyz,snow.normal,snowCoverage);
         result.normal.xyz=dot(mixture,mixture)>1e-8?normalize(mixture):snow.normal;

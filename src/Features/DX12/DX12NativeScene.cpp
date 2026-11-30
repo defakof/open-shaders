@@ -2580,16 +2580,14 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			inputs.back().extraSamplerModes=observation.extraData;
 			inputs.back().snowBinding=observation.snowBinding;
 			inputs.back().snowSource=observation.snowSource;
-			// Retire only the three appearance roles of the same ordinary
-			// snow projector whose coverage consumer is procedural. Keep
+			// Retire the three appearance roles for each classified snow
+			// projector whose coverage consumer is procedural. Keep
 			// authored mask, constants and all engine-owned views.
 			const bool ordinarySnow=NativePBR::IsOrdinarySnowProjector(observation.descriptor);
 			const bool specialSnow=NativePBR::IsSpecialSnowProjector(observation.descriptor);
 			if (!terrain && (ordinarySnow || specialSnow)) {
 				auto& input = inputs.back();
-				// Special routes retain their existing resource contract until their acquisition is verified.
-				const auto mode=specialSnow && snowAppearance==NativePBR::ProjectedSnowAppearance::ProceduralRetire?
-					NativePBR::ProjectedSnowAppearance::ProceduralRetain:snowAppearance;
+				const auto mode=snowAppearance;
 				input.samplerModes = NativePBR::PackProjectedSnowPolicy(input.samplerModes, mode);
 				const auto ordinal=draws.drawRecords[projectionDraw.rasterDraw-1u].materialOrdinal;
 				if (ordinal && ordinal<=draws.materialSources.size() && draws.materialSources[ordinal-1u] &&
@@ -2597,7 +2595,7 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 					input.samplerModes|=NativePBR::kProjectedSnowStationaryCoordinates;
 				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
 					input.samplerModes|=NativePBR::kProjectedSnowReducedDetail;
-				if (ordinarySnow && mode == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
+				if (mode == NativePBR::ProjectedSnowAppearance::ProceduralRetire) {
 					for (size_t role = 0; role < 3u; ++role) {
 						if (input.views[role]) ++input.retiredAppearanceRoles;
 						input.views[role] = nullptr;

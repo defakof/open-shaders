@@ -71,7 +71,7 @@ namespace DX12Native
 		const bool legacyParallax = !pbr && (flags & kParallax) != 0;
 		const bool multilayer = !pbr && (HasFlag(flags, F::kMultiLayerParallax) || source.legacy.multilayerDeclared);
 		const uint64_t liveFlags = flags | source.observedShaderFlags;
-		// Only an explicitly opted-in raster recipe with a captured opaque
+		// Only a classified recipe with a captured opaque
 		// geometry witness may omit appearance resources. Preserve alpha,
 		// projection, real displacement and unsupported technique exclusions.
 		const bool earlyIce = !pbr && iceProfile >= 2u &&

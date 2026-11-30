@@ -96,9 +96,9 @@ bool NativeApplyProjection(uint row,uint instance,float3 worldPosition,float3 wo
         bool rowSnow=rowTechnique==lightingTechnique &&
             (rowDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
             (rowDescriptor&(1u<<1u))==0u;
-        if(!rowSnow || !snowClassified || (special && snowPolicy==3u)) return false;
+        if(!rowSnow || !snowClassified) return false;
     }
-    bool snowProjector=snowClassified && (snowPolicy!=0u?snowPolicy>=2u:NATIVE_PROCEDURAL_SNOW!=0);
+    bool snowProjector=snowClassified;
     float weight=scales.w<=0.5 ? (coverage>0.0?1.0:0.0) : smoothstep(0.0,1.0,5.0*(0.1+coverage));
     if (snowProjector) {
         // Coverage was computed with the original mapped base normal and
