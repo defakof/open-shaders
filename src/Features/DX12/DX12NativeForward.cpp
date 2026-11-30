@@ -632,12 +632,12 @@ namespace DX12Native
             slot.waterMaterialCount=0;
         }
         if(slot.waterMaterialCount<countMaterials){
-            const size_t first=slot.waterMaterialCount*sizeof(WaterMaterial), last=countMaterials*sizeof(WaterMaterial);
+            const size_t beginByteOffset=slot.waterMaterialCount*sizeof(WaterMaterial), endByteOffset=countMaterials*sizeof(WaterMaterial);
             const D3D12_RANGE noRead{};
             void* mapped=nullptr;
             DX::ThrowIfFailed(slot.waterMaterialBuffer->Map(0,&noRead,&mapped));
-            std::memcpy(static_cast<char*>(mapped)+first,waterMaterials.data()+slot.waterMaterialCount,last-first);
-            const D3D12_RANGE written{first,last};
+            std::memcpy(static_cast<char*>(mapped)+beginByteOffset,waterMaterials.data()+slot.waterMaterialCount,endByteOffset-beginByteOffset);
+            const D3D12_RANGE written{beginByteOffset,endByteOffset};
             slot.waterMaterialBuffer->Unmap(0,&written);
             slot.waterMaterialCount=countMaterials;
         }
