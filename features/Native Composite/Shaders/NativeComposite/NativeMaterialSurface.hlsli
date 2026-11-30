@@ -452,9 +452,16 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
         all(isfinite(raw.fresnelControls)) && all(isfinite(raw.fresnelScalars));
     const float minF0=vf?saturate(raw.fresnelControls.z):0.0;
     const bool specularEvidence=legacyMaterial && (material.controls.y&(1u<<11u))!=0u;
+    // Mask classification and local reflectance are independent: a height-only
+    // CM mask can displace UVs without providing complex specular parameters.
+    const bool complexReflectance=legacyMask && complexMask &&
+        legacyPacked.g>NativeExtendedMaterialMath::MaskEpsilon;
     const float gloss=saturate(normalTexel.a);
     if(vf && specularEvidence) {
+        // Baseline modulates the authored shininess before converting it to
+        // roughness, including when the local environment weight is zero.
         float shininess=max(material.coatColor.w,0.0);
+        if(complexReflectance) shininess*=saturate(legacyPacked.g);
         float roughShininess=pow(2.0/(shininess+2.0),0.25);
         float roughSpecular=(1.0-gloss)*(1.0-gloss);
         roughness=lerp(roughShininess,roughSpecular,saturate(raw.fresnelScalars.y)*(1.0-gloss));
@@ -464,12 +471,18 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     if (legacyMask) {
         const bool environmentEvidence=(material.controls.y&(1u<<12u))!=0u;
         const float strength=saturate(environmentEvidence?material.fuzzColor.x*(material.fuzzColor.z>0.5?legacyPacked.r:gloss):legacyPacked.r);
-        if (complexMask && legacyPacked.g>NativeExtendedMaterialMath::MaskEpsilon) {
+        if (complexReflectance) {
+            // The native BRDF attenuates diffuse by (1-metallic), matching
+            // baseline CM's diffuse removal without pre-multiplying it twice.
             metallic=saturate(legacyPacked.b);
-            roughness=clamp(1.0-saturate(legacyPacked.g),0.045,1.0);
-            float3 complexF0=lerp(1.0.xxx,base,metallic);
-            if(vf) complexF0=saturate(complexF0*raw.fresnelControls.y);
-            f0=lerp(f0,complexF0,strength);
+            // The baseline overrides roughness inside the positive environment
+            // contribution branch. Zero weight retains the substrate response.
+            if(strength>0.0) {
+                roughness=clamp(1.0-saturate(legacyPacked.g),0.045,1.0);
+                float3 complexF0=lerp(1.0.xxx,base,metallic);
+                if(vf) complexF0=saturate(complexF0*raw.fresnelControls.y);
+                f0=lerp(f0,complexF0,strength);
+            }
         } else {
             // Native environment-mask conversion; authored cubemap radiance
             // is not present in this recipe and must not be fabricated.
