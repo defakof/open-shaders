@@ -25,6 +25,9 @@ namespace DX12Native
             winrt::com_ptr<ID3D12Fence> fence;
             uint64_t ready = 0;
             uint32_t frame = 0, width = 0, height = 0;
+            // Color is valid even when individual forward contributions are unavailable.
+            bool forwardComplete = false;
+            size_t unresolvedBoundaries = 0;
         };
         struct DrawScope
         {
