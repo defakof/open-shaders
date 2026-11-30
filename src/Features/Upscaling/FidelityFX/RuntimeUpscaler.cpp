@@ -1177,8 +1177,9 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 
 	const auto composite = upscaling.nativeCompositeFrame;
 	const auto prepared = upscaling.nativePreparedFrame;
-	const bool fullNative = globals::features::dx12Control.UsesExclusiveMaterials();
-	const bool nativeColor = !globals::game::isVR && composite && composite->valid &&
+	const bool engineMapView = globals::features::dx12Control.UsesExclusiveMaterials() && state->IsWorldMap3DOpen();
+	const bool fullNative = globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView;
+	const bool nativeColor = !engineMapView && !globals::game::isVR && composite && composite->valid &&
 	                         composite->color && composite->producerFence &&
 	                         composite->producerValue && composite->frame == state->frameCount &&
 	                         composite->width == a_renderWidth && composite->height == a_renderHeight &&
@@ -1212,10 +1213,10 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 	CS_GPU_PASS_INDEXED(globals::game::isVR ? 1 + a_contextIndex : 0,
 		"Upscaling::RuntimeUpscalerDispatch", "Upscaling::RuntimeUpscalerDispatch Eye 0", "Upscaling::RuntimeUpscalerDispatch Eye 1");
 
-	const bool directGuides = prepared && prepared->Matches(state->frameCount, a_renderWidth, a_renderHeight,
+	const bool directGuides = !engineMapView && prepared && prepared->Matches(state->frameCount, a_renderWidth, a_renderHeight,
 		swapChain.d3d12Device.get(), { a_depth, a_motionVectors, a_reactiveMask, a_transparencyCompositionMask });
 	if (directGuides) commandContext->prepared = prepared->guides;
-	const bool frameParameters = prepared && prepared->MatchesFrame(state->frameCount, a_renderWidth, a_renderHeight);
+	const bool frameParameters = !engineMapView && prepared && prepared->MatchesFrame(state->frameCount, a_renderWidth, a_renderHeight);
 	const auto guide = [&](size_t index, WrappedResource* fallback) {
 		return directGuides ? prepared->guides->resources[index].get() : fallback->resource.get();
 	};
@@ -1296,7 +1297,8 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 			dispatchParameters.preExposure = frameParameters ? prepared->preExposure : 1.0f;
 			// Preserve the baseline menu-camera reset and independent provider
 			// fallback reset below; no diagnostic preview history exists.
-			dispatchParameters.reset = state->IsMainOrLoadingMenuOpen() && !upscaling.menuCameraMVsValid;
+			// The map has no native gameplay reprojection publication. Never accumulate its history with gameplay.
+			dispatchParameters.reset = engineMapView || (state->IsMainOrLoadingMenuOpen() && !upscaling.menuCameraMVsValid);
 			dispatchParameters.cameraNear = frameParameters ? prepared->cameraNear : *globals::game::cameraNear;
 			dispatchParameters.cameraFar = frameParameters ? prepared->cameraFar : *globals::game::cameraFar;
 			dispatchParameters.cameraFovAngleVertical = frameParameters ? prepared->cameraFov : Util::GetVerticalFOVRad();
@@ -1422,7 +1424,7 @@ bool FidelityFX::UpscaleRegion(uint32_t a_contextIndex, ID3D11Resource* a_color,
 	const auto preparedFrame = globals::features::upscaling.nativePreparedFrame;
 	const auto* currentState = globals::state;
 	const bool fullNativeWorld = globals::features::dx12Control.UsesExclusiveMaterials() &&
-		currentState && !globals::game::isVR;
+		currentState && !currentState->IsWorldMap3DOpen() && !globals::game::isVR;
 	const bool coherentWorld = fullNativeWorld && preparedFrame &&
 		preparedFrame->MatchesColor(globals::features::upscaling.nativeCompositeFrame) &&
 		preparedFrame->MatchesInputs(currentState->frameCount,a_renderWidth,a_renderHeight,

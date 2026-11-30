@@ -523,11 +523,12 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport, uint32_t eye
 	slConstants.cameraFar = *globals::game::cameraFar;
 
 	// The per-frame camera cache holds whichever camera uploaded last, often the first-person camera, which breaks DLSS-G's background reprojection.
-	const bool fullNativeWorld = globals::features::dx12Control.UsesExclusiveMaterials() && state->worldRenderedThisFrame && !globals::game::isVR;
+	const bool engineMapView = globals::features::dx12Control.UsesExclusiveMaterials() && state->IsWorldMap3DOpen();
+	const bool fullNativeWorld = globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView && state->worldRenderedThisFrame && !globals::game::isVR;
 	std::optional<UpscalingCamera::CameraFrame> camera;
 	std::shared_ptr<const DX12Native::NativeWorldFrame> world;
 	const auto prepared = globals::features::upscaling.nativePreparedFrame;
-	const bool nativePrepared = globals::features::dx12Control.UsesExclusiveMaterials() && prepared &&
+	const bool nativePrepared = globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView && prepared &&
 		prepared->frame == state->frameCount && prepared->HasParameters() && eyeIndex == 0u;
 	if (fullNativeWorld && nativePrepared)
 		world = prepared->world;
@@ -543,7 +544,7 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport, uint32_t eye
 			world->camera.CameraViewProjUnjittered, world->camera.CameraPreviousViewProjUnjittered,
 			float3(world->camera.CameraPosAdjust.x, world->camera.CameraPosAdjust.y, world->camera.CameraPosAdjust.z),
 			float3(world->camera.CameraPreviousPosAdjust.x, world->camera.CameraPreviousPosAdjust.y, world->camera.CameraPreviousPosAdjust.z));
-	} else {
+	} else if (!engineMapView) {
 		camera = UpscalingCamera::GetWorldCameraFrame();
 	}
 	if (!camera && fullNativeWorld) {
@@ -589,7 +590,7 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport, uint32_t eye
 	const bool menuReset = state->IsMainOrLoadingMenuOpen() && !upscaling.menuCameraMVsValid;
 	const bool gazeReset = upscaling.foveatedRender.ConsumeGazeEyeReset(eyeIndex);
 	const bool historyReset = std::exchange(pendingHistoryReset, false);
-	slConstants.reset = (menuReset || gazeReset || historyReset || (world && world->resetHistory) || (nativePrepared && prepared->resetHistory)) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+	slConstants.reset = (engineMapView || menuReset || gazeReset || historyReset || (world && world->resetHistory) || (nativePrepared && prepared->resetHistory)) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
 	// Apply foveated mvec scale only when the subrect execute path is actually
 	// running this frame (flag set by ExecuteFoveatedRoute). The standard full-frame
@@ -886,7 +887,8 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 
 	auto screenSize = state->screenSize;
 	auto renderSize = Util::ConvertToDynamic(screenSize);
-	if (globals::features::dx12Control.UsesExclusiveMaterials())
+	const bool engineMapView = globals::features::dx12Control.UsesExclusiveMaterials() && state->IsWorldMap3DOpen();
+	if (globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView)
 		renderSize = globals::features::upscaling.GetNativeRenderSize(state->frameCount, renderSize);
 
 	// PerfMode bridge: when the BSOpenVR size hook is live, state->screenSize
@@ -1009,6 +1011,17 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 		sl::Extent extentIn{ 0, 0, (uint)renderSize.x, (uint)renderSize.y };
 		sl::Extent extentOut{ 0, 0, (uint)displaySize.x, (uint)displaySize.y };
 
+		// The map is an engine-owned menu view, not a Full Native gameplay fallback.
+		if (engineMapView) {
+			const bool evaluated = EvaluateDLSS(viewport, 0,
+				a_upscalingTexture, colorOut, Util::AsReal(depthTexture.texture),
+				a_motionVectors, a_reactiveMask, a_transparencyCompositionMask,
+				extentIn, extentOut, (uint)displaySize.x);
+			// RCAS must not consume a previous gameplay image if map evaluation fails.
+			if (!evaluated && colorOut != a_upscalingTexture)
+				globals::d3d::context->CopyResource(colorOut, a_upscalingTexture);
+			return;
+		}
 		const bool nativeWasActive = upscaling.nativeDLSS.IsActive();
 		if ((upscaling.nativeCompositeFrame || nativeWasActive || upscaling.nativeDLSS.HasPendingReset()) &&
 			upscaling.nativeDLSS.Upscale(colorOut, a_motionVectors, a_reactiveMask, a_transparencyCompositionMask, extentIn, extentOut)) {

@@ -2853,6 +2853,9 @@ bool Upscaling::ShouldPrepareFrameGeneration() const
 {
 	auto* state = globals::state;
 	auto* menu = globals::menu;
+	// The engine-owned map has no native gameplay generation publication.
+	if (state && globals::features::dx12Control.UsesExclusiveMaterials() && state->IsWorldMap3DOpen())
+		return false;
 	const bool menuOpen = (state && state->IsPausedOrMenuOpen(globals::game::ui)) ||
 	                      (menu && menu->ShouldSwallowInput() && !menu->IsPreviewFlying());
 	return IsFrameGenerationDx12PathActive() && settings.frameGenerationMode && (settings.frameGenerationAllowInMenus || !menuOpen);
@@ -3143,6 +3146,10 @@ void Upscaling::PublishNativeFrameParameters(uint32_t width, uint32_t height)
 	using namespace DX12Native;
 	if (!globals::features::dx12Control.WantsMaterialPreparation() || globals::game::isVR || !globals::state || !width || !height)
 		return;
+	if (globals::state->IsWorldMap3DOpen()) {
+		nativePreparedFrame.reset();
+		return;
+	}
 	auto publication = std::make_shared<NativeUpscalerFrame>();
 	publication->frame = globals::state->frameCount;
 	publication->width = width; publication->height = height;
@@ -3332,7 +3339,7 @@ void Upscaling::Upscale()
 			EnsureVRIntermediateTextures();
 
 		auto renderSize = Util::ConvertToDynamic(globals::state->screenSize);
-		if (globals::features::dx12Control.UsesExclusiveMaterials())
+		if (globals::features::dx12Control.UsesExclusiveMaterials() && !globals::state->IsWorldMap3DOpen())
 			renderSize = GetNativeRenderSize(globals::state->frameCount, renderSize);
 		uint32_t numEyes = Util::EyeCount();
 		uint32_t eyeRenderWidth = NR::EyeRenderWidth((uint32_t)renderSize.x, numEyes);
@@ -3882,7 +3889,8 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	auto& upscaling = globals::features::upscaling;
 	auto upscaleMethod = upscaling.GetUpscaleMethod();
 	const auto baselineRenderSize = Util::ConvertToDynamic(globals::state->screenSize);
-	const auto nrRenderSize = globals::features::dx12Control.UsesExclusiveMaterials() ?
+	const bool engineMapView = globals::features::dx12Control.UsesExclusiveMaterials() && globals::state->IsWorldMap3DOpen();
+	const auto nrRenderSize = globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView ?
 		upscaling.GetNativeRenderSize(globals::state->frameCount, baselineRenderSize) : baselineRenderSize;
 	upscaling.neuralRendering.DrawBeforeUpscaling(upscaling.loaded && upscaling.settings.neuralRenderingEnabled, upscaling.settings.neuralRenderingContexts, upscaling.settings.neuralRenderingTuning, uint32_t(a_target), nrRenderSize);
 	upscaling.neuralRendering.CaptureBeforeUpscaling();
@@ -3892,6 +3900,11 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	upscaling.frameGenerationPrepared = false;
 	upscaling.nativeFrameGenerationFrame = UINT32_MAX;
 	upscaling.nativePreparedFrame.reset();
+	if (engineMapView) {
+		upscaling.nativeCompositeFrame.reset();
+		// Gameplay resumes with a new temporal history after the separate map view.
+		upscaling.lastNativeUpscaleFrame = UINT32_MAX;
+	}
 	if (upscaling.ShouldPrepareFrameGeneration()) {
 		if (postProcessing.loaded)
 			postProcessing.ClearBorderMotionVectorsForFrameGen();
@@ -3909,7 +3922,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		DX12Native::lastCompositeShadowResult.store(DX12Native::CompositeShadowResult::NotCaptured, std::memory_order_relaxed);
 	}
 	if (nativeActive && upscaling.loaded && !globals::game::isVR &&
-		!(globals::features::dx12Control.UsesExclusiveMaterials() && globals::state->IsWorldMap3DOpen()) &&
+		!engineMapView &&
 		(globals::features::dx12Control.UsesExclusiveMaterials() ||
 			globals::features::dx12NativeScene.GetFrameNativeMode() != DX12::SCMNativeMode::Disabled) &&
 		globals::game::graphicsState &&
@@ -3936,7 +3949,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 				transfer, shadow, !runtimeFSRReads);
 	}
 
-	if (globals::features::dx12Control.UsesExclusiveMaterials() && !globals::state->IsWorldMap3DOpen())
+	if (globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView)
 		upscaling.PublishNativeFrameParameters(uint32_t(nrRenderSize.x), uint32_t(nrRenderSize.y));
 	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA) {
 		upscaling.PerformUpscaling();
