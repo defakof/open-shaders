@@ -125,6 +125,30 @@ float4 NativeCubeBilinear(uint index,uint face,float2 uv,uint width,uint mip)
         NativeCubeSeamTap(index,face,cell+int2(1,1),extent,mip),f.x);
     return lerp(top,bottom,f.y);
 }
+// Project adjacent reflection rays onto the center face, even when they
+// cross a seam. This is the local derivative of the cube's face mapping;
+// filtering itself still reprojects out-of-face taps through the DDS array.
+float2 NativeCubeFaceUV(uint face,float3 d)
+{
+    float denominator=face<2u?abs(d.x):(face<4u?abs(d.y):abs(d.z));
+    float2 uv;
+    if(face==0u) uv=float2(-d.z,-d.y);
+    else if(face==1u) uv=float2(d.z,-d.y);
+    else if(face==2u) uv=float2(d.x,d.z);
+    else if(face==3u) uv=float2(d.x,-d.z);
+    else if(face==4u) uv=float2(d.x,-d.y);
+    else uv=float2(-d.x,-d.y);
+    return uv/max(denominator,1e-6)*0.5+0.5;
+}
+float NativeAuthoredCubeMip(float3 direction,float3 directionX,float3 directionY,uint width,float bias)
+{
+    uint face; float2 uv;
+    NativeCubeProject(direction,face,uv);
+    float2 dx=(NativeCubeFaceUV(face,directionX)-uv)*float(width);
+    float2 dy=(NativeCubeFaceUV(face,directionY)-uv)*float(width);
+    float footprint=max(dot(dx,dx),dot(dy,dy));
+    return isfinite(footprint)?0.5*log2(max(footprint,1e-8))+bias:bias;
+}
 float4 NativeAuthoredCubeDirection(uint index,float3 d,float mip,uint width,uint levels)
 {
     uint face; float2 uv;

@@ -521,6 +521,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     if(heightValid) blended.wetnessContact=terrainContact;
     float used=0.0, snowAlpha=0.0, proceduralWeight=0.0;
     bool snowAlphaComplete=true;
+    bool environmentPresent=false, environmentComplete=true;
     // Keep the full material evaluator in a bounded loop instead of cloning
     // eight conditional structured-buffer loads into DXIL handle PHIs.
     [loop] for (uint layer=0u; layer<8u; ++layer) {
@@ -561,7 +562,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         NativeSpecializedEvaluation layerSpecialized;
 #endif
         Sample surface=EvaluateMaterialTriangle(binding,material,tri,0u,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
-            identity,identity,MaterialPolicy&0x00ffff02u,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
+            identity,identity,MaterialPolicy&0x00ffff82u,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
             ,layerSpecialized
 #endif
@@ -587,6 +588,10 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         blended.normal+=surface.normal*weight;
         blended.f0+=surface.f0*weight;
         blended.emission+=surface.emission*weight;
+        if(surface.authoredEnvironment.a==1.0 && all(isfinite(surface.authoredEnvironment))) {
+            blended.authoredEnvironment.rgb+=surface.authoredEnvironment.rgb*weight;
+            environmentPresent=true;
+        } else if(surface.authoredEnvironment.a!=0.0) environmentComplete=false;
         blended.proceduralFlags|=surface.proceduralFlags&(ProceduralIceEvaluated|ProceduralIceDetailed);
         used+=weight;
     }
@@ -594,6 +599,8 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
     blended.color.rgb/=used;
     blended.normal=float4(normalize(blended.normal.xyz),clamp(blended.normal.w/used,0.045,1.0));
     blended.f0/=used; blended.emission/=used;
+    blended.authoredEnvironment.rgb/=used;
+    blended.authoredEnvironment.a=environmentComplete?(environmentPresent?1.0:0.0):-1.0;
     if (terrainSnowReady) {
         blended.proceduralFlags|=ProceduralSnowEvaluated;
         blended.snowCoverage=saturate(proceduralWeight/used);
@@ -683,6 +690,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
                     blended.normal.w=lerp(blended.normal.w,1.0,factor);
                     blended.f0*=1.0-factor;
                     blended.emission.rgb*=1.0-factor;
+                    blended.authoredEnvironment.rgb*=1.0-factor;
                     blended.wetnessContact.y*=1.0-factor;
                 }
             }
@@ -1355,14 +1363,16 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     uint address=prepared*48u;
                     needsMaterialFootprint=NATIVE_PROCEDURAL_SNOW!=0 &&
                         RasterLandscapeRows.Load(address+36u)!=0u;
-                    if(!needsMaterialFootprint && NATIVE_PROCEDURAL_ICE!=0) {
+                    if(!needsMaterialFootprint) {
                         [loop] for(uint layer=0u;layer<8u;++layer) {
                             uint bi=RasterLandscapeRows.Load(address+layer*4u);
                             if(bi>=RasterBindingCount) continue;
                             Binding binding=RasterMaterialBindings[bi];
                             if(binding.materialIndex>=RasterRecordCount) continue;
-                            uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
-                            if(profile>=NativeIceClear && profile<=NativeIceFractured) {
+                            uint layerControls=RasterMaterialRecords[binding.materialIndex].controls.y;
+                            uint profile=(layerControls>>24u)&7u;
+                            if((layerControls&(1u<<30u))!=0u ||
+                               (NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured)) {
                                 needsMaterialFootprint=true; break;
                             }
                         }
@@ -1372,7 +1382,8 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
                     if(binding.materialIndex<RasterRecordCount) {
                         uint profile=(RasterMaterialRecords[binding.materialIndex].controls.y>>24u)&7u;
                         uint controls=RasterMaterialRecords[binding.materialIndex].controls.y;
-                        needsMaterialFootprint=needsMaterialFootprint || (NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured &&
+                        needsMaterialFootprint=needsMaterialFootprint || (controls&(1u<<30u))!=0u ||
+                            (NATIVE_PROCEDURAL_ICE!=0 && profile>=NativeIceClear && profile<=NativeIceFractured &&
                             (controls&(1u<<28u))!=0u);
                         needsWarp=(MaterialPolicy&3u)!=0u && ParallaxWarpFixEnabled!=0u &&
                             (binding.flags&SurfaceParallaxReadyBinding)!=0u && (binding.flags&512u)==0u &&

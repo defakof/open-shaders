@@ -557,8 +557,38 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                     all(isfinite(reflectionNormal)) && dot(reflectionNormal,reflectionNormal)>1e-8;
             }
             if(directionReady) {
-                float3 direction=reflect(-normalize(viewWorld),normalize(reflectionNormal));
-                float4 authored=NativeAuthoredCubeDirection(cube,direction,mipBias,cubeWidth,cubeLevels);
+                reflectionNormal=normalize(reflectionNormal);
+                float3 direction=reflect(-normalize(viewWorld),reflectionNormal);
+                // Primary compute has explicit neighboring camera rays instead
+                // of pixel-shader implicit cube derivatives. Secondary hits
+                // retain their conservative ray-cone LOD in mipBias.
+                float cubeMip=mipBias;
+                if(triData.rasterLocal && raw.valid && all(isfinite(rayOffsetX)) &&
+                   all(isfinite(rayOffsetY)) && dot(rayOffsetX,rayOffsetX)>0.0 &&
+                   dot(rayOffsetY,rayOffsetY)>0.0) {
+                    float3 vx=mul(objectToWorld,-(rayObject+rayOffsetX));
+                    float3 vy=mul(objectToWorld,-(rayObject+rayOffsetY));
+                    float3 nx=reflectionNormal,ny=reflectionNormal;
+                    // Recover mapped-normal variation from the resident
+                    // normal texture and original explicit UV derivatives.
+                    // Eye/model-space/projected normals retain central evidence.
+                    if(!eyeMaterial && !modelSpace && !projectionApplied) {
+                        float3 mx=NativeSurfaceTex(material.textures[0].z,uv+raw.dx,material.properties.z,raw,mipBias).xyz*2.0-1.0;
+                        float3 my=NativeSurfaceTex(material.textures[0].z,uv+raw.dy,material.properties.z,raw,mipBias).xyz*2.0-1.0;
+                        if((binding.flags&256u)!=0u) {
+                            mx.z=sqrt(saturate(1.0-dot(mx.xy,mx.xy)));
+                            my.z=sqrt(saturate(1.0-dot(my.xy,my.xy)));
+                        }
+                        float3 candidateX=mul(t*mx.x+b*mx.y+n*mx.z,worldToObject);
+                        float3 candidateY=mul(t*my.x+b*my.y+n*my.z,worldToObject);
+                        if(all(isfinite(candidateX)) && dot(candidateX,candidateX)>1e-8) nx=normalize(candidateX);
+                        if(all(isfinite(candidateY)) && dot(candidateY,candidateY)>1e-8) ny=normalize(candidateY);
+                    }
+                    if(all(isfinite(vx)) && all(isfinite(vy)) && dot(vx,vx)>1e-8 && dot(vy,vy)>1e-8)
+                        cubeMip=NativeAuthoredCubeMip(direction,reflect(-normalize(vx),nx),
+                            reflect(-normalize(vy),ny),cubeWidth,mipBias);
+                }
+                float4 authored=NativeAuthoredCubeDirection(cube,direction,cubeMip,cubeWidth,cubeLevels);
                 float3 coefficient=NativeAuthoredEnvironmentColor(authored.rgb,materialPolicy)*strength;
                 if(all(isfinite(coefficient)) && all(coefficient<=65504.0))
                     result.authoredEnvironment=float4(coefficient,1.0);
