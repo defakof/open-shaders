@@ -371,11 +371,13 @@ bool IntersectRasterCandidate(uint2 identity, float3 origin, float3 direction, f
 }
 
 
+#ifdef NATIVE_SNOW_COVERAGE_BAKE
 /* One-time stationary geometry coverage acquisition. The first dispatch
  * measures the authored mask and normal-map texel density per triangle.
  * The second dispatch resolves coverage in that triangle's barycentric
  * lattice, independently of camera, raster visibility, quality and time.
  * b2 and u2 are reused only by this separate entry point. */
+cbuffer SnowBakeInputs : register(b2) { uint SnowBakeInstance; uint SnowBakeRowAndMode; uint SnowBakeRange; };
 void NativeSnowBakeReject(bool measure,uint primitive,uint lane)
 {
     if(measure) ScreenOutput.Store(primitive*4u,0xffffffffu);
@@ -384,18 +386,18 @@ void NativeSnowBakeReject(bool measure,uint primitive,uint lane)
 [numthreads(64,1,1)]
 void bakeSnowCoverage(uint3 group : SV_GroupID,uint lane : SV_GroupIndex)
 {
-    uint instance=SpecializedCapacity;
-    bool measure=(SpecializedEnabled&0x80000000u)!=0u;
-    uint row=SpecializedEnabled&0x7fffffffu;
-    uint linear=(group.x+group.y*65535u)*64u+lane;
-    uint primitive=linear, word=0u, outputByte=0u;
+    uint instance=SnowBakeInstance;
+    bool measure=(SnowBakeRowAndMode&0x80000000u)!=0u;
+    uint row=SnowBakeRowAndMode&0x7fffffffu;
+    uint dispatchIndex=(group.x+group.y*65535u)*64u+lane;
+    uint primitive=dispatchIndex, word=0u, outputByte=0u;
     if(measure) {
-        if(primitive>=SpecializedTileMode) return;
+        if(primitive>=SnowBakeRange) return;
     } else {
         uint primitives=ScreenOutput.Load(4u);
         uint headerBytes=8u+primitives*8u;
-        if(linear>=ScreenOutput.Load(headerBytes)) return;
-        uint globalByte=(SpecializedTileMode+linear)*4u;
+        if(dispatchIndex>=ScreenOutput.Load(headerBytes)) return;
+        uint globalByte=(SnowBakeRange+dispatchIndex)*4u;
         uint lo=0u, hi=primitives;
         [loop] while(lo+1u<hi) {
             uint mid=lo+(hi-lo)/2u;
@@ -403,7 +405,7 @@ void bakeSnowCoverage(uint3 group : SV_GroupID,uint lane : SV_GroupIndex)
         }
         primitive=lo;
         word=(globalByte-ScreenOutput.Load(8u+primitive*8u))/4u;
-        outputByte=headerBytes+4u+linear*4u;
+        outputByte=headerBytes+4u+dispatchIndex*4u;
     }
     if(instance>=InstanceCount || instance>=TransformCount || row>=ProjectionRowCount) {
         NativeSnowBakeReject(measure,primitive,lane); return;
@@ -526,6 +528,8 @@ void bakeSnowCoverage(uint3 group : SV_GroupID,uint lane : SV_GroupIndex)
         ScreenOutput.Store(outputByte,packed);
     }
 }
+
+#endif
 
 // Native per-pixel form of the original Terrain Variation triangular lattice.
 // The same offsets apply to every material role and height march. Unlike the
