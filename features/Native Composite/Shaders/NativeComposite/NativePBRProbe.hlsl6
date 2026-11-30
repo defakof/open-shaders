@@ -478,7 +478,7 @@ Sample EvaluateRasterLandscape(RawRasterSurface raw, float3 viewRay, float dista
         NativeSpecializedEvaluation layerSpecialized;
 #endif
         Sample surface=EvaluateMaterialTriangle(binding,material,tri,0u,float3(1,0,0),viewRay,worldDx,worldDy,1.0,distance,
-            identity,identity,MaterialPolicy&2u,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
+            identity,identity,MaterialPolicy&0x00ffff02u,false,false,MaterialMipBias,0xffffffffu,worldPosition,0.0,raw,sampled,unusedCoat,unusedShadow
 #ifdef NATIVE_SPECIALIZED_V2_PRODUCER
             ,layerSpecialized
 #endif
