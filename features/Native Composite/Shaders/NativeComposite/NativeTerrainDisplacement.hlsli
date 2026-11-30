@@ -94,10 +94,11 @@ float NativeTerrainBaseMip(uint index,float2 dx,float2 dy,float bias)
     float footprint=min(dot(x,x),dot(y,y));
     return isfinite(footprint)?floor(max(0.5*log2(max(footprint,1.0))+bias,0.0)):0.0;
 }
-float2 NativeTerrainMarch(NativeTerrainField f,float2 uv,float3 viewTS,float distance,float mip,
+float2 NativeTerrainMarchWithContact(NativeTerrainField f,float2 uv,float3 viewTS,float distance,float mip,
     float flatten,float curvatureScale,float4 variation,float tapWeight,float inputWeights[8],
-    bool legacyOnly,bool blendEnabled,out float weights[8],out bool valid)
+    bool legacyOnly,bool blendEnabled,out float weights[8],out bool valid,out float2 contactEvidence)
 {
+    contactEvidence=float2(0.5,0.0);
     [unroll] for(uint i=0u;i<8u;++i) weights[i]=inputWeights[i];
     valid=f.complete;
     if(!valid) return uv;
@@ -131,9 +132,26 @@ float2 NativeTerrainMarch(NativeTerrainField f,float2 uv,float3 viewTS,float dis
             float d0=prev-prevH,d1=bound-h;
             float contact=abs(d0-d1)>1e-6?lerp(prev,bound,saturate(d0/(d0-d1))):bound;
             result=lerp(uv+travel*(saturate(contact)-0.5),uv,fade*fade);
+            // Contact uses the same normalized bound as the resolved march.
+            // Fade its influence with the displacement, not shadow admission.
+            if(isfinite(contact) && all(isfinite(result)))
+                contactEvidence=float2(saturate(contact),(1.0-fade*fade)*smoothstep(0.0,0.01,maxWeighted));
         }
     }
     if(blend>0.0 && maxWeighted>0.0) NativeTerrainEvaluate(f,result,mip,variation,tapWeight,inputWeights,blend,weights,valid);
-    return valid&&all(isfinite(result))?result:uv;
+    if(!valid || !all(isfinite(result))) {
+        contactEvidence=float2(0.5,0.0);
+        return uv;
+    }
+    return result;
+}
+// Keep existing callers source-compatible; only the material consumer needs contact.
+float2 NativeTerrainMarch(NativeTerrainField f,float2 uv,float3 viewTS,float distance,float mip,
+    float flatten,float curvatureScale,float4 variation,float tapWeight,float inputWeights[8],
+    bool legacyOnly,bool blendEnabled,out float weights[8],out bool valid)
+{
+    float2 unusedContact;
+    return NativeTerrainMarchWithContact(f,uv,viewTS,distance,mip,flatten,curvatureScale,variation,tapWeight,
+        inputWeights,legacyOnly,blendEnabled,weights,valid,unusedContact);
 }
 #endif
