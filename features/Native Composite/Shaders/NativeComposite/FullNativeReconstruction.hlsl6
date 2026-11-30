@@ -29,6 +29,7 @@ ByteAddressBuffer RasterDrawTable : register(t10);
 Texture2D<float2> Motion : register(t11);
 Texture2D<uint4> RasterRawDepth : register(t12);
 Texture2D<float4> RasterParticipation : register(t13);
+ByteAddressBuffer HistoryGeometryRemap : register(t20);
 RWByteAddressBuffer OwnershipMask : register(u1);
 RWByteAddressBuffer Reconstructed : register(u0);
 RWByteAddressBuffer EnvironmentRadiance : register(u2);
@@ -255,12 +256,17 @@ bool HistorySurfaceMatches(uint2 p, float4 base, float4 normal, float depth, out
     oldPixel = uint2(oldPosition);
     uint2 currentIdentity = ReadRayIdentity(p);
     uint2 previousIdentity = HistoryRayIdentity.Load2(oldPixel.y * HistoryRayIdentityPitch + oldPixel.x * 8u);
-    // Immutable scene plus exact mapped primitive, with at least one confirmed
-    // ray in the pair. Alternating checkerboard pixels can reuse a certified
-    // predecessor; two unconfirmed raster candidates cannot establish history.
+    // Instance ordinals are local to each immutable scene. Compare the
+    // remapped stable geometry and primitive, not the frame-local ordinal.
     if (!ValidRayIdentity(currentIdentity) || !ValidRayIdentity(previousIdentity) ||
         ((currentIdentity.y & previousIdentity.y) & 0x80000000u) != 0u ||
-        any(SurfaceIdentity(currentIdentity) != SurfaceIdentity(previousIdentity))) return false;
+        (currentIdentity.y & 0x7fffffffu)!=(previousIdentity.y & 0x7fffffffu)) return false;
+    uint mapBytes; HistoryGeometryRemap.GetDimensions(mapBytes);
+    uint mode=HistoryGeometryRemap.Load(0);
+    if(mode==0u) {
+        if(currentIdentity.x >= mapBytes/4u-1u ||
+            HistoryGeometryRemap.Load((currentIdentity.x+1u)*4u)!=previousIdentity.x) return false;
+    } else if(mode!=1u || currentIdentity.x!=previousIdentity.x) return false;
     uint offset = oldPixel.y * HistoryMaterialPitch + oldPixel.x * NativeSurfaceStride;
     float4 oldBase = Unpack(HistoryMaterials.Load2(offset));
     float4 oldNormal = Unpack(HistoryMaterials.Load2(offset + 8u));

@@ -1,5 +1,6 @@
 #include "DX12FullNativeReconstruction.h"
 #include "DX12NativeDiagnosticGates.h"
+#include <unordered_map>
 #include "DX12Control.h"
 #include "Globals.h"
 #include <bit>
@@ -13,6 +14,41 @@ namespace DX12Native
 {
 	using Eval = NativeMaterialEvaluation;
 	using namespace MaterialFrameContract;
+
+	// Only immutable shape identity plus unchanged geometry can map instance
+	// ordinals across independently published acceleration generations.
+	// Header 1 = same immutable scene, 0 = explicit remap, UINT32_MAX = absent.
+	static std::vector<uint32_t> BuildHistoryGeometryRemap(const TopLevel* now, const TopLevel* old)
+	{
+		if (!now || !old || !now->inputs || !old->inputs) return { UINT32_MAX };
+		if (now == old) return { 1u };
+		const auto& current = now->inputs->geometry;
+		const auto& previous = old->inputs->geometry;
+		std::vector<uint32_t> result(current.size()+1u, UINT32_MAX);
+		result[0] = 0u;
+		std::unordered_map<uint64_t,uint32_t> oldRows;
+		oldRows.reserve(previous.size());
+		for (uint32_t i=0; i<previous.size(); ++i) {
+			const auto& shape=previous[i];
+			if (!shape || !shape->identity) continue;
+			const auto [it,inserted]=oldRows.try_emplace(shape->identity,i);
+			if (!inserted) it->second=UINT32_MAX;
+		}
+		for (uint32_t i=0; i<current.size(); ++i) {
+			const auto& shape=current[i];
+			if (!shape || !shape->identity) continue;
+			const auto it=oldRows.find(shape->identity);
+			if (it==oldRows.end() || it->second==UINT32_MAX) continue;
+			const auto& prior=previous[it->second];
+			// Recreated shapes are admitted only when exact vertex/index/transform
+			// evidence matches; moving/rebuilt geometry rejects locally.
+			if (shape==prior || (shape->transform==prior->transform &&
+				shape->indices==prior->indices && shape->positions.size()==prior->positions.size() &&
+				std::memcmp(shape->positions.data(),prior->positions.data(),shape->positions.size()*sizeof(shape->positions[0]))==0))
+				result[i+1u]=it->second;
+		}
+		return result;
+	}
 
 	FullNativeReconstruction::~FullNativeReconstruction()
 	{
@@ -47,8 +83,10 @@ namespace DX12Native
 					slot->readyValue = rescue;
 				}
 			}
-			if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue))
+			if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
 				slot->historyInput.reset();
+				slot->historyGeometryRemap=nullptr;
+			}
 		}
 		for (auto& slot : slots) {
 			if (slot && slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
@@ -75,18 +113,19 @@ namespace DX12Native
 		}
 		auto* device = backend.d3d12Device.get();
 		const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "NativeComposite" / "FullNativeReconstructionV2.dxil", 16 * VideoMemoryBudget::kMiB);
-		CD3DX12_DESCRIPTOR_RANGE depthRanges[6];
+		CD3DX12_DESCRIPTOR_RANGE depthRanges[7];
 		depthRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, 0);
 		depthRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 6, 0, 1);
 		depthRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 9, 0, 2);
 		depthRanges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 11, 0, 3);
 		depthRanges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 12, 0, 4);
 		depthRanges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 13, 0, 5);
+		depthRanges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 20, 0, 6);
 		CD3DX12_ROOT_PARAMETER parameters[21];
 		parameters[0].InitAsShaderResourceView(0);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
-		parameters[3].InitAsDescriptorTable(6, depthRanges);
+		parameters[3].InitAsDescriptorTable(7, depthRanges);
 		parameters[4].InitAsUnorderedAccessView(0);
 		parameters[5].InitAsConstants(23, 0);
 		parameters[6].InitAsShaderResourceView(4);
@@ -178,14 +217,8 @@ namespace DX12Native
 			!experimentalHistory && // D14: diagnostic raster evidence never admits radiance history.
 			ValidProducerSignal(history->readyValue, history->readyFence->GetCompletedValue()) &&
 			history->material->IsCoherent(history->frame, history->width, history->height) &&
-			history->material->scene == material->scene &&
-			// Raster recipe publication changes are checked at the reprojected receiver.
-			// Retain the immutable scene requirement: scene instance ordinals are not stable across scenes.
-			// Live policy changes do not rebuild immutable recipes; they still
-			// invalidate radiance history evaluated with the previous response.
-			history->material->materialPolicy == material->materialPolicy &&
-			history->material->fresnel.controls == material->fresnel.controls &&
-			history->material->fresnel.scalars == material->fresnel.scalars &&
+			// Scene generation and material publication changes are resolved at
+			// the reprojected receiver using immutable geometry and material evidence.
 			material->raster->jitter.valid && history->material->raster->jitter.valid &&
 			(material->raster->motionValid || sameCamera(history->material->raster->camera, material->raster->camera));
 		if (material->frame % 120u == 0u || (gates & DiagnosticGates::TraceMask))
@@ -253,7 +286,7 @@ namespace DX12Native
 				replacement->environmentRadiance = Eval::Buffer(device, radianceBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->historySignals = Eval::Buffer(device, historyBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->allocationBytes = sampleAllocation + maskAllocation + radianceAllocation + historyAllocation;
-				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 6,
+				const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 7,
 					D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
 				DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(replacement->depthDescriptors.put())));
 				DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
@@ -320,6 +353,15 @@ namespace DX12Native
 			auto motionView = depthView;
 			motionView.Format = motion ? motion->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT;
 			device->CreateShaderResourceView(motion, &motionView, { cpu.ptr + SIZE_T(3) * increment });
+			const auto remap = BuildHistoryGeometryRemap(slot->material->scene.get(), previous ? previous->material->scene.get() : nullptr);
+			slot->historyGeometryRemap = Eval::Table(device,remap);
+			D3D12_SHADER_RESOURCE_VIEW_DESC remapView{};
+			remapView.Format = DXGI_FORMAT_R32_TYPELESS;
+			remapView.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+			remapView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			remapView.Buffer.NumElements = static_cast<UINT>(remap.size());
+			remapView.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+			device->CreateShaderResourceView(slot->historyGeometryRemap.get(), &remapView, { cpu.ptr + SIZE_T(6) * increment });
 			const auto jitterDelta = previous ? HistoryJitterDelta(slot->material->raster->jitter, previous->material->raster->jitter) : PixelJitter{};
 			ID3D12DescriptorHeap* heaps[]{ slot->depthDescriptors.get() };
 			cmd->SetDescriptorHeaps(1, heaps);

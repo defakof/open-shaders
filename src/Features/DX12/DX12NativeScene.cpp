@@ -898,7 +898,7 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 	// Keep direct/material publications available; incomplete native lighting
 	// must not overwrite the legacy environment contributions.
 	globals::features::upscaling.nativeComposite.ReconstructFullNative(*backend, material, GetFullNativeDirect(frame), GetFullNativeIndirect(frame),
-		globals::state->frameCount, world->resetHistory || globals::state->ShouldResetHistory());
+		globals::state->frameCount, false); // Loading reset explicitly retires native reconstruction; subcell movement does not.
 	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} direct={} indirect={} reconstructed={} finalColor={}", frame,
 		bool(GetFullNativeDirect(frame)), bool(GetFullNativeIndirect(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeReconstruction(frame)), bool(globals::features::upscaling.nativeComposite.GetFullNativeFinalColor(frame)));
 }

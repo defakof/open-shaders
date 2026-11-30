@@ -341,8 +341,8 @@ namespace DX12Native::MaterialFrameContract
 		{
 			return !reset && frame - previous.frame == 1u && pluginFrame - previous.pluginFrame == 1u &&
 				width && height && width == previous.width && height == previous.height &&
-				scope && scope == previous.scope && (available & previous.available) != 0u &&
-				geometryRevision == previous.geometryRevision && materialRevision == previous.materialRevision;
+				scope && scope == previous.scope && (available & previous.available) != 0u;
+			// Scene/material generation changes are resolved at the receiver, not here.
 		}
 		constexpr bool CanReuseIndirect(const StationaryHistoryIdentity& previous) const
 		{
