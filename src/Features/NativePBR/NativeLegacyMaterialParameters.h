@@ -13,6 +13,8 @@ namespace NativePBR
         std::optional<std::array<float,5>> specular;
         std::optional<float> environmentScale;
         bool environmentUsesMask=false;
+        bool environmentDeclared=false, eyeMaterial=false;
+        std::string environmentCubePath;
         bool multilayerDeclared=false;
         // Layer thickness, refraction scale, independent U/V scale.
         std::optional<std::array<float,4>> multilayer;

@@ -24,18 +24,37 @@ namespace NativePBR
             const std::array<float,5> values{color.red,color.green,color.blue,material.specularPower,material.specularColorScale};
             if(std::all_of(values.begin(),values.end(),[](float v){return std::isfinite(v);})) result.specular=values;
         }
+        result.environmentDeclared=(flags&static_cast<uint64_t>(Flag::kEnvironmentMapping))!=0;
         const auto env=[&](float scale,bool mask) {
+            result.environmentDeclared=true;
             if(std::isfinite(scale)) { result.environmentScale=scale; result.environmentUsesMask=mask; }
+        };
+        // Capture the actual bound image name when the CommonLib material
+        // exposes it. Do not retain engine pointers or inspect DX11 views.
+        const auto cube=[&]<class E>(const E& source) {
+            const auto read=[&](const auto& texture) {
+                if(texture) {
+                    const char* path=texture->name.c_str();
+                    if(path && std::string_view(path).size()<=1024u)
+                        result.environmentCubePath=path;
+                }
+            };
+            if constexpr(requires { source.envMapTexture->name.c_str(); }) read(source.envMapTexture);
+            else if constexpr(requires { source.envmapTexture->name.c_str(); }) read(source.envmapTexture);
+            else if constexpr(requires { source.environmentMapTexture->name.c_str(); }) read(source.environmentMapTexture);
         };
         switch(material.GetFeature()) {
         case Feature::kEnvironmentMap: {
             const auto& e=static_cast<const RE::BSLightingShaderMaterialEnvmap&>(material);
             env(e.envMapScale,bool(e.envMaskTexture));
+            cube(e);
             break;
         }
         case Feature::kEye: {
             const auto& e=static_cast<const RE::BSLightingShaderMaterialEye&>(material);
+            result.eyeMaterial=true;
             env(e.envMapScale,bool(e.envMaskTexture));
+            cube(e);
             break;
         }
         case Feature::kMultilayerParallax: {
@@ -56,6 +75,7 @@ namespace NativePBR
                 else if constexpr(requires { source.envMapScale; source.envMaskTexture; })
                     env(source.envMapScale,bool(source.envMaskTexture));
             }(layer);
+            cube(layer);
             break;
         }
         default: break;

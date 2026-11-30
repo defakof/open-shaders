@@ -68,7 +68,7 @@ namespace DX12Native
 		const auto flags = source.authoredShaderFlags.value_or(source.observedShaderFlags);
 		const bool pbr = HasFlag(flags, F::kMenuScreen);
 		const uint32_t iceProfile = catalog && !source.textureSetEditorId.empty() ? catalog->FindIceProfile(source.textureSetEditorId) : 0u;
-		const bool legacyEnvironment = !pbr && (flags & kEnvironmentMapping) != 0;
+		const bool legacyEnvironment = !pbr && ((flags & kEnvironmentMapping) != 0 || source.legacy.environmentDeclared);
 		const bool legacyParallax = !pbr && (flags & kParallax) != 0;
 		const bool multilayer = !pbr && (HasFlag(flags, F::kMultiLayerParallax) || source.legacy.multilayerDeclared);
 		if (!rasterLocal && !pbr && !legacyEnvironment && !legacyParallax && !multilayer && iceProfile < 2u) return {};
@@ -111,14 +111,20 @@ namespace DX12Native
 			material.legacy = source.legacy;
 			material.legacy.multilayerDeclared = multilayer;
 			if(multilayer) material.texturePaths[5] = source.legacy.layerPath;
-			material.legacyComplexMask = legacyEnvironment;
+			material.legacy.environmentDeclared = legacyEnvironment;
+			// Slot 4 is the authored environment asset; prefer a witnessed bound
+			// image. An unmasked environment is not a missing packed-map recipe.
+			if (legacyEnvironment && material.legacy.environmentCubePath.empty())
+				material.legacy.environmentCubePath = source.texturePaths[4];
+			material.legacyComplexMask = legacyEnvironment &&
+				(source.legacy.environmentScale ? source.legacy.environmentUsesMask : !source.texturePaths[5].empty());
 			material.texturePaths[0] = source.texturePaths[0];
 			material.texturePaths[1] = source.texturePaths[1];
-			if (legacyEnvironment) material.texturePaths[2] = source.texturePaths[5];
+			if (material.legacyComplexMask) material.texturePaths[2] = source.texturePaths[5];
 			if (rasterLocal && HasFlag(flags, F::kGlowMap))
 				material.texturePaths[3] = source.texturePaths[2];
 			if (legacyParallax && !source.texturePaths[3].empty()) material.texturePaths[4] = source.texturePaths[3];
-			else if (legacyEnvironment) {
+			else if (material.legacyComplexMask) {
 				material.texturePaths[4] = material.texturePaths[2];
 				material.legacyHeightAlpha = true;
 			}

@@ -66,6 +66,15 @@ namespace NativePBR
 	inline constexpr uint32_t kGpuOpaqueIceReplacement = 1u << 27u;
 	inline constexpr uint32_t kGpuStationaryIceCoordinates = 1u << 28u;
 	inline constexpr uint32_t kGpuSecondaryIceReplacement = 1u << 29u;
+	inline constexpr uint32_t kGpuLegacyEnvironmentDeclared = 1u << 30u;
+	inline constexpr uint32_t kGpuLegacyEye = 1u << 31u;
+	// The existing eighth descriptor pair is reserved for the optional cube.
+	inline constexpr uint32_t kGpuLegacyCubeRole = 1u << 7u;
+	inline uint32_t GpuLegacyCubeRequested(const Recipe& recipe)
+	{
+		return !recipe.parameters.nativeOpaqueIceReplacement && !recipe.legacyCubeCanonicalPath.empty() ?
+			kGpuLegacyCubeRole : 0u;
+	}
 	inline constexpr uint32_t kRayMaterialOptionParallax = 1u << 0;
 	inline constexpr uint32_t kRayMaterialOptionComplex = 1u << 1;
 	inline constexpr uint32_t kRayMaterialOptionSnowParallaxUV = 1u << 2;
@@ -91,7 +100,7 @@ namespace NativePBR
 	inline uint32_t GpuBaseRequestedTextureRoles(const Recipe& recipe)
 	{
 		if (recipe.parameters.nativeOpaqueIceReplacement) return 0u;
-		return (recipe.parameters.legacyMaterial && !recipe.parameters.legacyComplexMask ? 0x03u : kGpuRequiredTextureRoles) |
+		return (recipe.parameters.legacyMaterial ? 0x03u : kGpuRequiredTextureRoles) |
 			(recipe.textures[static_cast<size_t>(TextureRole::Emission)].canonicalPath.empty() ? 0u : TextureRoleBit(TextureRole::Emission));
 	}
 
@@ -113,6 +122,8 @@ namespace NativePBR
 			if (used && !recipe.textures[static_cast<size_t>(role)].canonicalPath.empty())
 				result |= TextureRoleBit(role);
 		};
+		// Legacy environment masks are independent optical evidence, not base color validity.
+		request(TextureRole::Rmaos, recipe.parameters.legacyComplexMask);
 		request(TextureRole::Displacement, SupportsOpaqueParallax(recipe) ||
 			(active & uint32_t(PBRFlags::InterlayerParallax)) != 0 ||
 			((active & uint32_t(PBRFlags::Fuzz)) != 0 && recipe.parameters.fuzzRoughnessTexture));
@@ -227,7 +238,8 @@ namespace NativePBR
 	}
 
 	/** @brief Packs all observed material features without treating unsupported lobes as residency failures. */
-	inline GpuMaterialRecord PackGpuMaterialRecord(const Recipe& a_recipe, const GpuTextureLocations& a_locations)
+	inline GpuMaterialRecord PackGpuMaterialRecord(const Recipe& a_recipe, const GpuTextureLocations& a_locations,
+		uint32_t cubeDescriptor = kGpuMissingTexture)
 	{
 		GpuMaterialRecord result;
 		uint32_t residentRoles = 0;
@@ -239,7 +251,8 @@ namespace NativePBR
 			if (location[0] != kGpuMissingTexture)
 				residentRoles |= 1u << role;
 		}
-		result.textures[3][2] = kGpuMissingTexture;
+		result.textures[3][2] = GpuLegacyCubeRequested(a_recipe) ? cubeDescriptor : kGpuMissingTexture;
+		if (result.textures[3][2] != kGpuMissingTexture) residentRoles |= kGpuLegacyCubeRole;
 		const auto& source = a_recipe.parameters;
 		result.uv = source.uvOffsetScale;
 		result.base = { source.materialAlpha, source.roughnessScale, source.displacementScale, source.specularLevel };
@@ -285,7 +298,9 @@ namespace NativePBR
 			((source.nativeIceProfile <= 5u ? source.nativeIceProfile : 0u) << kGpuIceProfileShift) |
 			(source.nativeOpaqueIceReplacement ? kGpuOpaqueIceReplacement : 0u) |
 			(source.nativeStationaryIceCoordinates ? kGpuStationaryIceCoordinates : 0u) |
-			(source.nativeSecondaryIceReplacement ? kGpuSecondaryIceReplacement : 0u),
+			(source.nativeSecondaryIceReplacement ? kGpuSecondaryIceReplacement : 0u) |
+			(source.legacyMaterial && source.legacy.environmentDeclared ? kGpuLegacyEnvironmentDeclared : 0u) |
+			(source.legacyMaterial && source.legacy.eyeMaterial ? kGpuLegacyEye : 0u),
 			uint32_t(source.kind), ActiveOpaquePbrFlags(a_recipe) };
 		return result;
 	}

@@ -101,12 +101,13 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 	auto projected = projection ? projection->GetSubmitted(stamp) : nullptr;
 	const auto extended = GetExtendedMaterialSettings();
 	const auto& variation = globals::features::terrainVariation;
-	const uint32_t materialPolicy = extended.Mask() |
+	uint32_t materialPolicy = extended.Mask() |
 		(variation.loaded && variation.settings.enableMeshSupport ? ExtendedMaterialSettings::MeshVariationMask : 0u);
 	FresnelPolicy fresnel{};
 	const auto& vanilla=globals::features::vanillaFresnel;
 	if (vanilla.loaded && vanilla.settings.Enable) {
 		const auto& settings=vanilla.settings;
+		if (settings.EnableDynamicCubemapsConversion) materialPolicy |= ExtendedMaterialSettings::DynamicCubeConversionMask;
 		const auto finite=[](float value,float fallback,float low,float high) {
 			return std::isfinite(value)?std::clamp(value,low,high):fallback;
 		};

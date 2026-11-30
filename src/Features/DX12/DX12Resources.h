@@ -110,7 +110,7 @@ namespace DX12
 		bool operator==(const PreparedMaterialSource&) const = default;
 		uint64_t ByteSize() const
 		{
-			uint64_t bytes = sizeof(PreparedMaterialSource) + legacy.layerPath.size() + vertexBytes.size() + textureSetEditorId.size() + rasterMaterialObjectEditorId.size() +
+			uint64_t bytes = sizeof(PreparedMaterialSource) + legacy.layerPath.size() + legacy.environmentCubePath.size() + vertexBytes.size() + textureSetEditorId.size() + rasterMaterialObjectEditorId.size() +
 				discoveryTxstPlugin.size() + discoveryMeshPath.size() + discoveryShapeName.size();
 			for (const auto& path : texturePaths)
 				bytes += path.size();

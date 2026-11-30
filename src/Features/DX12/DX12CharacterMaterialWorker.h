@@ -4,6 +4,7 @@
 #include "DX12GpuRetirement.h"
 #include "Features/NativePBR/MaterialCatalog.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/NativeLegacyMaterialCapture.h"
 #include "Features/TerrainVariation.h"
 #include "GraphicsBackend.h"
 #include "Utils/TracyZones.h"
@@ -47,6 +48,7 @@ namespace DX12Native
         const auto textureSnapshot = NativePBR::CaptureTextureSetSnapshot(textures);
         if (!textureSnapshot || textureSnapshot->oversized) return {};
         NativePBR::ReadNifParameters(*property, source.nifThinSurface, source.nifFuzz);
+        source.legacy = NativePBR::CaptureLegacyMaterial(*material,source.authoredShaderFlags.value_or(source.observedShaderFlags));
         source.alpha = material->materialAlpha;
         source.clampMode = material->textureClampMode;
         source.uvTransform = { material->texCoordOffset[0].x, material->texCoordOffset[0].y,
@@ -72,6 +74,9 @@ namespace DX12Native
         auto value = std::make_shared<DX12::PreparedMaterialSource>(source);
         value->textureSetEditorId = textureSnapshot->editorId;
         value->texturePaths = textureSnapshot->paths;
+        value->textureSourceIdentity = textureSnapshot->provenanceIdentity;
+        value->textureSourceRevision = textureSnapshot->provenanceRevision;
+        value->textureMetadataRevision = textureSnapshot->metadataRevision;
         entry = { propertyId, materialId, std::move(source), textureSnapshot, value };
         return value;
     }

@@ -28,7 +28,7 @@ namespace DX12Native
 		{
 			winrt::com_ptr<ID3D12Resource> resource;
 			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-			uint32_t mips = 0;
+			uint32_t mips = 0, arraySize = 1;
 			uint64_t bytes = 0;
 			uintmax_t fileBytes = 0;
 			bool archiveBacked = false;
@@ -59,6 +59,7 @@ namespace DX12Native
 		uint32_t rasterSourceCount = 0;
 		bool hasRasterLandscape=false;
 		bool hasMeshVariation=false;
+		bool hasAuthoredEnvironment=false;
 		std::vector<std::array<uint32_t,12>> rasterLandscapeBindingRows;
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 		uint64_t revision = 0, textureBytes = 0;
@@ -89,7 +90,7 @@ namespace DX12Native
 			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
 			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 			view.Texture2DArray.MipLevels = texture ? texture->mips : 1;
-			view.Texture2DArray.ArraySize = 1;
+			view.Texture2DArray.ArraySize = texture ? texture->arraySize : 1;
 			device->CreateShaderResourceView(texture ? texture->resource.get() : nullptr, &view, handle);
 		}
 
@@ -143,7 +144,7 @@ namespace DX12Native
 		}
 
 		static std::optional<Upload> LoadTexture(ID3D12Device* device, const std::string& canonical,
-			uint64_t& remaining, std::string& reason, bool allowBc4, bool& incompatibleBc4)
+			uint64_t& remaining, std::string& reason, bool allowBc4, bool& incompatibleBc4, bool cube = false)
 		{
 			const auto reject = [&](std::string why) -> std::optional<Upload> { reason = std::move(why); return {}; };
 			if (canonical.empty() || !canonical.starts_with("textures/")) return reject("invalid canonical path");
@@ -174,15 +175,15 @@ namespace DX12Native
 				archiveBytes.resize(size_t(size));
 				if (!stream.read(archiveBytes.data(), uint32_t(size))) return reject("archive read");
 			}
-			// Inspect header before decoding; reject non-2D and oversized input.
+			// Inspect dimensions before decoding. Cube assets must be exactly six square faces.
 			DirectX::TexMetadata meta{};
 			const auto metadataResult = loose ?
 				DirectX::GetMetadataFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, meta) :
 				DirectX::GetMetadataFromDDSMemory(archiveBytes.data(), archiveBytes.size(), DirectX::DDS_FLAGS_NONE, meta);
 			if (FAILED(metadataResult)) return reject("invalid DDS metadata");
 			if (
-				meta.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || meta.arraySize != 1 ||
-				meta.IsCubemap() || !meta.width || !meta.height || meta.width > 16384 || meta.height > 16384 ||
+				meta.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || meta.arraySize != (cube ? 6u : 1u) ||
+				meta.IsCubemap() != cube || (cube && meta.width != meta.height) || !meta.width || !meta.height || meta.width > 16384 || meta.height > 16384 ||
 				!meta.mipLevels || meta.mipLevels > 15)
 				return reject("unsupported DDS dimensions");
 			const auto format = DirectX::MakeLinear(meta.format);
@@ -192,14 +193,15 @@ namespace DX12Native
 				return reject("BC4 lacks required material channels");
 			}
 			const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DirectX::MakeTypeless(format), meta.width,
-				uint32_t(meta.height), 1, uint16_t(meta.mipLevels));
+				uint32_t(meta.height), uint16_t(meta.arraySize), uint16_t(meta.mipLevels));
 			const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
 			Upload upload;
-			upload.footprints.resize(meta.mipLevels);
-			std::vector<UINT> rows(meta.mipLevels);
-			std::vector<UINT64> rowBytes(meta.mipLevels);
+			const auto subresources=uint32_t(meta.mipLevels*meta.arraySize);
+			upload.footprints.resize(subresources);
+			std::vector<UINT> rows(subresources);
+			std::vector<UINT64> rowBytes(subresources);
 			uint64_t stagingBytes = 0;
-			device->GetCopyableFootprints(&desc, 0, uint32_t(meta.mipLevels), 0, upload.footprints.data(),
+			device->GetCopyableFootprints(&desc, 0, subresources, 0, upload.footprints.data(),
 				rows.data(), rowBytes.data(), &stagingBytes);
 			if (allocation == UINT64_MAX || !stagingBytes || allocation > remaining)
 				return reject("DXGI upload budget");
@@ -214,21 +216,22 @@ namespace DX12Native
 				return reject("DDS decode");
 			const auto& loaded = image.GetMetadata();
 			if (loaded.width != meta.width || loaded.height != meta.height || loaded.format != meta.format ||
-				loaded.mipLevels != meta.mipLevels || loaded.arraySize != 1) return reject("DDS changed during read");
+				loaded.mipLevels != meta.mipLevels || loaded.arraySize != meta.arraySize || loaded.IsCubemap()!=cube) return reject("DDS changed during read");
 			if (loose) {
 				const auto currentSize = std::filesystem::file_size(path, ec);
 				if (ec || currentSize != size) return reject("DDS changed during read");
 				const auto currentStamp = std::filesystem::last_write_time(path, ec);
 				if (ec || currentStamp != stamp) return reject("DDS changed during read");
 			}
-			for (uint32_t mip = 0; mip < uint32_t(meta.mipLevels); ++mip) {
-				const auto* sub = image.GetImage(mip, 0, 0);
-				if (!sub || sub->rowPitch < rowBytes[mip] || sub->slicePitch < sub->rowPitch * rows[mip])
+			for (uint32_t index=0; index<subresources; ++index) {
+				const auto* sub = image.GetImage(index%meta.mipLevels, index/meta.mipLevels, 0);
+				if (!sub || sub->rowPitch < rowBytes[index] || sub->slicePitch < sub->rowPitch * rows[index])
 					return reject("invalid DDS row layout");
 			}
 			auto texture = std::make_shared<Texture>();
 			texture->format = format;
 			texture->mips = uint32_t(meta.mipLevels);
+			texture->arraySize = uint32_t(meta.arraySize);
 			texture->bytes = allocation;
 			texture->fileBytes = size;
 			texture->archiveBacked = !loose;
@@ -240,12 +243,12 @@ namespace DX12Native
 			void* mapped = nullptr;
 			const D3D12_RANGE noRead{};
 			Check(upload.staging->Map(0, &noRead, &mapped));
-			for (uint32_t mip = 0; mip < texture->mips; ++mip) {
-				const auto* sub = image.GetImage(mip, 0, 0);
-				const auto& footprint = upload.footprints[mip];
-				for (uint32_t row = 0; row < rows[mip]; ++row)
+			for (uint32_t index=0; index<subresources; ++index) {
+				const auto* sub = image.GetImage(index%texture->mips,index/texture->mips,0);
+				const auto& footprint = upload.footprints[index];
+				for (uint32_t row = 0; row < rows[index]; ++row)
 					std::memcpy(static_cast<uint8_t*>(mapped) + size_t(footprint.Offset) + size_t(row) * footprint.Footprint.RowPitch,
-						sub->pixels + size_t(row) * sub->rowPitch, size_t(rowBytes[mip]));
+						sub->pixels + size_t(row) * sub->rowPitch, size_t(rowBytes[index]));
 			}
 			upload.staging->Unmap(0, nullptr);
 			upload.texture = std::move(texture);
@@ -336,6 +339,7 @@ namespace DX12Native
 			recordTable.reserve(prepared.recipes.size());
 			auto bindingTable = prepared.bindings;
 			std::vector<NativePBR::GpuTextureLocations> recipeLocations(prepared.recipes.size());
+			std::vector<NativePBR::GpuTextureLocation> cubeLocations(prepared.recipes.size(),{NativePBR::kGpuMissingTexture,0u});
 			for (auto& locations : recipeLocations)
 				for (auto& location : locations) location = { NativePBR::kGpuMissingTexture, 0 };
 			// Retain valid previously acquired roles before new allocations consume the pool.
@@ -346,7 +350,7 @@ namespace DX12Native
 					auto& locations = recipeLocations[recipeIndex];
 					const auto base = NativePBR::GpuBaseRequestedTextureRoles(recipe);
 					if (recipe.issues & (NativePBR::InvalidSnapshot | NativePBR::InvalidTexturePath | NativePBR::MissingRequiredTextures)) continue;
-					const auto requested = specialized ? NativePBR::GpuIndependentSpecializedTextureRoles(recipe) : base;
+					const auto requested = specialized ? (NativePBR::GpuIndependentSpecializedTextureRoles(recipe)|NativePBR::GpuLegacyCubeRequested(recipe)) : base;
 					if (specialized) {
 						bool baseReady = true;
 						for (size_t i = 0; i < locations.size(); ++i)
@@ -357,25 +361,28 @@ namespace DX12Native
 							continue;
 						}
 					}
-					for (size_t role = 0; role < locations.size(); ++role) {
+					for (size_t role = 0; role <= locations.size(); ++role) {
 						if (!(requested & (1u << role))) continue;
+						const bool cube=role==locations.size();
+						auto& location=cube?cubeLocations[recipeIndex]:locations[role];
 						if (specialized && !reuseOnly) {
 							++result->specializedRequested;
-							++result->specializedRoleRequested[role];
+							if (!cube) ++result->specializedRoleRequested[role];
 						}
-						if (locations[role][0]!=NativePBR::kGpuMissingTexture) {
-							if (specialized && !reuseOnly) { ++result->specializedResident; ++result->specializedRoleResident[role]; }
+						if (location[0]!=NativePBR::kGpuMissingTexture) {
+							if (specialized && !reuseOnly) { ++result->specializedResident; if (!cube) ++result->specializedRoleResident[role]; }
 							continue;
 						}
-						const auto& request = recipe.textures[role];
-						const auto& path = request.canonicalPath;
+						const auto& path = cube?recipe.legacyCubeCanonicalPath:recipe.textures[role].canonicalPath;
+						const auto interpretation=cube?NativePBR::TextureInterpretation::DataLinear:recipe.textures[role].interpretation;
 						if (reuseOnly && !previous.contains(path) && !indices.contains(path)) continue;
-						const bool allowBc4 = NativePBR::GpuIndependentAcceptsRedOnlyTexture(recipe, static_cast<NativePBR::TextureRole>(role)) &&
-							request.interpretation == NativePBR::TextureInterpretation::DataLinear;
-						if (path.empty() || failed.contains(path) || (!allowBc4 && invalidBc4.contains(path))) continue;
+						const bool allowBc4 = !cube && NativePBR::GpuIndependentAcceptsRedOnlyTexture(recipe, static_cast<NativePBR::TextureRole>(role)) &&
+							interpretation == NativePBR::TextureInterpretation::DataLinear;
+						const auto failureKey=path+(cube?"|cube":"|2d");
+						if (path.empty() || failed.contains(failureKey) || (!allowBc4 && invalidBc4.contains(path))) continue;
 						const auto rejectBc4 = [&] {
 							if (invalidBc4.insert(path).second) {
-								const char* reason = request.interpretation == NativePBR::TextureInterpretation::ColorSrgb ?
+								const char* reason = interpretation == NativePBR::TextureInterpretation::ColorSrgb ?
 									"no compatible sRGB view" : "BC4 lacks required material channels";
 								++result->failedTextures;
 								++result->failureReasons[reason];
@@ -385,12 +392,12 @@ namespace DX12Native
 						auto found = indices.find(path);
 						if (found == indices.end()) {
 							if (indices.size() >= NativePBR::kGpuTexturePoolCapacity) {
-								failed.insert(path); ++result->failedTextures; ++result->failureReasons["descriptor capacity"];
+								failed.insert(failureKey); ++result->failedTextures; ++result->failureReasons["descriptor capacity"];
 								if (result->failedExamples.size() < 32) result->failedExamples.emplace_back(path, "descriptor capacity");
 								continue;
 							}
 							std::shared_ptr<const Texture> texture;
-							if (const auto old = previous.find(path); old != previous.end() && old->second && old->second->resource) {
+							if (const auto old = previous.find(path); old != previous.end() && old->second && old->second->resource && old->second->arraySize==(cube?6u:1u)) {
 								winrt::com_ptr<ID3D12Device> textureDevice;
 								if (SUCCEEDED(old->second->resource->GetDevice(IID_PPV_ARGS(textureDevice.put()))) && textureDevice.get() == device) {
 									std::error_code ec;
@@ -421,7 +428,7 @@ namespace DX12Native
 								const auto current = budget.Query(device, 0);
 								remaining = std::min(remaining, current.effectiveBytes);
 								try {
-									if (auto upload = LoadTexture(device, path, remaining, reason, allowBc4, incompatibleBc4)) {
+									if (auto upload = LoadTexture(device, path, remaining, reason, allowBc4, incompatibleBc4, cube)) {
 										uploads.push_back(std::move(*upload));
 										texture = uploads.back().texture;
 									}
@@ -432,7 +439,7 @@ namespace DX12Native
 									rejectBc4();
 									continue;
 								}
-								failed.insert(path);
+								failed.insert(failureKey);
 								++result->failedTextures;
 								if (reason.empty()) reason = "unknown texture failure";
 								++result->failureReasons[reason];
@@ -451,12 +458,17 @@ namespace DX12Native
 						} else {
 							++result->sharedTextureReferences;
 						}
-						const auto format = result->poolTextures[found->second]->format;
+						const auto& resident=result->poolTextures[found->second];
+						if (resident->arraySize!=(cube?6u:1u)) {
+							if(failed.insert(failureKey).second) { ++result->failedTextures; ++result->failureReasons["texture dimension mismatch"]; }
+							continue;
+						}
+						const auto format = resident->format;
 						if (format == DXGI_FORMAT_BC4_UNORM && !allowBc4) {
 							rejectBc4();
 							continue;
 						}
-						if (request.interpretation == NativePBR::TextureInterpretation::ColorSrgb && DirectX::MakeSRGB(format) == format) {
+						if (interpretation == NativePBR::TextureInterpretation::ColorSrgb && DirectX::MakeSRGB(format) == format) {
 							if (invalidSrgb.insert(path).second) {
 								++result->failedTextures;
 								++result->failureReasons["no compatible sRGB view"];
@@ -464,20 +476,21 @@ namespace DX12Native
 							}
 							continue;
 						}
-						locations[role] = { NativePBR::GpuTextureDescriptorIndex(found->second, request.interpretation), 0 };
+						location = { NativePBR::GpuTextureDescriptorIndex(found->second, interpretation), 0 };
 						if (specialized && !reuseOnly) {
 							++result->specializedResident;
-							++result->specializedRoleResident[role];
+							if (!cube) ++result->specializedRoleResident[role];
 						}
 					}
 				}
 			}
 			for (size_t recipeIndex = 0; recipeIndex < prepared.recipes.size(); ++recipeIndex) {
 				const auto& recipe = prepared.recipes[recipeIndex];
-				auto record = NativePBR::PackGpuMaterialRecord(recipe, recipeLocations[recipeIndex]);
+				auto record = NativePBR::PackGpuMaterialRecord(recipe, recipeLocations[recipeIndex], cubeLocations[recipeIndex][0]);
 				const uint32_t index = uint32_t(recordTable.size());
 				recordTable.push_back(record);
 				result->hasMeshVariation |= (record.controls[1] & NativePBR::kGpuMeshVariationEligible) != 0u;
+				result->hasAuthoredEnvironment |= (record.controls[1] & NativePBR::kGpuLegacyEnvironmentDeclared) != 0u;
 				const uint32_t required = NativePBR::GpuBaseRequestedTextureRoles(recipe);
 				if ((record.controls[0] & required) == required &&
 					!(recipe.issues & (NativePBR::InvalidSnapshot | NativePBR::InvalidTexturePath | NativePBR::MissingRequiredTextures))) {
@@ -616,7 +629,7 @@ namespace DX12Native
 				if (binding.materialIndex<recordTable.size()) {
 					const auto& recipe=prepared.recipes[binding.materialIndex];
 					const uint32_t roles=recordTable[binding.materialIndex].controls[0];
-					const uint32_t requested=NativePBR::GpuBaseRequestedTextureRoles(recipe) | NativePBR::GpuIndependentSpecializedTextureRoles(recipe);
+					const uint32_t requested=NativePBR::GpuBaseRequestedTextureRoles(recipe) | NativePBR::GpuIndependentSpecializedTextureRoles(recipe) | NativePBR::GpuLegacyCubeRequested(recipe);
 					result->bindingResidentRoles[i]=roles;
 					result->bindingNeedsTextureRetry[i]=(roles&requested)!=requested;
 				} else if (binding.flags & MaterialFrameContract::kMissingBaseTexturesBinding) {
@@ -784,9 +797,9 @@ namespace DX12Native
 		static void RecordUploads(ID3D12GraphicsCommandList* commands, const std::vector<Upload>& uploads)
 		{
 			for (const auto& upload : uploads) {
-				for (uint32_t mip = 0; mip < upload.texture->mips; ++mip) {
-					const CD3DX12_TEXTURE_COPY_LOCATION destination(upload.texture->resource.get(), mip);
-					const CD3DX12_TEXTURE_COPY_LOCATION source(upload.staging.get(), upload.footprints[mip]);
+				for (uint32_t index=0; index<upload.texture->mips*upload.texture->arraySize; ++index) {
+					const CD3DX12_TEXTURE_COPY_LOCATION destination(upload.texture->resource.get(), index);
+					const CD3DX12_TEXTURE_COPY_LOCATION source(upload.staging.get(), upload.footprints[index]);
 					commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
 				}
 				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(upload.texture->resource.get(),

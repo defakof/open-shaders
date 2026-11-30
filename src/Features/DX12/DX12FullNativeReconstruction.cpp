@@ -177,6 +177,11 @@ namespace DX12Native
 			history->material->IsCoherent(history->frame, history->width, history->height) &&
 			history->material->scene == material->scene &&
 			history->material->rasterMaterialRevision == material->rasterMaterialRevision &&
+			// Live policy changes do not rebuild immutable recipes; they still
+			// invalidate radiance history evaluated with the previous response.
+			history->material->materialPolicy == material->materialPolicy &&
+			history->material->fresnel.controls == material->fresnel.controls &&
+			history->material->fresnel.scalars == material->fresnel.scalars &&
 			material->raster->jitter.valid && history->material->raster->jitter.valid &&
 			(material->raster->motionValid || sameCamera(history->material->raster->camera, material->raster->camera));
 		if (material->frame % 120u == 0u || (gates & DiagnosticGates::TraceMask))

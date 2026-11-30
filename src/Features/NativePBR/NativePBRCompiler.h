@@ -63,6 +63,8 @@ namespace NativePBR
 		MaterialData parameters;
 		uint32_t issues = 0;
 		std::array<TextureRequest, static_cast<size_t>(TextureRole::Count)> textures{};
+		// Optional, typed six-face resource; separate from PBR's seven 2D roles.
+		std::string legacyCubeCanonicalPath;
 	};
 
 	/** @brief Identifies material lobes that can affect the current opaque surface. */
@@ -295,6 +297,9 @@ namespace NativePBR
 		Recipe result{ a_snapshot.identity, a_snapshot.revision, a_snapshot.material,
 			UnknownOpacity | UnknownNormalMode | UnknownUvAnimation | UnmatchedSceneInstance };
 		const auto& material = result.parameters;
+		if (material.legacyMaterial && material.legacy.environmentDeclared)
+			if (auto canonical=CanonicalTexturePath(material.legacy.environmentCubePath))
+				result.legacyCubeCanonicalPath=std::move(*canonical);
 		for (size_t index = 0; index < result.textures.size(); ++index) {
 			auto& texture = result.textures[index];
 			texture.role = static_cast<TextureRole>(index);
@@ -315,7 +320,7 @@ namespace NativePBR
 			texture.resource = material.textureResources[index];
 			texture.required = !material.nativeOpaqueIceReplacement &&
 				(index <= static_cast<size_t>(TextureRole::Normal) ||
-				(texture.role == TextureRole::Rmaos && (!material.legacyMaterial || material.legacyComplexMask)));
+				(texture.role == TextureRole::Rmaos && !material.legacyMaterial));
 		}
 		if (!result.identity || !result.revision || !IsFinite(material) || material.clampMode > 3 ||
 			(material.kind != MaterialKind::Mesh && material.kind != MaterialKind::Landscape))
@@ -323,7 +328,7 @@ namespace NativePBR
 		if (material.kind == MaterialKind::Landscape)
 			result.issues |= UnsupportedLandscape;
 		else if (!material.nativeOpaqueIceReplacement && (!material.texturePathsComplete || material.texturePaths[0].empty() ||
-				 material.texturePaths[1].empty() || ((!material.legacyMaterial || material.legacyComplexMask) && material.texturePaths[2].empty())))
+				 material.texturePaths[1].empty() || (!material.legacyMaterial && material.texturePaths[2].empty())))
 			result.issues |= MissingRequiredTextures;
 		if (material.nativeStationaryIceCoordinates && (material.nativeIceProfile<2u || material.nativeIceProfile>5u))
 			result.issues |= InvalidSnapshot;
