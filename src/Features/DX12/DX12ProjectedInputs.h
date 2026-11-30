@@ -721,7 +721,7 @@ namespace DX12Native
 				for (size_t i=0;i<draws.size();++i) {
 					const auto& draw=draws[i];
 					if (!draw.snowBinding || !draw.snowSource || draw.nativeSnow ||
-						records[i].textures[3]==UINT32_MAX) continue;
+						draw.snowBinding->publication || records[i].textures[3]==UINT32_MAX) continue;
 					bool complete=true;
 					for (size_t role=0;role<draw.views.size();++role)
 						if (draw.views[role] && records[i].textures[role]==UINT32_MAX) complete=false;
@@ -790,8 +790,12 @@ namespace DX12Native
 				// successful fence signal. No partial mask replaces a binding.
 				for (auto& [index,snow]:acquiredSnow) {
 					const auto& draw=draws[index];
-					draw.snowBinding->source=draw.snowSource;
-					draw.snowBinding->publication=std::move(snow);
+					// Several draws may acquire the same geometry in this submission.
+					// Only the first complete publication becomes permanent.
+					if (!draw.snowBinding->publication) {
+						draw.snowBinding->source=draw.snowSource;
+						draw.snowBinding->publication=std::move(snow);
+					}
 				}
 				current = pending;
 				// All subsequent consumers use this same ordered DX12 queue.

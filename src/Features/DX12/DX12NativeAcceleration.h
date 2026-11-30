@@ -166,10 +166,15 @@ namespace DX12Native
 			std::unordered_map<uint32_t, std::shared_ptr<SnowProjectionBinding>> snowProjections;
 		};
 
+		const GeometryMaterialBinding* FindGeometryMaterial(const RE::BSGeometry* geometry) const
+		{
+			const auto it = geometryMaterials.find(geometry);
+			return it == geometryMaterials.end() ? nullptr : &it->second;
+		}
+
 		const GeometryMaterialBinding* FindGeometryMaterial(const RE::BSGeometry& geometry) const
 		{
-			const auto it = geometryMaterials.find(&geometry);
-			return it == geometryMaterials.end() ? nullptr : &it->second;
+			return FindGeometryMaterial(&geometry);
 		}
 
 		GeometryMaterialBinding* AcquireGeometryMaterial(RE::BSGeometry& geometry)

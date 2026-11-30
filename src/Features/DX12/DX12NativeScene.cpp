@@ -2233,9 +2233,9 @@ void DX12NativeScene::CaptureRasterProjectedDraw(uint32_t rasterDraw, uint32_t s
 			if (!snow) snow=std::make_shared<DX12Native::SnowProjectionBinding>();
 			observation.snowBinding=snow;
 			observation.snowSource=source;
-			const auto policy=NativePBR::projectedSnowAppearance.load(std::memory_order_relaxed);
-			if (snow->publication && snow->source==source &&
-				(snow->publication->samplerModes>>30u)==policy) {
+			// Placement is write-once for the live stationary geometry. A
+			// refreshed material snapshot or appearance policy is not a new placement.
+			if (snow->publication) {
 				observation.nativeSnow=snow->publication;
 				observation.samplerModes=observation.nativeSnow->samplerModes;
 				observation.observed=true;
@@ -2730,6 +2730,49 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 		for (auto& resident:residentSnow) {
 			if (admitted.size()>=kMaxPublishedProjectionRows) break;
 			admitted.push_back(std::move(resident));
+		}
+		// Rebind already acquired stationary coverage to the current TLAS
+		// independently of this frame's projected draw observations. Match the
+		// exact live geometry/topology and original world placement, not an old
+		// instance ordinal or an unverified engine pointer.
+		if (secondaryScene && draws.scene->inputs) {
+			std::unordered_set<uint32_t> residentInstances;
+			for (const auto& row : admitted)
+				if (row.instance != UINT32_MAX) residentInstances.insert(row.instance);
+			const auto& geometry = draws.scene->inputs->geometry;
+			for (size_t i = 0; i < geometry.size() && i < UINT32_MAX; ++i) {
+				const auto ordinal = uint32_t(i);
+				if (residentInstances.contains(ordinal) || !geometry[i]) continue;
+				const auto& shape = *geometry[i];
+				const auto key = shape.casterSource.geometry;
+				const auto* binding = acceleration.FindGeometryMaterial(reinterpret_cast<const RE::BSGeometry*>(key));
+				const auto witness = proceduralPlacementWitnesses.find(key);
+				if (!binding || !binding->historyTopology.Valid() ||
+					witness == proceduralPlacementWitnesses.end() || witness->second.moved ||
+					!DX12::SameCasterSource(shape.casterSource, binding->historyTopology, shape.transform, witness->second.transform))
+					continue;
+				ProjectedInputDraw row;
+				for (const auto& [descriptor, snow] : binding->snowProjections) {
+					if (!snow || !snow->publication || !NativePBR::IsOrdinarySnowProjector(descriptor)) continue;
+					// The current secondary lookup has one row per instance.
+					// Do not choose an arbitrary projector when more than one exists.
+					if (row.nativeSnow) { row.nativeSnow.reset(); break; }
+					row.descriptor = descriptor;
+					row.nativeSnow = snow->publication;
+				}
+				if (!row.nativeSnow) continue;
+				if (admitted.size() >= kMaxPublishedProjectionRows) break;
+				row.instance = ordinal;
+				row.samplerModes = row.nativeSnow->samplerModes & ~NativePBR::kProjectedSnowReducedDetail;
+				if (DX12Native::ShadowPerformanceSampling(FullNativeFrameQuality(draws.stamp.frame)))
+					row.samplerModes |= NativePBR::kProjectedSnowReducedDetail;
+				admitted.push_back(std::move(row));
+				residentInstances.insert(ordinal);
+			}
+			// A later fresh transfer must not overwrite the authoritative
+			// secondary placement. It may still serve its original primary draw.
+			for (auto& row : inputs)
+				if (residentInstances.contains(row.instance)) row.instance = UINT32_MAX;
 		}
 		const auto residentRows=admitted.size();
 		uint32_t cursor=nativeMaterialTransferSequence%MaterialFrameContract::kTransferClassCount;
