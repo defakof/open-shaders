@@ -470,7 +470,7 @@ bool FidelityFX::ServiceNativeRuntimeRecovery()
 	}
 	try {
 		DWORD faultCode = 0;
-		if (!Util::SehGuarded([&] { DestroyRuntimeUpscalerContexts(false); }, &faultCode)) {
+		if (!Util::SehGuarded([&] { DestroyRuntimeUpscalerContexts(false, true); }, &faultCode)) {
 			runtimeNativeRecoveryTeardownFailed = true;
 			logger::critical("[FidelityFX] Native provider retirement faulted (0x{:08X}); unsafe provider state cannot be re-entered", static_cast<uint32_t>(faultCode));
 			return false;
@@ -828,7 +828,7 @@ void FidelityFX::WaitForRuntimeUpscalerIdle()
 	}
 }
 
-void FidelityFX::DestroyRuntimeUpscalerContexts(bool a_waitForIdle)
+void FidelityFX::DestroyRuntimeUpscalerContexts(bool a_waitForIdle, bool a_requireSuccess)
 {
 	if (a_waitForIdle)
 		WaitForRuntimeUpscalerIdle();
@@ -836,7 +836,7 @@ void FidelityFX::DestroyRuntimeUpscalerContexts(bool a_waitForIdle)
 	for (uint32_t i = 0; i < std::size(runtimeUpscalerContexts); ++i) {
 		if (runtimeUpscalerContexts[i]) {
 			const auto result = ffx::DestroyContext(runtimeUpscalerContexts[i]);
-			if (runtimeNativeRecoveryPending && result != ffx::ReturnCode::Ok)
+			if (a_requireSuccess && result != ffx::ReturnCode::Ok)
 				throw std::runtime_error("native runtime provider context destruction failed");
 		}
 		runtimeUpscalerContexts[i] = nullptr;
@@ -1019,7 +1019,13 @@ bool FidelityFX::EnsureRuntimeUpscalerContexts(uint32_t a_fullRenderWidth, uint3
 	if (!needsRecreate && runtimeUpscalerContextCount == a_contextCount)
 		return true;
 
-	DestroyRuntimeUpscalerContexts();
+	if (globals::features::dx12Control.RequiresNativeUpscaler() && HasRuntimeUpscalerResources()) {
+		runtimeNativeRecoveryPending = true;
+		if (!ServiceNativeRuntimeRecovery())
+			return false;
+	} else {
+		DestroyRuntimeUpscalerContexts();
+	}
 
 	auto& swapChain = globals::features::upscaling.dx12SwapChain;
 

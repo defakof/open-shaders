@@ -371,16 +371,21 @@ void FidelityFX::CreateFSRResources()
 {
 	auto state = globals::state;
 
+	// Full Native reconfiguration uses the same fence-ordered retirement as recovery.
+	if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+		if (runtimeNativeRecoveryPending || HasRuntimeUpscalerResources()) {
+			runtimeNativeRecoveryPending = true;
+			(void)ServiceNativeRuntimeRecovery();
+		}
+		return;
+	}
+
 	// Tear down any live runtime-upscaler contexts/resources so a resolution/mode change
 	// doesn't leave them sized for the previous configuration (see RuntimeUpscaler.cpp).
 	WaitForRuntimeUpscalerIdle();
 	DestroyRuntimeUpscalerContexts(false);
 	DestroyRuntimeUpscalerResources(false);
 	ResetRuntimeUpscalerTracking(true);
-
-	// Full Native uses only the runtime DX12 provider; do not allocate host contexts.
-	if (globals::features::dx12Control.RequiresNativeUpscaler())
-		return;
 
 	// Prevent multiple allocations
 	if (fsrScratchBuffer) {
@@ -474,6 +479,14 @@ void FidelityFX::DestroyFSRResources()
 
 	// Reset crash logging flag when resources are destroyed
 	fsrDispatchCrashLogged.Reset();
+
+	if (globals::features::dx12Control.RequiresNativeUpscaler()) {
+		if (runtimeNativeRecoveryPending || HasRuntimeUpscalerResources()) {
+			runtimeNativeRecoveryPending = true;
+			(void)ServiceNativeRuntimeRecovery();
+		}
+		return;
+	}
 
 	WaitForRuntimeUpscalerIdle();
 	DestroyRuntimeUpscalerContexts(false);
