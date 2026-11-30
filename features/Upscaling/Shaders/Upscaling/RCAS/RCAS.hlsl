@@ -21,6 +21,15 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+#if defined(RCAS_EXPORT_LUMINANCE)
+// Publish the existing GPU metering result into a cross-API scalar texture.
+StructuredBuffer<float> AdaptedLuminance : register(t0);
+RWTexture2D<float> SharedLuminance : register(u0);
+[numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+	SharedLuminance[id.xy] = AdaptedLuminance[0];
+}
+#else
 #include "Common/SceneExposure.hlsli"
 
 #define FSR_RCAS_LIMIT (0.25 - (1.0 / 16.0))
@@ -35,7 +44,11 @@ cbuffer RCASConfig : register(b0)
 };
 
 Texture2D<float4> Source : register(t0);
+#if defined(NATIVE_RCAS)
+Texture2D<float> AdaptedLuminance : register(t1);
+#else
 StructuredBuffer<float> AdaptedLuminance : register(t1);
+#endif
 RWTexture2D<float4> Dest : register(u0);
 
 [numthreads(8, 8, 1)] void main(uint3 DTid : SV_DispatchThreadID) {
@@ -47,7 +60,13 @@ RWTexture2D<float4> Dest : register(u0);
 
 	float exposure = 1.0;
 	if (exposureEnabled)
+	{
+#if defined(NATIVE_RCAS)
+		exposure = SceneExposure::Evaluate(AdaptedLuminance.Load(int3(0, 0, 0)), luminanceRange, compensationScale);
+#else
 		exposure = SceneExposure::Evaluate(AdaptedLuminance[0], luminanceRange, compensationScale);
+#endif
+	}
 
 	// Algorithm uses minimal 3x3 pixel neighborhood.
 	//    b
@@ -123,3 +142,4 @@ RWTexture2D<float4> Dest : register(u0);
 
 	Dest[DTid.xy] = float4(float3(pixR, pixG, pixB) / exposure, 1.0);
 }
+#endif

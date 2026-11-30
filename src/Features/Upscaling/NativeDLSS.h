@@ -27,7 +27,7 @@ public:
 	 * @param a_transparencyMask Transparency composition mask the DX11 encoder wrote.
 	 * @param a_extentIn Render-resolution input extent.
 	 * @param a_extentOut Display-resolution output extent.
-	 * @return False when the native path cannot run this frame; the caller then evaluates DLSS on DX11.
+	 * @return False when the native path cannot run this frame. Full Native gameplay never falls back to DX11 DLSS.
 	 */
 	bool Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVectors, ID3D11Resource* a_reactiveMask,
 		ID3D11Resource* a_transparencyMask, const sl::Extent& a_extentIn, const sl::Extent& a_extentOut);
@@ -58,12 +58,25 @@ private:
 		kSharedCount
 	};
 
+	// Persistent DX12 sharpening working set. Command contexts retain it until
+	// their GPU fence completes, including across resource replacement.
+	struct RCASResources
+	{
+		winrt::com_ptr<ID3D12Resource> input, output;
+		std::unique_ptr<WrappedResource> luminance;
+		winrt::com_ptr<ID3D11ComputeShader> exportLuminance;
+		winrt::com_ptr<ID3D12RootSignature> root;
+		winrt::com_ptr<ID3D12PipelineState> pipeline;
+		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
+	};
+
 	struct CommandContext
 	{
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList> commandList;
 		uint64_t fenceValue = 0;
 		std::shared_ptr<const DX12Native::UpscalerGuideSet> prepared;
+		std::shared_ptr<RCASResources> rcas;
 	};
 
 	/** @brief Keys the DLSS feature the way Streamline does; a change recreates it. */
@@ -81,6 +94,7 @@ private:
 	std::array<std::unique_ptr<WrappedResource>, kSharedCount> shared;
 	std::array<D3D11_TEXTURE2D_DESC, kSharedCount> sharedDescs{};
 	uint64_t sharedBytes = 0;
+	std::shared_ptr<RCASResources> rcasResources;
 	DX12Native::VideoMemoryBudget videoBudget;
 	SharedFence fence;
 	uint64_t lastSubmitted = 0;
@@ -92,6 +106,7 @@ private:
 	bool EnsureStreamline();
 	bool EnsureCommandContexts();
 	bool EnsureSharedResources(const std::array<ID3D11Resource*, kSharedCount>& a_sources);
+	bool EnsureRCAS();
 	CommandContext* AcquireCommandContext();
 	/** @brief Nonblocking check for a tracked, successfully completed submission. */
 	bool SubmittedComplete() const;

@@ -912,6 +912,11 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 		dlssperfActive ? (dlssperfSharpen ? static_cast<ID3D11Resource*>(perfMode.GetRefraTempTex()) : static_cast<ID3D11Resource*>(perfMode.GetTestTexture())) :
 						 ((upscaling.settings.sharpnessEnabledDLSS && upscaling.settings.sharpnessDLSS > 0.0f && upscaling.sharpenerTexture) ? upscaling.sharpenerTexture->resource.get() : a_upscalingTexture);
 
+	// Full Native DLSS performs RCAS before its existing output handoff.
+	// Engine-owned views and the baseline retain their DX11 sharpening target.
+	if (globals::features::dx12Control.RequiresNativeUpscaler() && !engineMapView && !globals::game::isVR)
+		colorOut = a_upscalingTexture;
+
 	// VR stereo DLSS: NGX D3D11 only accepts zero-offset subrects. Non-zero offsets return
 	// FAIL_InvalidParameter because Streamline's dlssEntry.cpp never sets
 	// NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects during context creation.

@@ -3958,7 +3958,8 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	}
 	upscaling.neuralRendering.CaptureAfterUpscaling();
 
-	if (upscaleMethod == UpscaleMethod::kDLSS) {
+	if (upscaleMethod == UpscaleMethod::kDLSS &&
+		(!globals::features::dx12Control.RequiresNativeUpscaler() || engineMapView || globals::game::isVR)) {
 		// FoveatedRender's DLSS output doesn't land in sharpenerTexture the
 		// way dev's path does (the route writes to its own per-eye intermediates
 		// and copies back to kMAIN/testTexture), so dev's zero-copy

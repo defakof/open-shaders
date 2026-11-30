@@ -2,14 +2,19 @@
 #include "WorldCameraLookup.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <directx/d3dx12.h>
 #include <format>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "../../GpuPass.h"
+#include "../../Feature.h"
+#include "../../Util.h"
+#include "../../Utils/FileSystem.h"
 #include "../DX12/DX12Control.h"
 #include "../DX12/DX12GpuRetirement.h"
 #include "../Upscaling.h"
@@ -101,6 +106,12 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		if (!EnsureSharedResources(sources))
 			return false;
 
+		const bool sharpen = globals::features::dx12Control.UsesExclusiveMaterials() && upscaling.IsDlssSharpeningEnabled();
+		if (sharpen && !EnsureRCAS())
+			return false;
+		if (!sharpen)
+			rcasResources.reset();
+
 		commandContext = AcquireCommandContext();
 		if (!commandContext)
 			return false;
@@ -114,17 +125,48 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		}
 		featureKey = key;
 
+		// RCAS uses the exact same exposure and slider contract as the DX11 pass.
+		struct RCASConstants {
+			float sharpness, luminanceMin, luminanceMax, compensationScale;
+			uint32_t exposureEnabled, pad[3];
+		};
+		static_assert(sizeof(RCASConstants) == 8 * sizeof(uint32_t));
+		RCASConstants rcasConstants{};
+		Feature::SceneExposure exposure;
+		const bool hasExposure = sharpen && Feature::FindSceneExposure(exposure) && exposure.adaptedLuminance;
+		if (sharpen) {
+			commandContext->rcas = rcasResources;
+			rcasConstants.sharpness = std::exp2(2.0f * upscaling.settings.sharpnessDLSS - 2.0f);
+			rcasConstants.luminanceMin = exposure.luminanceRange.x;
+			rcasConstants.luminanceMax = exposure.luminanceRange.y;
+			rcasConstants.compensationScale = exposure.compensationScale;
+			rcasConstants.exposureEnabled = hasExposure ? 1u : 0u;
+		}
+
 		const bool directGuides = prepared && prepared->Matches(state->frameCount, a_extentIn.width, a_extentIn.height,
 			swapChain.d3d12Device.get(), { sources[kDepth], sources[kMotionVectors], sources[kReactiveMask], sources[kTransparencyMask] });
 		const D3D11_BOX inputBox{ 0, 0, 0, a_extentIn.width, a_extentIn.height, 1 };
+		// Track DX11 acquisition before recording its first command.
+		lastSubmitted = DX12Native::kUntrackedFenceValue;
+		if (hasExposure) {
+			auto* uav = rcasResources->luminance->uav;
+			context11->CSSetShader(rcasResources->exportLuminance.get(), nullptr, 0);
+			context11->CSSetShaderResources(0, 1, &exposure.adaptedLuminance);
+			context11->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			context11->Dispatch(1, 1, 1);
+			ID3D11ShaderResourceView* nullSRV = nullptr;
+			ID3D11UnorderedAccessView* nullUAV = nullptr;
+			context11->CSSetShaderResources(0, 1, &nullSRV);
+			context11->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+			context11->CSSetShader(nullptr, nullptr, 0);
+		}
 		if (directGuides)
 			commandContext->prepared = prepared->guides;
 		else
 			for (uint32_t i = 0; i < kOutput; ++i)
 				context11->CopySubresourceRegion(shared[i]->resource11, 0, 0, 0, 0, sources[i], 0, &inputBox);
 		const uint64_t inputsCopied = fence.Next();
-		// The DX11 copies are also submitted work, even if DX12 never dispatches.
-		lastSubmitted = DX12Native::kUntrackedFenceValue;
+		// The DX11 acquisitions are submitted work, even if DX12 never dispatches.
 		DX::ThrowIfFailed(context11->Signal(fence.fence11.get(), inputsCopied));
 		lastSubmitted = inputsCopied;
 		DX::ThrowIfFailed(queue->Wait(fence.fence12.get(), inputsCopied));
@@ -143,7 +185,9 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		const auto guide = [&](uint32_t index) { return directGuides ? prepared->guides->resources[index].get() : shared[index]->resource.get(); };
 		const std::array<ID3D12Resource*, kInputCount> inputs{ composite->color.get(), guide(kDepth),
 			guide(kMotionVectors), guide(kReactiveMask), guide(kTransparencyMask) };
-		auto* output = shared[kOutput]->resource.get();
+		// DLSS writes a private working texture only when RCAS will consume it.
+		// The sharpened result lands in the existing shared output allocation.
+		auto* output = sharpen ? rcasResources->input.get() : shared[kOutput]->resource.get();
 		const auto transition = [&](bool a_toDLSS) {
 			std::array<D3D12_RESOURCE_BARRIER, kInputCount + 1> barriers{};
 			for (size_t i = 0; i < inputs.size(); ++i)
@@ -159,6 +203,26 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 		streamline.pendingHistoryReset |= resumed || (prepared && prepared->frame == state->frameCount && prepared->resetHistory);
 		const bool evaluated = streamline.EvaluateDLSSDX12(commandList, inputs[0], output, inputs[1], inputs[2], inputs[3], inputs[4], a_extentIn, a_extentOut);
 		transition(false);
+		if (evaluated && sharpen) {
+			auto& rcas = *rcasResources;
+			auto* luminance = rcas.luminance->resource.get();
+			std::array<D3D12_RESOURCE_BARRIER, 3> barriers{
+				CD3DX12_RESOURCE_BARRIER::Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+				CD3DX12_RESOURCE_BARRIER::Transition(luminance, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+				CD3DX12_RESOURCE_BARRIER::Transition(rcas.output.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+			};
+			commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+			ID3D12DescriptorHeap* heaps[]{ rcas.descriptors.get() };
+			commandList->SetDescriptorHeaps(1, heaps);
+			commandList->SetComputeRootSignature(rcas.root.get());
+			commandList->SetPipelineState(rcas.pipeline.get());
+			commandList->SetComputeRootDescriptorTable(0, rcas.descriptors->GetGPUDescriptorHandleForHeapStart());
+			commandList->SetComputeRoot32BitConstants(1, 8, &rcasConstants, 0);
+			commandList->Dispatch((a_extentOut.width + 7) / 8, (a_extentOut.height + 7) / 8, 1);
+			for (auto& barrier : barriers)
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+		}
 		DX::ThrowIfFailed(commandList->Close());
 
 		ID3D12CommandList* lists[]{ commandList };
@@ -226,7 +290,11 @@ void NativeDLSS::ServiceReset()
 		Latch("the DX12 device was removed during DLSS retirement");
 	for (auto& resource : shared)
 		resource.reset();
-	for (auto& context : commandContexts) context.prepared.reset();
+	rcasResources.reset();
+	for (auto& context : commandContexts) {
+		context.prepared.reset();
+		context.rcas.reset();
+	}
 	sharedDescs = {};
 	sharedBytes = 0;
 	featureKey.reset();
@@ -344,6 +412,77 @@ bool NativeDLSS::EnsureSharedResources(const std::array<ID3D11Resource*, kShared
 	return true;
 }
 
+bool NativeDLSS::EnsureRCAS()
+{
+	auto& swapChain = globals::features::upscaling.dx12SwapChain;
+	auto* device = swapChain.d3d12Device.get();
+	auto* output = shared[kOutput]->resource.get();
+	if (rcasResources && rcasResources->output.get() == output)
+		return true;
+	const auto desc = output->GetDesc();
+	const auto inputDesc = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format, desc.Width, desc.Height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	const auto luminanceDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32_FLOAT, 1, 1, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	const auto inputBytes = device->GetResourceAllocationInfo(0, 1, &inputDesc).SizeInBytes;
+	const auto luminanceBytes = device->GetResourceAllocationInfo(0, 1, &luminanceDesc).SizeInBytes;
+	if (inputBytes == UINT64_MAX || luminanceBytes == UINT64_MAX || inputBytes > UINT64_MAX - luminanceBytes ||
+		inputBytes + luminanceBytes > videoBudget.Query(device, 0).effectiveBytes)
+		return false;
+
+	auto replacement = std::make_shared<RCASResources>();
+	replacement->output.copy_from(output);
+	const CD3DX12_HEAP_PROPERTIES properties(D3D12_HEAP_TYPE_DEFAULT);
+	DX::ThrowIfFailed(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &inputDesc,
+		D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(replacement->input.put())));
+	replacement->input->SetName(L"NativeDLSS::RCASInput");
+	D3D11_TEXTURE2D_DESC scalar{};
+	scalar.Width = scalar.Height = scalar.MipLevels = scalar.ArraySize = 1;
+	scalar.Format = DXGI_FORMAT_R32_FLOAT;
+	scalar.SampleDesc = { 1, 0 };
+	scalar.Usage = D3D11_USAGE_DEFAULT;
+	scalar.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+	replacement->luminance = std::make_unique<WrappedResource>(scalar, swapChain.d3d11Device.get(), device, "NativeDLSS::RCASAdaptedLuminance");
+	replacement->exportLuminance.attach(reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(
+		L"Data\\Shaders\\Upscaling\\RCAS\\RCAS.hlsl", { { "RCAS_EXPORT_LUMINANCE", "1" } }, "cs_5_0")));
+	if (!replacement->exportLuminance)
+		throw std::runtime_error("Native RCAS luminance publication shader unavailable");
+
+	CD3DX12_DESCRIPTOR_RANGE ranges[2];
+	ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0);
+	ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
+	CD3DX12_ROOT_PARAMETER parameters[2];
+	parameters[0].InitAsDescriptorTable(2, ranges);
+	parameters[1].InitAsConstants(8, 0);
+	const CD3DX12_ROOT_SIGNATURE_DESC signature(2, parameters);
+	winrt::com_ptr<ID3DBlob> blob, errors;
+	DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()));
+	DX::ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(replacement->root.put())));
+	const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "NativeComposite" / "NativeRCAS.dxil", 16 * DX12Native::VideoMemoryBudget::kMiB);
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+	pso.pRootSignature = replacement->root.get();
+	pso.CS = { shader.data(), shader.size() };
+	DX::ThrowIfFailed(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(replacement->pipeline.put())));
+	const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+	DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(replacement->descriptors.put())));
+	auto handle = replacement->descriptors->GetCPUDescriptorHandleForHeapStart();
+	const auto increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+	srv.Format = desc.Format;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.Texture2D.MipLevels = 1;
+	device->CreateShaderResourceView(replacement->input.get(), &srv, handle);
+	handle.ptr += increment;
+	srv.Format = DXGI_FORMAT_R32_FLOAT;
+	device->CreateShaderResourceView(replacement->luminance->resource.get(), &srv, handle);
+	handle.ptr += increment;
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+	uav.Format = desc.Format;
+	uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+	device->CreateUnorderedAccessView(output, nullptr, &uav, handle);
+	rcasResources = std::move(replacement);
+	return true;
+}
+
 NativeDLSS::CommandContext* NativeDLSS::AcquireCommandContext()
 {
 	auto& oldest = *std::ranges::min_element(commandContexts, {}, &CommandContext::fenceValue);
@@ -352,6 +491,7 @@ NativeDLSS::CommandContext* NativeDLSS::AcquireCommandContext()
 		return nullptr;
 	oldest.fenceValue = 0;
 	oldest.prepared.reset();
+	oldest.rcas.reset();
 	return &oldest;
 }
 
