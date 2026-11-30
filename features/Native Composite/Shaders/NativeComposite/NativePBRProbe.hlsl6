@@ -96,7 +96,11 @@ bool NativeRainExposure(float3 world,out float exposure)
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(ProbeScene,RAY_FLAG_NONE,0xff,ray);
     while(q.Proceed()) {
-        if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) unknownAlpha=true;
+        if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            uint alpha=NativeClassifyAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),InstanceCount);
+            if(alpha==NativeAlphaAccepted) q.CommitNonOpaqueTriangleHit();
+            else if(alpha==NativeAlphaUnknown) unknownAlpha=true;
+        }
     }
     if(q.CommittedStatus()==COMMITTED_TRIANGLE_HIT) return true;
     if(unknownAlpha) return false;
