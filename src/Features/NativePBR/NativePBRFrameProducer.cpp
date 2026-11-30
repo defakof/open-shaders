@@ -3,6 +3,7 @@
 #include "Utils/UI.h"
 #include "Globals.h"
 #include "Features/VanillaFresnel.h"
+#include "Features/LinearLighting.h"
 #include "Features/TerrainVariation.h"
 #include "Features/WetnessEffects.h"
 #include "Features/Skylighting.h"
@@ -106,6 +107,16 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 	const auto& variation = globals::features::terrainVariation;
 	uint32_t materialPolicy = extended.Mask() |
 		(variation.loaded && variation.settings.enableMeshSupport ? ExtendedMaterialSettings::MeshVariationMask : 0u);
+	// Native color conversion is independent of DX11 shader/resource readiness.
+	// Preserve the legacy user's setting in the material-frame policy. The
+	// encoded 16-bit field survives secondary materialControls << 2 packing.
+	const auto& linear = globals::features::linearLighting;
+	if (linear.loaded && linear.settings.enableLinearLighting) {
+		const float value = linear.settings.conversionSaturation;
+		const float saturation = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : LinearLighting::Settings{}.conversionSaturation;
+		if (saturation < 1.0f)
+			materialPolicy |= (static_cast<uint32_t>(std::lround(saturation * 65534.0f)) + 1u) << 8u;
+	}
 	FresnelPolicy fresnel{};
 	const auto& vanilla=globals::features::vanillaFresnel;
 	if (vanilla.loaded && vanilla.settings.Enable) {
