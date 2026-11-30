@@ -497,15 +497,27 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
             float3 viewTS=float3(dot(t,v),dot(b,v),dot(n,v));
             float3 layerNormal=params.y*(normalTexel.xyz*2.0+float3(-1,-1,-2))+float3(0,0,1);
             float3 projection=-layerNormal*(2.0*dot(-viewTS,layerNormal))-viewTS;
-            float layerValue=params.x*NativeSurfaceTex(layerTexture,uv,material.properties.z,raw,mipBias).a;
-            float2 layerUV=uv*params.zw+0.0009765625*layerValue*projection.xy/max(abs(projection.z),1e-5);
+            // The baseline samples the authored inner layer directly for both
+            // thickness and appearance. Mesh variation applies to the outer
+            // material only; applying it to thickness changes refraction UVs.
             RawRasterSurface layerRaw=raw;
-            layerRaw.dx*=params.zw; layerRaw.dy*=params.zw;
-            // Original multilayer samples its authored layer directly.
             layerRaw.terrainVariation=false;
-            float3 layerColor=NativeSurfaceTex(layerTexture,layerUV,material.properties.z,layerRaw,mipBias).rgb;
-            if(all(isfinite(layerColor))) base=lerp(base,layerColor,saturate(dot(normal,v))*(1.0-saturate(baseTexel.a)));
-            else layerLimited=true;
+            float layerHeight=NativeSurfaceTex(layerTexture,uv,material.properties.z,layerRaw,mipBias).a;
+            float layerValue=params.x*layerHeight;
+            // A singular or non-finite optical projection is unavailable,
+            // not a certified layer with an arbitrary clamped displacement.
+            if(!isfinite(layerValue) || !all(isfinite(projection)) || abs(projection.z)<=1e-5)
+                layerLimited=true;
+            else {
+                float2 layerUV=uv*params.zw+0.0009765625*layerValue*projection.xy/abs(projection.z);
+                layerRaw.dx*=params.zw; layerRaw.dy*=params.zw;
+                if(!all(isfinite(layerUV))) layerLimited=true;
+                else {
+                    float3 layerColor=NativeSurfaceTex(layerTexture,layerUV,material.properties.z,layerRaw,mipBias).rgb;
+                    if(all(isfinite(layerColor))) base=lerp(base,layerColor,saturate(dot(normal,v))*(1.0-saturate(baseTexel.a)));
+                    else layerLimited=true;
+                }
+            }
         }
     }
     float3 emission = 0;
