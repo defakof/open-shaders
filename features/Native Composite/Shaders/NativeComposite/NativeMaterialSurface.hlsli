@@ -30,7 +30,9 @@ struct Sample { float4 color; float4 normal; float4 f0; float4 emission;
     // a=1 valid; a=-1 unavailable; a=0 known absent.
     float4 authoredEnvironment;
     float4 waterFilm; // xyz world normal, w roughness; zero disabled, -1 unavailable.
-    float wetnessPorosity; };
+    float wetnessPorosity;
+    float2 wetnessContact; // resolved POM contact and coverage weight, not optical thickness.
+};
 float3 SrgbToLinear(float3 v)
 {
     v = max(v,0);
@@ -92,6 +94,7 @@ float NativeMeshHeight(uint index,float2 uv,uint mode,float mip,bool alphaHeight
     return NativeExtendedMaterialMath::HeightBlend(a,b,raw.terrainTapWeight);
 }
 #define NATIVE_MESH_MARCH_NAME NativeMeshMarch
+#define NATIVE_MESH_MARCH_CONTACT
 #define NATIVE_MESH_MARCH_ARGUMENTS uint textureIndex, uint mode, bool alphaHeight, RawRasterSurface raw
 #define NATIVE_MESH_MARCH_SAMPLE(UV,MIP) NativeMeshHeight(textureIndex,UV,mode,MIP,alphaHeight,raw)
 #include "Common/NativeMeshParallaxMarch.hlsli"
@@ -364,7 +367,7 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
                 flattenAmount=NativeParallaxFlatten(normalize(normalWorld),normalize(normalX),normalize(normalY),
                     mul(objectToWorld,positionX),mul(objectToWorld,positionY),normalize(viewWorld));
         }
-        uv=NativeMeshMarch(uv,viewTS,material.base.z,mip,flattenAmount,interlayerActive ? 0.5 : 1.0,material.textures[2].x,material.properties.z,alphaHeight,raw);
+        uv=NativeMeshMarch(uv,viewTS,material.base.z,mip,flattenAmount,interlayerActive ? 0.5 : 1.0,material.textures[2].x,material.properties.z,alphaHeight,raw,result.wetnessContact);
         if (shadowEnabled && material.base.z>0.0 && material.base.z<=65504.0 && isfinite(material.base.z) &&
             viewTS.z>0.0 && all(isfinite(uv))) {
             float3 worldTangent=mul(t,worldToObject);

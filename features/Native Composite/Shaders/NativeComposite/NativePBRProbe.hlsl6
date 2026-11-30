@@ -161,11 +161,20 @@ void ApplyNativeWeatherFilm(inout Sample surface,RawRasterSurface raw,float3 wor
     if(porosity<0.0 || !isfinite(porosity)) return;
     float darkening=saturate(porosity)*albedoWet*albedoWet;
     if(darkening>0.0) surface.color.rgb=lerp(surface.color.rgb,pow(abs(surface.color.rgb),1.0+darkening),0.5);
-    if(!exposureKnown || !shoreKnown) return;
-    if(puddle<=0.0) { surface.waterFilm=0.0; return; }
+    // Independently known positive rain film remains useful even when the
+    // shore domain is unavailable. Do not certify a completely dry receiver
+    // unless both contributing domains are known.
+    if(!exposureKnown) return;
+    if(puddle<=0.0) { if(shoreKnown) surface.waterFilm=0.0; return; }
     float flatness=smoothstep(NativePuddles.w,1.0,angle);
     float puddleFlatness=flatness*smoothstep(NativeWetnessEvidence.x,1.0,puddle);
-    float coverage=smoothstep(0.02,0.1,puddleFlatness);
+    // Contact comes directly from the same native mesh march that displaced
+    // the material UV, independently of the height-shadow setting. Missing
+    // terrain contact retains the unmodified standing-water response.
+    float waterLevel=saturate((puddle-NativeWetnessEvidence.x)/max(1.0-NativeWetnessEvidence.x,1e-4));
+    float contactCoverage=smoothstep(0.0,0.01,waterLevel-surface.wetnessContact.x);
+    float standingWater=puddleFlatness*lerp(1.0,contactCoverage,saturate(surface.wetnessContact.y));
+    float coverage=smoothstep(0.02,0.1,standingWater);
     float3 film=lerp(normal,vertex,saturate(puddle)*flatness);
     film=lerp(film,float3(0,0,1),coverage);
     if(dot(film,film)>1e-8 && all(isfinite(film)))
@@ -1305,7 +1314,9 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         result=EvaluateRasterLocal(visible,rasterMapped,delta,distance,origin+delta,dx,dy,
             Random::InterleavedGradientNoise(float2(pixel),ProjectionFrame),
             warpValid,warpPositionX,warpPositionY,warpNormalX,warpNormalY,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
-        if(NativeRain.x>0.5 && HasEvaluatedNativeBase(result.color.a))
+        // Do not darken the substrate if its corresponding optical plane
+        // cannot be published under the native budget.
+        if(AuthoredEnvironmentEnabled!=0u && NativeRain.x>0.5 && HasEvaluatedNativeBase(result.color.a))
             ApplyNativeWeatherFilm(result,visible,origin+delta,abs(v.z/v.w));
         // Diagnose projection prerequisites even if upstream base material
         // preparation failed. Keep record, class, mask and evaluation distinct.
