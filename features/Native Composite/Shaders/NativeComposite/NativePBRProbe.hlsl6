@@ -370,6 +370,163 @@ bool IntersectRasterCandidate(uint2 identity, float3 origin, float3 direction, f
         hitDistance>0.5 && abs(hitDistance-distance)<=tolerance;
 }
 
+
+/* One-time stationary geometry coverage acquisition. The first dispatch
+ * measures the authored mask and normal-map texel density per triangle.
+ * The second dispatch resolves coverage in that triangle's barycentric
+ * lattice, independently of camera, raster visibility, quality and time.
+ * b2 and u2 are reused only by this separate entry point. */
+void NativeSnowBakeReject(bool measure,uint primitive,uint lane)
+{
+    if(measure) ScreenOutput.Store(primitive*4u,0xffffffffu);
+    else { uint ignored; ScreenOutput.InterlockedOr(0u,1u,ignored); }
+}
+[numthreads(64,1,1)]
+void bakeSnowCoverage(uint3 group : SV_GroupID,uint lane : SV_GroupIndex)
+{
+    uint instance=SpecializedCapacity;
+    bool measure=(SpecializedEnabled&0x80000000u)!=0u;
+    uint row=SpecializedEnabled&0x7fffffffu;
+    uint linear=(group.x+group.y*65535u)*64u+lane;
+    uint primitive=linear, word=0u, outputByte=0u;
+    if(measure) {
+        if(primitive>=SpecializedTileMode) return;
+    } else {
+        uint primitives=ScreenOutput.Load(4u);
+        uint headerBytes=8u+primitives*8u;
+        if(linear>=ScreenOutput.Load(headerBytes)) return;
+        uint globalByte=(SpecializedTileMode+linear)*4u;
+        uint lo=0u, hi=primitives;
+        [loop] while(lo+1u<hi) {
+            uint mid=lo+(hi-lo)/2u;
+            if(ScreenOutput.Load(8u+mid*8u)<=globalByte) lo=mid; else hi=mid;
+        }
+        primitive=lo;
+        word=(globalByte-ScreenOutput.Load(8u+primitive*8u))/4u;
+        outputByte=headerBytes+4u+linear*4u;
+    }
+    if(instance>=InstanceCount || instance>=TransformCount || row>=ProjectionRowCount) {
+        NativeSnowBakeReject(measure,primitive,lane); return;
+    }
+    uint4 offsets=Geometry.Load4(instance*32u), counts=Geometry.Load4(instance*32u+16u);
+    Binding binding=Bindings[instance];
+    if(offsets.x==0xffffffffu || offsets.y==0xffffffffu || offsets.z==0xffffffffu ||
+       counts.z<12u || (offsets.w!=36u && offsets.w!=60u) || primitive>=counts.y/3u ||
+       binding.materialIndex>=SceneRecordCount || (binding.flags&512u)!=0u) {
+        NativeSnowBakeReject(measure,primitive,lane); return;
+    }
+    MaterialRecord material=MaterialRecords[binding.materialIndex];
+    if(any(material.identity.xy!=binding.identity) || any(material.identity.zw!=binding.revision) ||
+       material.textures[0].z>=NativeTextureIndexLimit) {
+        NativeSnowBakeReject(measure,primitive,lane); return;
+    }
+    uint4 metadata=ProjectionRecords.Load(int3(0,row,0));
+    uint4 textureIndices=ProjectionRecords.Load(int3(7,row,0));
+    if(metadata.x!=instance || metadata.z!=row || (metadata.w&(1u<<29u))==0u ||
+       ((metadata.y>>24u)&63u)!=0u || textureIndices.w>=NativeProjectionTextureCapacity) {
+        NativeSnowBakeReject(measure,primitive,lane); return;
+    }
+    uint3 ix=Geometry.Load3(offsets.y+primitive*12u);
+    if(any(ix>=counts.x)) { NativeSnowBakeReject(measure,primitive,lane); return; }
+    float3 pos[3], normals[3], tangents[3], bitangents[3];
+    float2 uv[3]; float alpha[3];
+    [unroll] for(uint j=0u;j<3u;++j) {
+        uint address=offsets.z+ix[j]*offsets.w;
+        pos[j]=asfloat(Geometry.Load3(offsets.x+ix[j]*counts.z));
+        normals[j]=asfloat(Geometry.Load3(address));
+        uv[j]=asfloat(Geometry.Load2(address+12u));
+        alpha[j]=asfloat(Geometry.Load(address+32u));
+        tangents[j]=offsets.w==60u?asfloat(Geometry.Load3(address+36u)):0.0;
+        bitangents[j]=offsets.w==60u?asfloat(Geometry.Load3(address+48u)):0.0;
+    }
+    float3 e1=pos[1]-pos[0], e2=pos[2]-pos[0], face=cross(e1,e2);
+    float area2=dot(face,face);
+    if(!isfinite(area2)) { NativeSnowBakeReject(measure,primitive,lane); return; }
+    if(area2<=1e-12) {
+        if(measure) ScreenOutput.Store(primitive*4u,1u);
+        else ScreenOutput.Store(outputByte,0u);
+        return;
+    }
+    uint address=instance*48u;
+    float4 r0=asfloat(ProbeInstanceTransforms.Load4(address));
+    float4 r1=asfloat(ProbeInstanceTransforms.Load4(address+16u));
+    float4 r2=asfloat(ProbeInstanceTransforms.Load4(address+32u));
+    float determinant=dot(r0.xyz,cross(r1.xyz,r2.xyz));
+    if(!isfinite(determinant) || abs(determinant)<1e-12) { NativeSnowBakeReject(measure,primitive,lane); return; }
+    float3x3 o2w=float3x3(r0.xyz,r1.xyz,r2.xyz);
+    float3x3 w2o=transpose(float3x3(cross(r1.xyz,r2.xyz),cross(r2.xyz,r0.xyz),cross(r0.xyz,r1.xyz)))/determinant;
+    float3 worldE1=mul(o2w,e1), worldE2=mul(o2w,e2);
+    if(measure) {
+        uint mw,mh,ml,nw,nh,nl,levels;
+        ProjectionTextures[NonUniformResourceIndex(textureIndices.w)].GetDimensions(0u,mw,mh,ml);
+        Textures[NonUniformResourceIndex(material.textures[0].z)].GetDimensions(0u,nw,nh,nl,levels);
+        float scale=abs(asfloat(ProjectionRecords.Load(int3(4,row,0))).z);
+        float3 ext=max(abs(worldE1),max(abs(worldE2),abs(worldE1-worldE2)));
+        float2 u1=(uv[1]-uv[0])*material.uv[0].zw;
+        float2 u2=(uv[2]-uv[0])*material.uv[0].zw;
+        float2 uvExt=max(abs(u1),max(abs(u2),abs(u1-u2)));
+        float density=max(scale*float(max(mw,mh))*max(ext.x,max(ext.y,ext.z)),
+                          max(uvExt.x*float(nw),uvExt.y*float(nh)));
+        // Numerical format bound only: never clamp a requested field to a
+        // smaller grid. A nonrepresentable new acquisition remains pending.
+        uint subdivisions=(!isfinite(density) || density>65534.0 || mw==0u || mh==0u || nw==0u || nh==0u)?
+            0xffffffffu:uint(max(1.0,ceil(density)));
+        ScreenOutput.Store(primitive*4u,subdivisions);
+        return;
+    }
+    uint2 layout=ScreenOutput.Load2(8u+primitive*8u);
+    uint n=layout.y;
+    uint sampleCount=(n+1u)*(n+2u)/2u;
+    uint wordCount=(sampleCount+3u)/4u;
+    float3 worldDx=worldE1/float(n),worldDy=worldE2/float(n);
+    float2 duv1=uv[1]-uv[0],duv2=uv[2]-uv[0];
+    float uvDet=duv1.x*duv2.y-duv1.y*duv2.x;
+    if(word<wordCount) {
+        uint packed=0u;
+        [unroll] for(uint component=0u;component<4u;++component) {
+            uint sampleIndex=word*4u+component;
+            if(sampleIndex>=sampleCount) continue;
+            uint lo=0u,hi=n+1u;
+            [loop] while(lo+1u<hi) {
+                uint mid=(lo+hi)/2u;
+                if(NativeSnowGridIndex(n,0u,mid)<=sampleIndex) lo=mid; else hi=mid;
+            }
+            uint j=lo,i=sampleIndex-NativeSnowGridIndex(n,0u,j);
+            float3 weights=float3(1.0-float(i+j)/float(n),float(i)/float(n),float(j)/float(n));
+            float3 localNormal=normals[0]*weights.x+normals[1]*weights.y+normals[2]*weights.z;
+            float3 t=tangents[0]*weights.x+tangents[1]*weights.y+tangents[2]*weights.z;
+            float3 b=bitangents[0]*weights.x+bitangents[1]*weights.y+bitangents[2]*weights.z;
+            bool valid=all(isfinite(localNormal)) && dot(localNormal,localNormal)>1e-8;
+            localNormal=valid?normalize(localNormal):float3(0,0,1);
+            if(offsets.w!=60u || dot(t,t)<1e-8 || dot(b,b)<1e-8) {
+                valid=valid && isfinite(uvDet) && abs(uvDet)>1e-10;
+                if(valid) { t=(e1*duv2.y-e2*duv1.y)/uvDet; b=(e2*duv1.x-e1*duv2.x)/uvDet; }
+            }
+            t-=localNormal*dot(localNormal,t);
+            valid=valid && all(isfinite(t)) && dot(t,t)>1e-8;
+            t=valid?normalize(t):float3(1,0,0);
+            b=cross(localNormal,t)*(dot(cross(localNormal,t),b)<0.0?-1.0:1.0);
+            float2 materialUV=(uv[0]*weights.x+uv[1]*weights.y+uv[2]*weights.z)*material.uv[0].zw+material.uv[0].xy;
+            float3 sampled=TexLevel(material.textures[0].z,materialUV,material.properties.z,0.0).xyz*2.0-1.0;
+            if((binding.flags&256u)!=0u) sampled.z=sqrt(saturate(1.0-dot(sampled.xy,sampled.xy)));
+            valid=valid && all(isfinite(sampled)) && dot(sampled,sampled)>1e-8;
+            float3 mapped=normalize(t*sampled.x+b*sampled.y+localNormal*sampled.z);
+            float3 world=mul(o2w,pos[0]*weights.x+pos[1]*weights.y+pos[2]*weights.z)+float3(r0.w,r1.w,r2.w);
+            float vertexAlpha=(binding.flags&1u)!=0u?saturate(dot(float3(alpha[0],alpha[1],alpha[2]),weights)):1.0;
+            float3 unusedBase=0.0; float4 unusedPacked=0.0; float coverage=0.0;
+            NativeSnowSurface snow; bool procedural=false;
+            if(valid)
+                valid=NativeApplyProjection(row,instance,world,worldDx,worldDy,o2w,w2o,face,localNormal,t,b,
+                    vertexAlpha,0.0,material,unusedBase,mapped,unusedPacked,coverage,0.0,false,0u,snow,procedural);
+            if(!valid || !procedural || !isfinite(coverage)) {
+                uint ignored; ScreenOutput.InterlockedOr(0u,1u,ignored); coverage=0.0;
+            }
+            packed|=uint(round(saturate(coverage)*255.0))<<(component*8u);
+        }
+        ScreenOutput.Store(outputByte,packed);
+    }
+}
+
 // Native per-pixel form of the original Terrain Variation triangular lattice.
 // The same offsets apply to every material role and height march. Unlike the
 // FXC quad variant this uses explicit gradients, so no derivative discontinuity.
@@ -1258,6 +1415,15 @@ Sample EvaluateRasterLocal(RawRasterSurface raw, uint2 mapped, float3 viewRay, f
     tri.hasTangents=true;
     tri.normals[0]=raw.normal; tri.tangents[0]=raw.tangent; tri.bitangents[0]=raw.bitangent;
     tri.colors[0]=raw.color; tri.uv[0]=raw.uv;
+    if(HasRasterRayMapping!=0u && mapped.x<InstanceCount && mapped.y<0x80000000u &&
+       Geometry.Load(mapped.x*32u+28u)!=0u) {
+        float2 bakedBary; float bakedDistance; float3x3 w2o,o2w;
+        if(!IntersectRasterCandidate(mapped,worldPosition-viewRay,viewRay/distance,distance,max(2.0,distance*0.002),
+            bakedBary,bakedDistance,w2o,o2w)) return result;
+        tri.hasBakedSnow=NativeGeometrySnowCoverage(mapped.x,mapped.y,float3(1.0-bakedBary.x-bakedBary.y,bakedBary),tri.bakedSnowCoverage);
+        if(!tri.hasBakedSnow) return result;
+        projectionRow=0xffffffffu;
+    }
     // Local derivative witnesses only: never claim raster geometry is a scene triangle.
     if (warpValid) {
         tri.positions[1]=warpPositionX; tri.positions[2]=warpPositionY;
@@ -1338,23 +1504,28 @@ bool TryPreparedNativeReceiver(RawRasterSurface visible,uint2 mapped,float3 orig
     NATIVE_SPECIALIZED_INIT
     result=(Sample)0; rawUsed=false; coat=(NativeCoatSample)0; shadow=(NativeParallaxShadowSample)0;
     if(HasRasterRayMapping==0u || mapped.x>=InstanceCount || mapped.y>=0x80000000u ||
-       visible.auxiliaryKind!=0u || (visible.vertexDescriptor&2u)!=0u) return false;
+       (visible.auxiliaryKind!=0u && visible.auxiliaryKind!=2u) || (visible.vertexDescriptor&2u)!=0u) return false;
+    bool baked=Geometry.Load(mapped.x*32u+28u)!=0u;
+    if(visible.auxiliaryKind==2u && !baked) return false;
     Binding binding=Bindings[mapped.x];
-    if((binding.flags&SurfaceSceneMaterialCompleteBinding)==0u ||
+    if(((binding.flags&SurfaceSceneMaterialCompleteBinding)==0u &&
+        !(baked && (binding.flags&SurfaceSecondaryProjectionBinding)!=0u)) ||
        binding.materialIndex>=SceneRecordCount || binding.materialIndex!=visible.materialIndex) return false;
     // Projection and model-space techniques retain supplementary evidence until
     // their independently prepared source is complete; never substitute a
     // different material identity to satisfy the complete-scene route.
-    if((binding.flags&512u)!=0u || (visible.pixelDescriptor&(1u<<15u))!=0u) return false;
+    if((binding.flags&512u)!=0u || ((visible.pixelDescriptor&(1u<<15u))!=0u && !baked)) return false;
     float2 bary; float hitDistance;
     float3x3 worldToObject,objectToWorld;
     if(!IntersectRasterCandidate(mapped,origin,delta/distance,distance,tolerance,
         bary,hitDistance,worldToObject,objectToWorld)) return false;
     if((binding.flags&1024u)!=0u && NativeClassifyAlpha(mapped.x,mapped.y,bary,InstanceCount)!=NativeAlphaAccepted) return false;
+    RawRasterSurface materialContext=visible;
+    if(baked) materialContext.valid=false; // native geometry owns all placement inputs
     result=EvaluateMaterial(InstanceCount,mapped.x,mapped.y,float3(1.0-bary.x-bary.y,bary),
         mul(worldToObject,delta),mul(worldToObject,worldDx),mul(worldToObject,worldDy),hitDistance/distance,hitDistance,
         worldToObject,objectToWorld,MaterialPolicy,ParallaxWarpFixEnabled!=0u,ParallaxShadowEnabled!=0u,MaterialMipBias,
-        0xffffffffu,origin+delta,noise,visible,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
+        0xffffffffu,origin+delta,noise,materialContext,rawUsed,coat,shadow NATIVE_SPECIALIZED_ARG);
     if(result.color.a!=SurfaceEvaluatedBase) return false;
     float3 worldNormal=mul(result.normal.xyz,worldToObject);
     if(!all(isfinite(worldNormal)) || dot(worldNormal,worldNormal)<1e-8) return false;
@@ -1455,9 +1626,13 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         float3 dx=0.0,dy=0.0;
         const bool wallFootprint=NativeWallC.z>0.5 && distance<NativeWallC.y && visible.normal.z>-0.35 &&
             (visible.extraDescriptor&1u)!=0u && (visible.vertexDescriptor&2u)==0u;
-        const bool sceneCandidate=rayRange && HasRasterRayMapping!=0u && rasterMapped.x<InstanceCount &&
-            rasterMapped.y<0x80000000u && visible.auxiliaryKind==0u &&
-            (Bindings[rasterMapped.x].flags&SurfaceSceneMaterialCompleteBinding)!=0u;
+        bool sceneCandidate=false;
+        if(rayRange && HasRasterRayMapping!=0u && rasterMapped.x<InstanceCount && rasterMapped.y<0x80000000u) {
+            uint flags=Bindings[rasterMapped.x].flags;
+            bool baked=Geometry.Load(rasterMapped.x*32u+28u)!=0u;
+            sceneCandidate=(visible.auxiliaryKind==0u && (flags&SurfaceSceneMaterialCompleteBinding)!=0u) ||
+                (baked && visible.auxiliaryKind==2u && (flags&SurfaceSecondaryProjectionBinding)!=0u);
+        }
         bool needsMaterialFootprint=visible.auxiliaryKind==2u || wallFootprint || sceneCandidate;
         bool needsWarp=false;
         if((visible.auxiliaryKind==0u || visible.auxiliaryKind==1u || visible.auxiliaryKind==2u) &&
@@ -1534,7 +1709,7 @@ Sample EvaluateScreen(uint2 pixelIndex, out uint2 hitIdentity, out bool rawUsed,
         bool snowProjector=visible.auxiliaryKind==2u &&
             (visible.pixelDescriptor&((1u<<15u)|(1u<<21u)))==((1u<<15u)|(1u<<21u)) &&
             (visible.pixelDescriptor&(1u<<1u))==0u && (lightingTechnique==0u || lightingTechnique==12u || lightingTechnique==15u);
-        if(CollectStats!=0u && snowProjector) {
+        if(CollectStats!=0u && snowProjector && (result.proceduralFlags&ProceduralSnowEvaluated)==0u) {
             uint row=0xffffffffu;
             if(ProjectionRowCount && visible.drawIdentity.x!=0u && visible.drawIdentity.x<=(HasRawInput&0x7fffffffu))
                 row=RasterProjectionLookup.Load((visible.drawIdentity.x-1u)*4u);

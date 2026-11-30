@@ -17,7 +17,8 @@ namespace DX12Native
 		std::mutex mutex;
 		std::shared_ptr<const DX12::Grid> pending;
 		std::shared_ptr<const SceneMaterialObservations> observations;
-		uint64_t lastObservationRevision=UINT64_MAX, materialRevision=0;
+		std::shared_ptr<const SnowCoverageCatalog> snow;
+		uint64_t lastObservationRevision=UINT64_MAX, lastSnowRevision=UINT64_MAX, materialRevision=0;
 		std::shared_ptr<Util::RuntimeTaskGate> taskGate;
 		std::atomic<std::shared_ptr<const TopLevel>> published{};
 		std::atomic<bool> staged{ false };
@@ -95,8 +96,11 @@ namespace DX12Native
 			const bool wasStaged = current->staged.load(std::memory_order_acquire);
 			if (staged)
 				current->staged.store(true, std::memory_order_release);
-			if (current->lastScope != scope || current->lastRevision != a_grid->geometryRevision ||
-				(current->includeMaterials && current->lastObservationRevision!=sceneObservationRevision)) {
+			const bool scopeChanged=current->lastScope!=scope;
+			const auto snowRevision=snowCoverage->Revision();
+			if (scopeChanged || current->lastRevision != a_grid->geometryRevision ||
+				(current->includeMaterials && (current->lastObservationRevision!=sceneObservationRevision ||
+					current->lastSnowRevision!=snowRevision))) {
 				if (staged || wasStaged || (current->lastScope && current->lastScope != scope))
 					current->published.store(nullptr, std::memory_order_release);
 				current->lastScope = scope;
@@ -108,6 +112,10 @@ namespace DX12Native
 							if(binding.sceneObservation.source) observations->push_back(binding.sceneObservation);
 						current->observations=std::move(observations);
 						current->lastObservationRevision=sceneObservationRevision;
+					}
+					if(scopeChanged || current->lastSnowRevision!=snowRevision) {
+						current->snow=snowCoverage->Snapshot(scope);
+						current->lastSnowRevision=snowRevision;
 					}
 					++current->materialRevision;
 				}
@@ -131,6 +139,8 @@ namespace DX12Native
 			current->lastScope = 0;
 			current->lastObservationRevision=UINT64_MAX;
 			current->observations.reset();
+			current->lastSnowRevision=UINT64_MAX;
+			current->snow.reset();
 			current->budgetDeferredRevision.store(UINT64_MAX, std::memory_order_release);
 			current->lastRevision = std::numeric_limits<uint64_t>::max();
 			current->pending.reset();
@@ -196,6 +206,7 @@ namespace DX12Native
 		bool reset = false;
 		std::shared_ptr<const DX12::Grid> next;
 		std::shared_ptr<const SceneMaterialObservations> observations;
+		std::shared_ptr<const SnowCoverageCatalog> snow;
 		uint64_t materialRevision=0;
 		std::shared_ptr<const TopLevel> completed;
 		winrt::com_ptr<ID3D12Fence> waitFence;
@@ -218,6 +229,7 @@ namespace DX12Native
 				if (changed) {
 					next = std::exchange(a_state->pending, nullptr);
 					observations=a_state->observations;
+					snow=a_state->snow;
 					materialRevision=a_state->materialRevision;
 				}
 			}
@@ -231,7 +243,7 @@ namespace DX12Native
 			}
 			if (changed) {
 				ZoneScopedN("DX12::Acceleration::CollectInputs");
-				a_state->inputs = next ? CollectSceneInputs(std::move(next), a_state->includeMaterials,std::move(observations),materialRevision) : nullptr;
+				a_state->inputs = next ? CollectSceneInputs(std::move(next), a_state->includeMaterials,std::move(observations),materialRevision,std::move(snow)) : nullptr;
 			}
 
 			if (!a_state->acceleration && a_state->inputs) {

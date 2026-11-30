@@ -67,6 +67,18 @@ namespace DX12Native
 			bool specializedEnabled=false;
 			bool shaderReadable=false;
 		};
+		struct SnowBakeAttempt
+		{
+			std::shared_ptr<const PreparedSnowProjection> projection;
+			std::shared_ptr<const DX12::Shape> shape;
+			std::shared_ptr<SnowCoverageStore> store;
+			std::shared_ptr<SnowBakePlan> plan;
+			winrt::com_ptr<ID3D12Resource> work, readback, header;
+			winrt::com_ptr<ID3D12PipelineState> pipeline;
+			uint64_t bytes=0,workBytes=0;
+			uint32_t scope=0,instance=0,row=0,triangles=0,startWord=0,chunkWords=0;
+			bool measure=false;
+		};
 		struct Submission
 		{
 			std::shared_ptr<const RasterFrame> raster;
@@ -79,6 +91,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12GraphicsCommandList> rasterUploadCommands;
 			winrt::com_ptr<ID3D12Resource> projectionLookup, transforms, emptyTable, rasterMaterialLookup, rasterProjectionLookup;
 			std::shared_ptr<OutputAllocation> output;
+			std::shared_ptr<SnowBakeAttempt> snowBake;
 			winrt::com_ptr<ID3D12Resource> readback, camera, counters, counterInit;
 			GpuTimestampPair timing;
 			winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
@@ -99,7 +112,7 @@ namespace DX12Native
 		VideoMemoryBudget videoBudget;
 		GraphicsBackend owner;
 		winrt::com_ptr<ID3D12RootSignature> root;
-		winrt::com_ptr<ID3D12PipelineState> pipeline;
+		winrt::com_ptr<ID3D12PipelineState> pipeline, snowBakePipeline;
 		winrt::com_ptr<ID3D12Fence> fence;
 		uint64_t nextValue = 0;
 		uint32_t lastFrame = UINT32_MAX;
@@ -347,6 +360,171 @@ namespace DX12Native
 			rasterJob.reset();
 		}
 
+		// New placement acquisition is bounded to one asynchronous stage per
+		// submission. Completed fields never compete for the transfer quota.
+		uint32_t snowBakeCursor=0;
+		static constexpr uint32_t kSnowBakeWordsPerSubmission=4096;
+		void PrepareSnowBake(Submission& slot,const AccelerationWorker* geometryOwner,uint32_t frame)
+		{
+			if(!geometryOwner || !slot.scene || !slot.scene->inputs || !slot.scene->materialEvaluation ||
+				!slot.projection || !snowBakePipeline || !slot.scope) return;
+			const auto store=geometryOwner->SnowCoverage();
+			const auto& scene=*slot.scene->inputs;
+			const auto& evaluation=*slot.scene->materialEvaluation;
+			for(uint32_t step=0;step<slot.projection->snowRows.size();++step) {
+				const uint32_t row=uint32_t((uint64_t(snowBakeCursor)+step)%slot.projection->snowRows.size());
+				const auto& source=slot.projection->snowRows[row];
+				if(!source || !source->bakeInFlight.expired() ||
+					(source->lastBakeAttempt!=UINT32_MAX && frame-source->lastBakeAttempt<120u) ||
+					row>=slot.projection->instances.size() || row>=slot.projection->residentRoleMasks.size() ||
+					(slot.projection->residentRoleMasks[row]&8u)==0u) continue;
+				const auto instance=slot.projection->instances[row];
+				if(instance>=scene.geometry.size() || instance>=evaluation.rasterMaterialIndices.size() ||
+					instance>=evaluation.bindingNeedsTextureRetry.size() || evaluation.bindingNeedsTextureRetry[instance] ||
+					evaluation.rasterMaterialIndices[instance]==UINT32_MAX ||
+					slot.scene->shadingGeometry->HasBakedSnow(instance)) continue;
+				const auto& shape=scene.geometry[instance];
+				if(!shape || !shape->identity || shape->runtimeObjectKey || !shape->material ||
+					shape->indices.empty() || shape->indices.size()%3u || shape->indices.size()>UINT32_MAX ||
+					store->Find(slot.scope,*shape)) continue;
+				source->lastBakeAttempt=frame;
+				try {
+					auto job=std::make_shared<SnowBakeAttempt>();
+					job->projection=source; job->shape=shape; job->store=store;
+					job->scope=slot.scope; job->instance=instance; job->row=row;
+					job->triangles=uint32_t(shape->indices.size()/3u);
+					job->plan=source->bakePlan;
+					if(job->plan && (job->plan->scope!=slot.scope || job->plan->identity!=shape->identity ||
+						job->plan->signature!=SnowSignature(*shape))) job->plan.reset();
+					job->measure=!job->plan;
+					if(job->measure) job->bytes=job->workBytes=uint64_t(job->triangles)*4u;
+					else {
+						if(job->plan->nextWord==job->plan->bytes/4u) {
+							auto baked=std::make_shared<BakedSnowCoverage>();
+							baked->identity=job->plan->identity; baked->signature=job->plan->signature;
+							baked->words=job->plan->packed;
+							store->Publish(slot.scope,std::move(baked));
+							source->bakePlan.reset();
+							continue;
+						}
+						job->startWord=job->plan->nextWord;
+						job->chunkWords=uint32_t(std::min<uint64_t>(kSnowBakeWordsPerSubmission,job->plan->bytes/4u-job->startWord));
+						job->bytes=4u+uint64_t(job->chunkWords)*4u;
+						job->workBytes=uint64_t(job->plan->header.size())*4u+job->bytes;
+					}
+					const auto desc=CD3DX12_RESOURCE_DESC::Buffer(job->workBytes,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+					auto* device=owner.d3d12Device.get();
+					const auto allocated=device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+					if(allocated==UINT64_MAX || allocated>videoBudget.Query(device,0).effectiveBytes) continue;
+					job->work=Eval::Buffer(device,job->workBytes,D3D12_HEAP_TYPE_DEFAULT,
+						job->measure?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+					job->readback=Eval::Buffer(device,job->bytes,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+					if(!job->measure) {
+						auto header=job->plan->header;
+						header.push_back(job->chunkWords);
+						job->header=Eval::Table(device,header);
+					}
+					job->pipeline=snowBakePipeline;
+					source->bakeInFlight=job;
+					slot.snowBake=std::move(job);
+					snowBakeCursor=row+1u;
+					return;
+				} catch(const std::exception& e) {
+					logger::warn("[NativeSnow] New coverage acquisition deferred: {}",e.what());
+				}
+			}
+		}
+		static void RecordSnowBake(ID3D12GraphicsCommandList* command,const SnowBakeAttempt& job)
+		{
+			if(!job.measure) {
+				command->CopyBufferRegion(job.work.get(),0,job.header.get(),0,(uint64_t(job.plan->header.size())+1u)*4u);
+				const auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(job.work.get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				command->ResourceBarrier(1,&barrier);
+			}
+			const uint32_t constants[]{job.instance,job.row|(job.measure?0x80000000u:0u),job.measure?job.triangles:job.startWord};
+			command->SetPipelineState(job.pipeline.get());
+			command->SetComputeRootUnorderedAccessView(4,job.work->GetGPUVirtualAddress());
+			command->SetComputeRoot32BitConstants(24,3,constants,0);
+			const uint32_t groups=uint32_t((uint64_t(job.measure?job.triangles:job.chunkWords)+63u)/64u);
+			command->Dispatch(std::min(65535u,groups),uint32_t((uint64_t(groups)+65534u)/65535u),1u);
+			const auto barrier=CD3DX12_RESOURCE_BARRIER::Transition(job.work.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+			command->ResourceBarrier(1,&barrier);
+			if(job.measure) command->CopyBufferRegion(job.readback.get(),0,job.work.get(),0,job.bytes);
+			else {
+				command->CopyBufferRegion(job.readback.get(),0,job.work.get(),0,4u);
+				command->CopyBufferRegion(job.readback.get(),4u,job.work.get(),(uint64_t(job.plan->header.size())+1u)*4u,job.bytes-4u);
+			}
+		}
+		static void FinishSnowBake(const SnowBakeAttempt& job)
+		{
+			const D3D12_RANGE read{0,SIZE_T(job.bytes)},noWrite{};
+			void* mapped=nullptr;
+			if(FAILED(job.readback->Map(0,&read,&mapped))) return;
+			const auto* words=static_cast<const uint32_t*>(mapped);
+			try {
+				if(job.measure) {
+					auto plan=std::make_shared<SnowBakePlan>();
+					plan->scope=job.scope; plan->identity=job.shape->identity; plan->signature=SnowSignature(*job.shape);
+					const uint64_t headerWords=2u+uint64_t(job.triangles)*2u;
+					if(headerWords>=UINT32_MAX/4u) throw std::runtime_error("Coverage header exceeds address range");
+					plan->header.resize(size_t(headerWords)); plan->header[1]=job.triangles;
+					uint64_t bytes=headerWords*4u;
+					for(uint32_t primitive=0;primitive<job.triangles;++primitive) {
+						const auto n=words[primitive];
+						if(!n || n>65534u) throw std::runtime_error("Coverage texel density is not representable");
+						const uint64_t count=(uint64_t(n)+1u)*(uint64_t(n)+2u)/2u;
+						const uint64_t size=((count+3u)/4u)*4u;
+						if(size>UINT32_MAX-bytes) throw std::runtime_error("Coverage field exceeds address range");
+						plan->header[2u+size_t(primitive)*2u]=uint32_t(bytes);
+						plan->header[3u+size_t(primitive)*2u]=n;
+						bytes+=size;
+					}
+					plan->bytes=bytes;
+					plan->packed=plan->header;
+					plan->nextWord=uint32_t(headerWords);
+					job.projection->bakePlan=std::move(plan);
+					job.projection->lastBakeAttempt=UINT32_MAX;
+				} else if(words[0]==0u && job.plan->nextWord==job.startWord) {
+					auto& plan=*job.plan;
+					plan.partial.reserve(plan.partial.size()+job.chunkWords);
+					plan.packed.reserve(plan.packed.size()+plan.partial.size()+job.chunkWords);
+					for(uint32_t word=0;word<job.chunkWords;++word) {
+						const size_t header=2u+size_t(plan.nextPrimitive)*2u;
+						const uint32_t n=plan.header[header+1u];
+						const uint64_t count=(uint64_t(n)+1u)*(uint64_t(n)+2u)/2u;
+						const uint64_t packedWords=(count+3u)/4u;
+						plan.partial.push_back(words[1u+word]);
+						++plan.nextWord;
+						if(plan.partial.size()!=packedWords) continue;
+						const uint32_t first=plan.partial[0]&255u, repeated=first*0x01010101u;
+						bool uniform=true;
+						for(uint64_t i=0;i<packedWords && uniform;++i) {
+							const uint32_t used=uint32_t(std::min<uint64_t>(4u,count-i*4u));
+							const uint32_t mask=used==4u?UINT32_MAX:(1u<<(used*8u))-1u;
+							uniform=(plan.partial[i]&mask)==(repeated&mask);
+						}
+						if(uniform) { plan.packed[header]=first; plan.packed[header+1u]=0u; }
+						else {
+							plan.packed[header]=uint32_t(plan.packed.size()*4u);
+							plan.packed.insert(plan.packed.end(),plan.partial.begin(),plan.partial.end());
+						}
+						plan.partial.clear(); ++plan.nextPrimitive;
+					}
+					if(plan.nextWord==plan.bytes/4u && plan.nextPrimitive==job.triangles) {
+						auto baked=std::make_shared<BakedSnowCoverage>();
+						baked->identity=plan.identity; baked->signature=plan.signature;
+						baked->words=plan.packed;
+						job.store->Publish(job.scope,std::move(baked));
+						job.projection->bakePlan.reset();
+						logger::info("[NativeSnow] Baked geometry placement {} ({} triangles)",job.shape->identity,job.triangles);
+					}
+					job.projection->lastBakeAttempt=UINT32_MAX;
+				} else logger::warn("[NativeSnow] Incomplete coverage acquisition for geometry {}",job.shape->identity);
+			} catch(const std::exception& e) {
+				logger::warn("[NativeSnow] Coverage acquisition deferred: {}",e.what());
+			}
+			job.readback->Unmap(0,&noWrite);
+		}
 		void Initialize(const GraphicsBackend& backend)
 		{
 			if (pipeline) {
@@ -410,8 +588,12 @@ namespace DX12Native
 			D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
 			pso.pRootSignature=newRoot.get(); pso.CS={shader.data(),shader.size()};
 			Eval::Check(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(newPipeline.put())));
+			const auto snowShader=Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath()/ "NativeComposite" / "NativeSnowCoverageBake.dxil",16*VideoMemoryBudget::kMiB);
+			winrt::com_ptr<ID3D12PipelineState> newSnowPipeline;
+			pso.CS={snowShader.data(),snowShader.size()};
+			Eval::Check(device->CreateComputePipelineState(&pso,IID_PPV_ARGS(newSnowPipeline.put())));
 			Eval::Check(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(newFence.put())));
-			owner=backend; root=std::move(newRoot); pipeline=std::move(newPipeline); fence=std::move(newFence);
+			owner=backend; root=std::move(newRoot); pipeline=std::move(newPipeline); snowBakePipeline=std::move(newSnowPipeline); fence=std::move(newFence);
 		}
 	public:
 		struct Stats
@@ -590,6 +772,7 @@ namespace DX12Native
 				return;
 			}
 			if (done<pending->value) return;
+			if(pending->snowBake) FinishSnowBake(*pending->snowBake);
 			if (pending->collectStats && !pending->discard && (!stats.sampled || uint32_t(pending->frame-stats.frame)<0x80000000u)) {
 				Stats result{};
 				result.frame=pending->frame; result.width=pending->width; result.height=pending->height;
@@ -1033,6 +1216,7 @@ namespace DX12Native
 				slot->transforms = transformTable;
 				slot->frame=frame; slot->width=gridWidth; slot->height=gridHeight; slot->fullResolution=fullResolution; slot->sampleQuality=SanitizeNativeQuality(quality); slot->collectStats=collectStats; slot->fence=fence; slot->root=root; slot->pipeline=pipeline;
 				slot->output=reusableOutput;
+				if(mappedScene) PrepareSnowBake(*slot,geometryOwner,frame);
 				slot->counters=Eval::Buffer(device,kCounterBytes,D3D12_HEAP_TYPE_DEFAULT,
 					D3D12_RESOURCE_STATE_COPY_DEST,
 					D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -1151,6 +1335,12 @@ namespace DX12Native
 				command->ResourceBarrier(1,&begin);
 				TransitionProjectionViews(command, slot->projection.get(),
 					D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				if(slot->snowBake) {
+					RecordSnowBake(command,*slot->snowBake);
+					command->SetPipelineState(pipeline.get());
+					command->SetComputeRootUnorderedAccessView(4,slot->output->resource->GetGPUVirtualAddress());
+					command->SetComputeRoot32BitConstants(24,3,specializedConstants,0);
+				}
 				std::array<D3D12_RESOURCE_BARRIER,NativePBR::InputOnly::kPlaneCount+1> rawBarriers{};
 				if (slot->rawInputs) {
 					for (uint32_t i=0;i<NativePBR::InputOnly::kPlaneCount;++i)

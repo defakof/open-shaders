@@ -180,9 +180,11 @@ bool ShadeNativeSecondary(uint instance,uint primitive,float2 bary,float3x3 worl
     uint projectionRow=0xffffffffu;
     if((binding.flags&SurfaceBaseOnlyBinding)!=0u){
         if((binding.flags&SurfaceSecondaryProjectionBinding)!=0u){
-            if(projectionRows==0u)return false;
-            projectionRow=ProjectionLookup.Load(instance*4u);
-            if(projectionRow>=projectionRows)return false;
+            if(Geometry.Load(instance*32u+28u)==0u) {
+                if(projectionRows==0u)return false;
+                projectionRow=ProjectionLookup.Load(instance*4u);
+                if(projectionRow>=projectionRows)return false;
+            }
         }else if((binding.flags&(SurfaceSecondaryParallaxBinding|SurfaceSecondaryV2Binding))==0u)return false;
     }
     // A conservative ray-cone LOD avoids always sampling mip zero on long,

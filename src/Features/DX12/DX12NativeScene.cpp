@@ -2211,6 +2211,10 @@ void DX12NativeScene::CaptureRasterProjectedDraw(uint32_t rasterDraw, uint32_t s
 	const bool ordinary=Cache::GetLightingTechnique(descriptor)==Cache::LightingShaderTechniques::None;
 	const bool special=NativePBR::IsSpecialSnowProjector(descriptor);
 	if (!(descriptor & static_cast<uint32_t>(Flags::ProjectedUV)) || (!ordinary && !special)) return;
+	// Completed geometry coverage is independent of raster projector publication.
+	if(NativePBR::IsOrdinarySnowProjector(descriptor) && draws.scene &&
+		draws.scene->shadingGeometry && draws.scene->shadingGeometry->HasBakedSnow(sceneInstance))
+		return;
 	const auto property=draws.projection.find(sceneInstance);
 	const bool secondary=ordinary && sceneInstance!=UINT32_MAX && property!=draws.projection.end() &&
 		property->second.ValidProjection() && !(descriptor & static_cast<uint32_t>(Flags::Skinned));
@@ -2744,7 +2748,8 @@ void DX12NativeScene::FinishFullNativeRasterDraws()
 			const auto& geometry = draws.scene->inputs->geometry;
 			for (size_t i = 0; i < geometry.size() && i < UINT32_MAX; ++i) {
 				const auto ordinal = uint32_t(i);
-				if (residentInstances.contains(ordinal) || !geometry[i]) continue;
+				if (residentInstances.contains(ordinal) || !geometry[i] ||
+					(draws.scene->shadingGeometry && draws.scene->shadingGeometry->HasBakedSnow(ordinal))) continue;
 				const auto& shape = *geometry[i];
 				const auto key = shape.casterSource.geometry;
 				const auto* binding = acceleration.FindGeometryMaterial(reinterpret_cast<const RE::BSGeometry*>(key));

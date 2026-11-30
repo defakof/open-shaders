@@ -154,6 +154,43 @@ float NativeTerrainHeight(uint index,float2 uv,uint mode,float mip,uint channel,
     return NativeTerrainBlend(a,b,raw.terrainTapWeight,a[channel],b[channel])[channel];
 }
 // Local-space for static instances; posed world-space for character geometry.
+// Triangular row-major lattice: row j contains N-j+1 points.
+uint NativeSnowGridIndex(uint n,uint i,uint j)
+{
+    return j*(2u*n+3u-j)/2u+i;
+}
+float NativeSnowGridLoad(uint base,uint n,uint i,uint j)
+{
+    uint index=NativeSnowGridIndex(n,i,j);
+    return float((Geometry.Load(base+(index>>2u)*4u)>>((index&3u)*8u))&255u)*(1.0/255.0);
+}
+bool NativeGeometrySnowCoverage(uint instance,uint primitive,float3 weights,out float coverage)
+{
+    coverage=0.0;
+    uint base=Geometry.Load(instance*32u+28u);
+    if(base==0u || primitive>=Geometry.Load(base+4u) || !all(isfinite(weights))) return false;
+    uint2 row=Geometry.Load2(base+8u+primitive*8u);
+    uint n=row.y;
+    if(n==0u) { coverage=float(row.x&255u)*(1.0/255.0); return true; }
+    float2 uv=max(weights.yz,0.0);
+    uv/=max(1.0,uv.x+uv.y);
+    float2 grid=uv*float(n);
+    uint2 cell=min(uint2(floor(grid)),n.xx);
+    float2 f=saturate(grid-float2(cell));
+    uint samples=base+row.x;
+    float a=NativeSnowGridLoad(samples,n,cell.x,cell.y);
+    if(cell.x+cell.y>=n) { coverage=a; return true; }
+    float b=NativeSnowGridLoad(samples,n,cell.x+1u,cell.y);
+    float c=NativeSnowGridLoad(samples,n,cell.x,cell.y+1u);
+    if(f.x+f.y<=1.0 || cell.x+cell.y+2u>n)
+        coverage=saturate(a+(b-a)*f.x+(c-a)*f.y);
+    else {
+        float d=NativeSnowGridLoad(samples,n,cell.x+1u,cell.y+1u);
+        coverage=saturate(d+(c-d)*(1.0-f.x)+(b-d)*(1.0-f.y));
+    }
+    return true;
+}
+
 // The caller must supply the triangle and material from the same publication.
 struct NativeMaterialTriangle
 {
@@ -166,6 +203,8 @@ struct NativeMaterialTriangle
     bool hasPositions;
     bool hasTangents;
     bool rasterLocal;
+    bool hasBakedSnow;
+    float bakedSnowCoverage;
 };
 
 Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, NativeMaterialTriangle triData, uint instance, float3 weights, float3 rayObject, float3 rayOffsetX, float3 rayOffsetY, float rayScale, float viewDistance, float3x3 worldToObject, float3x3 objectToWorld, uint materialPolicy, bool warpFixEnabled, bool shadowEnabled, float mipBias, uint projectionRow, float3 worldPosition, float projectionNoise, RawRasterSurface raw, out bool rawUsed, out NativeCoatSample coat, out NativeParallaxShadowSample shadow NATIVE_SPECIALIZED_OUT)
@@ -442,7 +481,17 @@ Sample EvaluateMaterialTriangle(Binding binding, MaterialRecord material, Native
     NativeSnowSurface snow=(NativeSnowSurface)0;
     bool proceduralSnow=false;
 #if defined(NATIVE_MATERIAL_PROJECTION)
-    if (projectionRow!=0xffffffffu && (binding.flags&512u)==0u && triData.rasterLocal && raw.auxiliaryKind==2u) {
+    if(triData.hasBakedSnow) {
+        // Placement is sampled only from immutable geometry-local coverage.
+        // Screen footprint can filter appearance, but cannot alter coverage.
+        float3 position=worldPosition;
+        if(!triData.rasterLocal && triData.hasPositions)
+            position=triData.positions[0]*weights.x+triData.positions[1]*weights.y+triData.positions[2]*weights.z;
+        float footprint=NativeProceduralFootprint(rayOffsetX,rayOffsetY);
+        projectionApplied=NativeEvaluateSnowSurface(triData.bakedSnowCoverage,position,n,footprint,1.0.xxx,true,snow);
+        proceduralSnow=projectionApplied;
+        projectionWeight=projectionApplied?snow.coverage:0.0;
+    } else if (projectionRow!=0xffffffffu && (binding.flags&512u)==0u && triData.rasterLocal && raw.auxiliaryKind==2u) {
         // The direction is the actual interpolated world-space TexProj from ABI v6.
         // World-space footprints are reconstructed from the visible depth plane.
         float3 face=-cross(rayOffsetX,rayOffsetY);
@@ -993,6 +1042,8 @@ Sample EvaluateMaterial(uint instanceCount, uint instance, uint primitive, float
     NativeMaterialTriangle triData = (NativeMaterialTriangle)0;
     triData.hasPositions = counts.z >= 12u;
     triData.hasTangents = offsets.w == 60u;
+    triData.hasBakedSnow=NativeGeometrySnowCoverage(instance,primitive,weights,triData.bakedSnowCoverage);
+    if(triData.hasBakedSnow) projectionRow=0xffffffffu;
     [unroll] for (uint i = 0; i < 3u; ++i) {
         uint a = offsets.z + ix[i]*offsets.w;
         triData.normals[i] = asfloat(Geometry.Load3(a));

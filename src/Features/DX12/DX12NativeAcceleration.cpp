@@ -238,7 +238,9 @@ namespace DX12Native
 			const uint64_t positionBytes = uint64_t(shape->positions.size()) * sizeof(float3);
 			const uint64_t indexBytes = uint64_t(shape->indices.size()) * sizeof(uint32_t);
 			const uint64_t attributeBytes = uint64_t(source.vertexCount) * stride;
-			const uint64_t total = positionBytes + indexBytes + attributeBytes;
+			const auto baked=i<scene.snowCoverage.size()?scene.snowCoverage[i]:nullptr;
+			const uint64_t snowBytes=baked?uint64_t(baked->words.size())*sizeof(uint32_t):0u;
+			const uint64_t total = positionBytes + indexBytes + attributeBytes + snowBytes;
 			if (total >= UINT32_MAX - bytes || total > budget - bytes)
 				continue;
 			auto& decoded = attributes[i];
@@ -269,6 +271,7 @@ namespace DX12Native
 				continue;
 			table[i] = { append(shape->positions.data(), positionBytes), append(shape->indices.data(), indexBytes),
 				append(decoded.data(), attributeBytes), stride, source.vertexCount, uint32_t(shape->indices.size()), uint32_t(sizeof(float3)), 0 };
+			if(snowBytes) table[i].snowCoverageOffset=append(baked->words.data(),snowBytes);
 			++ready;
 		}
 		if (!ready) {
@@ -286,6 +289,8 @@ namespace DX12Native
 		resident->revision = top.geometryRevision;
 		resident->instanceCount = uint32_t(table.size());
 		resident->readyInstances = ready;
+		resident->snowReady.reserve(table.size());
+		for(const auto& row:table) resident->snowReady.push_back(row.snowCoverageOffset!=0u);
 		const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
 		DX::ThrowIfFailed(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(resident->buffer.put())));

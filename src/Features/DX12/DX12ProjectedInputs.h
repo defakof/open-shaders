@@ -27,6 +27,7 @@ namespace DX12Native
 	inline constexpr uint32_t kProjectedRecordColumns = 8;
 	inline constexpr uint32_t kMaxPublishedProjectionRows = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 	struct PreparedSnowProjection;
+	struct SnowBakePlan;
 	struct SnowProjectionBinding;
 	// Reserved non-scene row IDs in the existing private transfer record.
 	inline constexpr uint32_t kRasterGrassRow = UINT32_MAX - 1u;
@@ -68,6 +69,7 @@ namespace DX12Native
 		MaterialFrameContract::RasterIdentityStamp stamp{};
 		std::unique_ptr<WrappedResource> records;
 		std::vector<std::shared_ptr<const PreparedSnowProjection>> snowSources;
+		std::vector<std::shared_ptr<const PreparedSnowProjection>> snowRows; // acquisition only, indexed by published row
 		winrt::com_ptr<ID3D12Resource> snowRecordStorage, snowPatchUpload;
 		std::vector<Texture> textures;
 		std::vector<uint32_t> instances, rasterDraws;
@@ -94,6 +96,11 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> records;
 		std::array<ProjectedInputFrame::Texture, kProjectedTextureRoles> textures;
 		uint32_t row=0, samplerModes=0;
+		// Render-thread acquisition state. The completed coverage lives in the
+		// independent placed-geometry store, not this projector publication.
+		mutable std::shared_ptr<SnowBakePlan> bakePlan;
+		mutable std::weak_ptr<void> bakeInFlight;
+		mutable uint32_t lastBakeAttempt=UINT32_MAX;
 	};
 	struct SnowProjectionBinding
 	{
@@ -565,6 +572,7 @@ namespace DX12Native
 				}
 				pending = *free;
 				pending->snowSources.clear();
+				pending->snowRows.assign(draws.size(),nullptr);
 				pending->snowRecordStorage=nullptr;
 				pending->snowPatchUpload=nullptr;
 				TrimCache(stamp.frame,draws);
@@ -698,6 +706,7 @@ namespace DX12Native
 					commands->ResourceBarrier(1,&barrier);
 					for (uint32_t i=0;i<draws.size();++i) if (const auto& snow=draws[i].nativeSnow) {
 						pending->snowSources.push_back(snow);
+						pending->snowRows[i]=snow;
 						auto sourceBarrier=CD3DX12_RESOURCE_BARRIER::Transition(snow->records.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
 						commands->ResourceBarrier(1,&sourceBarrier);
 						const CD3DX12_TEXTURE_COPY_LOCATION source(snow->records.get(),0u),target(recordResource,0u);
@@ -794,6 +803,7 @@ namespace DX12Native
 					// Only the first complete publication becomes permanent.
 					if (!draw.snowBinding->publication) {
 						draw.snowBinding->source=draw.snowSource;
+						pending->snowRows[index]=snow;
 						draw.snowBinding->publication=std::move(snow);
 					}
 				}

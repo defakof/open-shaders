@@ -32,6 +32,7 @@ if(EXCLUDE_NATIVE_DXIL)
         "NativeComposite/CompositeRTQuality.dxil"
         "NativeComposite/CompositeRTPerformance.dxil"
         "NativeComposite/NativePBRProbe.dxil"
+        "NativeComposite/NativeSnowCoverageBake.dxil"
         "NativeComposite/NativePBRScreenProbe.dxil"
         "NativeComposite/DirectLighting.dxil"
         "NativeComposite/NativeDiffuseSH.dxil"

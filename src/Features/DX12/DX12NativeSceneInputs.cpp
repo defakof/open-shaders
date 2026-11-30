@@ -8,7 +8,8 @@
 namespace DX12Native
 {
 	std::shared_ptr<const SceneInputs> CollectSceneInputs(std::shared_ptr<const DX12::Grid> a_grid, bool a_includeMaterials,
-		std::shared_ptr<const SceneMaterialObservations> observations,uint64_t materialRevision)
+		std::shared_ptr<const SceneMaterialObservations> observations,uint64_t materialRevision,
+		std::shared_ptr<const SnowCoverageCatalog> snow)
 	{
 		auto inputs = std::make_shared<SceneInputs>();
 		inputs->residency = std::move(a_grid);
@@ -61,7 +62,9 @@ namespace DX12Native
 			std::unordered_multimap<uint64_t,const SceneMaterialObservation*> observed;
 			if(observations) for(const auto& row:*observations) observed.emplace(row.shapeIdentity,&row);
 			inputs->materialSources.reserve(inputs->geometry.size());
+			inputs->snowCoverage.reserve(inputs->geometry.size());
 			for(const auto& shape:inputs->geometry) {
+				inputs->snowCoverage.push_back(snow?FindBakedSnow(*snow,*shape):nullptr);
 				auto source=shape->material;
 				if(source) {
 					const auto [first,last]=observed.equal_range(shape->identity);

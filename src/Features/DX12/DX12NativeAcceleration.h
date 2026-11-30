@@ -30,7 +30,7 @@ namespace DX12Native
 	struct ShadingGeometryBinding
 	{
 		uint32_t positionOffset = UINT32_MAX, indexOffset = UINT32_MAX, attributeOffset = UINT32_MAX, stride = 0;
-		uint32_t vertexCount = 0, indexCount = 0, positionStride = 0, reserved = 0;
+		uint32_t vertexCount = 0, indexCount = 0, positionStride = 0, snowCoverageOffset = 0;
 	};
 	static_assert(sizeof(ShadingGeometryBinding) == 32);
 
@@ -39,6 +39,8 @@ namespace DX12Native
 		winrt::com_ptr<ID3D12Resource> buffer;
 		uint64_t bytes = 0, revision = 0;
 		uint32_t instanceCount = 0, readyInstances = 0;
+		std::vector<uint8_t> snowReady;
+		bool HasBakedSnow(uint32_t instance) const { return instance<snowReady.size() && snowReady[instance]!=0u; }
 	};
 
 	struct TopLevel
@@ -256,6 +258,7 @@ namespace DX12Native
 			++sceneObservationRevision;
 		}
 		uint64_t MaterialRetirementRevision() const { return materialRetirementRevision; }
+		std::shared_ptr<SnowCoverageStore> SnowCoverage() const { return snowCoverage; }
 		// Engine scope/session transitions also invalidate all owned sources.
 		void ReleaseGeometryMaterials() {
 			if(!geometryMaterials.empty()) { ++materialRetirementRevision; ++sceneObservationRevision; }
@@ -267,6 +270,7 @@ namespace DX12Native
 
 	private:
 		std::unordered_map<const RE::BSGeometry*, GeometryMaterialBinding> geometryMaterials;
+		std::shared_ptr<SnowCoverageStore> snowCoverage=std::make_shared<SnowCoverageStore>();
 		uint64_t materialRetirementRevision=0, nextHistoryIdentity=0, sceneObservationRevision=0;
 		uint32_t nextHistoryDrawIdentity=0;
 		struct State;
