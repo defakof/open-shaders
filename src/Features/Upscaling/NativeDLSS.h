@@ -4,6 +4,7 @@
 #include "Features/DX12/VideoMemoryBudget.h"
 #include "GraphicsInterop.h"
 #include "Streamline.h"
+#include "RainLayer.h"
 
 #include <array>
 #include <d3d11_4.h>
@@ -77,6 +78,7 @@ private:
 		uint64_t fenceValue = 0;
 		std::shared_ptr<const DX12Native::UpscalerGuideSet> prepared;
 		std::shared_ptr<RCASResources> rcas;
+		std::shared_ptr<const RainLayer::NativeFrame> rain;
 	};
 
 	/** @brief Keys the DLSS feature the way Streamline does; a change recreates it. */

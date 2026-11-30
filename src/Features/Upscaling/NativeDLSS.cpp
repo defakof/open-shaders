@@ -223,6 +223,8 @@ bool NativeDLSS::Upscale(ID3D11Resource* a_colorOut, ID3D11Resource* a_motionVec
 				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
 			commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 		}
+		if (evaluated && globals::features::dx12Control.UsesExclusiveMaterials())
+			commandContext->rain = upscaling.rainLayer.RecordNative(commandList, shared[kOutput]->resource.get(), a_extentOut.width, a_extentOut.height);
 		DX::ThrowIfFailed(commandList->Close());
 
 		ID3D12CommandList* lists[]{ commandList };
@@ -294,6 +296,7 @@ void NativeDLSS::ServiceReset()
 	for (auto& context : commandContexts) {
 		context.prepared.reset();
 		context.rcas.reset();
+		context.rain.reset();
 	}
 	sharedDescs = {};
 	sharedBytes = 0;
@@ -492,6 +495,7 @@ NativeDLSS::CommandContext* NativeDLSS::AcquireCommandContext()
 	oldest.fenceValue = 0;
 	oldest.prepared.reset();
 	oldest.rcas.reset();
+	oldest.rain.reset();
 	return &oldest;
 }
 

@@ -644,6 +644,7 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 
 		commandContext.fenceValue = 0;
 		commandContext.prepared.reset();
+		commandContext.rain.reset();
 		runtimeCommandContextCursor = (index + 1) % commandContextCount;
 		return &commandContext;
 	}
@@ -676,6 +677,7 @@ FidelityFX::RuntimeCommandContext* FidelityFX::AcquireRuntimeCommandContext()
 	auto& commandContext = runtimeCommandContexts[waitIndex];
 	commandContext.fenceValue = 0;
 	commandContext.prepared.reset();
+	commandContext.rain.reset();
 	runtimeCommandContextCursor = (waitIndex + 1) % commandContextCount;
 	return &commandContext;
 }
@@ -689,6 +691,12 @@ void FidelityFX::ResetRuntimeCommandContexts()
 				{ DX12Native::FencePoint(runtimeFence.fence12.get(), commandContext.fenceValue) });
 		}
 		commandContext.prepared.reset();
+		if (commandContext.rain && !DX12Native::GpuFenceRetired(runtimeFence.fence12.get(), commandContext.fenceValue)) {
+			auto device = commandContext.rain->device;
+			DX12Native::RetireAfterFences(std::move(commandContext.rain), std::move(device),
+				{ DX12Native::FencePoint(runtimeFence.fence12.get(), commandContext.fenceValue) });
+		}
+		commandContext.rain.reset();
 		commandContext.commandList = nullptr;
 		commandContext.commandAllocator = nullptr;
 		commandContext.fenceValue = 0;
@@ -1343,6 +1351,8 @@ bool FidelityFX::DispatchRuntimeUpscalerSingle(uint32_t a_contextIndex, ID3D11Re
 				CD3DX12_RESOURCE_BARRIER::Transition(runtimeOutputShared[a_contextIndex]->resource.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
 			};
 			commandList->ResourceBarrier(static_cast<UINT>(endBarriers.size()), endBarriers.data());
+			if (dispatchOk && fullNative)
+				commandContext->rain = upscaling.rainLayer.RecordNative(commandList, runtimeOutputShared[a_contextIndex]->resource.get(), a_displayWidth, a_displayHeight);
 
 			DX::ThrowIfFailed(commandList->Close());
 

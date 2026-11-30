@@ -24,6 +24,7 @@
 #include "../../Buffer.h"
 #include "../../State.h"
 #include "DX12SwapChain.h"
+#include "RainLayer.h"
 #include "Utils/Logging.h"
 
 /** @brief Manages FidelityFX upscaling and frame generation with host FSR3 fallback and runtime provider discovery. */
@@ -184,6 +185,7 @@ private:
 		winrt::com_ptr<ID3D12GraphicsCommandList4> commandList;
 		uint64_t fenceValue = 0;
 		std::shared_ptr<const DX12Native::UpscalerGuideSet> prepared;
+		std::shared_ptr<const RainLayer::NativeFrame> rain;
 	};
 	std::array<RuntimeCommandContext, kRuntimeCommandContextCount> runtimeCommandContexts;
 	uint32_t runtimeCommandContextCursor = 0;

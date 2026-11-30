@@ -1,6 +1,16 @@
 #include "RainLayer.h"
 
 #include <DirectXTex.h>
+#include <directx/d3dx12.h>
+#include <stdexcept>
+#include <array>
+#include <utility>
+#include "Features/Upscaling.h"
+#include "Features/LinearLighting.h"
+#include "Features/PostProcessing.h"
+#include "Features/DX12/DX12Control.h"
+#include "Features/DX12/VideoMemoryBudget.h"
+#include "Utils/FileSystem.h"
 
 #include "Features/RainRefraction.h"
 #include "GpuPass.h"
@@ -12,9 +22,9 @@ namespace
 	constexpr auto kGammaRenderTarget = static_cast<uint32_t>(State::ExtraShaderDescriptors::GammaRenderTarget);
 }
 
-bool RainLayer::PrepareResources(ID3D11UnorderedAccessView* a_output)
+bool RainLayer::PrepareResources(ID3D11UnorderedAccessView* a_output, bool native)
 {
-	if (failed)
+	if (native ? nativeFailed : failed)
 		return false;
 
 	D3D11_TEXTURE2D_DESC desc{};
@@ -22,14 +32,16 @@ bool RainLayer::PrepareResources(ID3D11UnorderedAccessView* a_output)
 		return false;
 	if (!DirectX::HasAlpha(desc.Format))
 		desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-	if (texture && texture->desc.Width == desc.Width && texture->desc.Height == desc.Height && texture->desc.Format == desc.Format)
+	if (native && nativeCapture && nativeCaptureDesc.Width == desc.Width && nativeCaptureDesc.Height == desc.Height && nativeCaptureDesc.Format == desc.Format)
+		return true;
+	if (!native && texture && texture->desc.Width == desc.Width && texture->desc.Height == desc.Height && texture->desc.Format == desc.Format)
 		return compositeCS.get() != nullptr;
 
 	try {
 		const std::vector<std::pair<const char*, const char*>> defines = globals::game::isVR ?
 		                                                                     std::vector<std::pair<const char*, const char*>>{ { "VR", "" } } :
 		                                                                     std::vector<std::pair<const char*, const char*>>{};
-		if (!compositeCS.Get(L"Data\\Shaders\\Upscaling\\CompositeRainCS.hlsl", defines, "cs_5_0", "main", "Upscaling::CompositeRain"))
+		if (!native && !compositeCS.Get(L"Data\\Shaders\\Upscaling\\CompositeRainCS.hlsl", defines, "cs_5_0", "main", "Upscaling::CompositeRain"))
 			return false;
 
 		desc.MipLevels = 1;
@@ -38,11 +50,26 @@ bool RainLayer::PrepareResources(ID3D11UnorderedAccessView* a_output)
 		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 		desc.CPUAccessFlags = 0;
 		desc.MiscFlags = 0;
-		auto nextTexture = std::make_unique<Texture2D>(desc, "Upscaling::RainLayer");
-		nextTexture->CreateRTV({ .Format = desc.Format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D });
-		nextTexture->CreateSRV({ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MipLevels = 1 } });
+		std::unique_ptr<Texture2D> nextTexture;
+		std::shared_ptr<WrappedResource> nextNative;
+		if (native) {
+			auto& swapChain = globals::features::upscaling.dx12SwapChain;
+			if (!swapChain.EnsureSharedDevice())
+				return false;
+			const auto allocation = CD3DX12_RESOURCE_DESC::Tex2D(desc.Format, desc.Width, desc.Height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+			auto* device = swapChain.d3d12Device.get();
+			const auto bytes = device->GetResourceAllocationInfo(0, 1, &allocation).SizeInBytes;
+			DX12Native::VideoMemoryBudget budget;
+			if (bytes == UINT64_MAX || bytes > budget.Query(device, 0).effectiveBytes)
+				return false;
+			nextNative = std::make_shared<WrappedResource>(desc, swapChain.d3d11Device.get(), swapChain.d3d12Device.get(), "Upscaling::NativeRainLayer");
+		} else {
+			nextTexture = std::make_unique<Texture2D>(desc, "Upscaling::RainLayer");
+			nextTexture->CreateRTV({ .Format = desc.Format, .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D });
+			nextTexture->CreateSRV({ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MipLevels = 1 } });
+		}
 
-		if (!compositeCB)
+		if (!native && !compositeCB)
 			compositeCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CompositeData>(), "Upscaling::RainCompositeData");
 		if (!additiveBlend || !alphaBlend) {
 			D3D11_BLEND_DESC blendDesc{};
@@ -64,11 +91,19 @@ bool RainLayer::PrepareResources(ID3D11UnorderedAccessView* a_output)
 			DX::ThrowIfFailed(globals::d3d::device->CreateBlendState(&blendDesc, alphaBlend.put()));
 			Util::SetResourceName(alphaBlend.get(), "Upscaling::RainAlphaBlend");
 		}
-		texture = std::move(nextTexture);
+		if (native) {
+			nativeCapture = std::move(nextNative);
+			nativeCaptureDesc = desc;
+			nativeComposite.reset();
+			if (capturedNative) frame = UINT32_MAX;
+		} else {
+			texture = std::move(nextTexture);
+		}
 		return true;
 	} catch (const std::exception& error) {
 		logger::error("[Upscaling] Rain layer unavailable: {}", error.what());
-		failed = true;
+		if (native) nativeFailed = true;
+		else failed = true;
 		return false;
 	}
 }
@@ -93,12 +128,15 @@ void RainLayer::CaptureDraw(ID3D11UnorderedAccessView* a_output)
 		typedUavLoadFormat = outputDesc.Format;
 		typedUavLoadSupported = State::SupportsTypedUAVLoad(typedUavLoadFormat);
 	}
-	if (!typedUavLoadSupported)
+	const auto method = globals::features::upscaling.GetUpscaleMethod();
+	const bool native = globals::features::dx12Control.RequiresNativeUpscaler() && !globals::game::isVR && !state->IsWorldMap3DOpen() &&
+		(method == Upscaling::UpscaleMethod::kDLSS || method == Upscaling::UpscaleMethod::kFSR);
+	if (!native && !typedUavLoadSupported)
 		return;
 
 	winrt::com_ptr<ID3D11RenderTargetView> target;
 	context->OMGetRenderTargets(1, target.put(), nullptr);
-	if (target.get() != Util::AsReal(main.RTV) || !PrepareResources(a_output))
+	if (target.get() != Util::AsReal(main.RTV) || !PrepareResources(a_output, native))
 		return;
 
 	winrt::com_ptr<ID3D11BlendState> blendState;
@@ -119,18 +157,20 @@ void RainLayer::CaptureDraw(ID3D11UnorderedAccessView* a_output)
 	UINT viewportCount = 1;
 	D3D11_VIEWPORT viewport{};
 	context->RSGetViewports(&viewportCount, &viewport);
-	const float2 rasterSize{ static_cast<float>(texture->desc.Width), static_cast<float>(texture->desc.Height) };
+	const auto& captureDesc = native ? nativeCaptureDesc : texture->desc;
+	auto* layerRTV = native ? nativeCapture->rtv : texture->rtv.get();
+	const float2 rasterSize{ static_cast<float>(captureDesc.Width), static_cast<float>(captureDesc.Height) };
 	if (!globals::features::rainRefraction.BindRenderSpace(rasterSize, { viewport.Width / rasterSize.x, viewport.Height / rasterSize.y }, true))
 		return;
 
-	if (frame != state->frameCount) {
+	if (frame != state->frameCount || capturedNative != native) {
 		CS_GPU_PASS("Upscaling::ClearRain");
 		const float clear[4]{};
-		context->ClearRenderTargetView(texture->rtv.get(), clear);
+		context->ClearRenderTargetView(layerRTV, clear);
+		capturedNative = native;
 		gammaEncoded = (state->permutationData.ExtraShaderDescriptor & kGammaRenderTarget) != 0;
 		frame = state->frameCount;
 	}
-	auto* layerRTV = texture->rtv.get();
 	context->OMSetRenderTargets(1, &layerRTV, nullptr);
 	context->PSSetShaderResources(82, 1, &depthSRV);
 	viewport.Width = rasterSize.x;
@@ -146,6 +186,9 @@ void RainLayer::Composite(ID3D11UnorderedAccessView* a_output)
 	if (!pending || frame != globals::state->frameCount)
 		return;
 	pending = false;
+	// Full Native DLSS/FSR records this layer before its GPU output handoff.
+	if (capturedNative)
+		return;
 	if (!a_output)
 		return;
 
@@ -173,14 +216,93 @@ void RainLayer::Composite(ID3D11UnorderedAccessView* a_output)
 	globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
 }
 
+std::shared_ptr<const RainLayer::NativeFrame> RainLayer::RecordNative(ID3D12GraphicsCommandList* commands, ID3D12Resource* output, uint32_t width, uint32_t height)
+{
+	if (!pending || !capturedNative || frame != globals::state->frameCount)
+		return {};
+	if (!commands || !output || !nativeCapture || nativeCaptureDesc.Width < width || nativeCaptureDesc.Height < height)
+		throw std::runtime_error("Missing current native rain capture");
+	const auto desc = output->GetDesc();
+	if (desc.Width != width || desc.Height != height || !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+		throw std::runtime_error("Native rain output extent/usage mismatch");
+	auto composite = nativeComposite.lock();
+	if (!composite || composite->output.get() != output || composite->capture != nativeCapture) {
+		auto next = std::make_shared<NativeFrame>();
+		next->capture = nativeCapture;
+		next->output.copy_from(output);
+		DX::ThrowIfFailed(output->GetDevice(IID_PPV_ARGS(next->device.put())));
+		auto* device = next->device.get();
+		D3D12_FEATURE_DATA_FORMAT_SUPPORT support{ desc.Format };
+		DX::ThrowIfFailed(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
+		if (!(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) || !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+			throw std::runtime_error("Native rain requires typed scene UAV load/store");
+		CD3DX12_DESCRIPTOR_RANGE ranges[2];
+		ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
+		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
+		CD3DX12_ROOT_PARAMETER params[2];
+		params[0].InitAsDescriptorTable(2, ranges);
+		params[1].InitAsConstants(4, 0);
+		const CD3DX12_ROOT_SIGNATURE_DESC signature(2, params);
+		winrt::com_ptr<ID3DBlob> blob, errors;
+		DX::ThrowIfFailed(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, blob.put(), errors.put()));
+		DX::ThrowIfFailed(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(next->root.put())));
+		const auto shader = Util::FileHelpers::ReadBoundedBinary(Util::PathHelpers::GetShadersPath() / "NativeComposite" / "NativeRainComposite.dxil", 16 * DX12Native::VideoMemoryBudget::kMiB);
+		D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+		pso.pRootSignature = next->root.get();
+		pso.CS = { shader.data(), shader.size() };
+		DX::ThrowIfFailed(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(next->pipeline.put())));
+		const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+		DX::ThrowIfFailed(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(next->descriptors.put())));
+		auto handle = next->descriptors->GetCPUDescriptorHandleForHeapStart();
+		D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+		srv.Format = nativeCaptureDesc.Format;
+		srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srv.Texture2D.MipLevels = 1;
+		device->CreateShaderResourceView(nativeCapture->resource.get(), &srv, handle);
+		handle.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+		uav.Format = desc.Format;
+		uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+		device->CreateUnorderedAccessView(output, nullptr, &uav, handle);
+		composite = std::move(next);
+		nativeComposite = composite;
+	}
+	const auto& linearLighting = globals::features::linearLighting;
+	const bool linear = linearLighting.IsLinearLightingActive();
+	const uint32_t constants[]{ gammaEncoded && (globals::state->permutationData.ExtraShaderDescriptor & kGammaRenderTarget) == 0,
+		linear, linear && linearLighting.settings.enableACEScg && globals::features::postProcessing.loaded, 0u };
+	std::array<D3D12_RESOURCE_BARRIER, 2> barriers{
+		CD3DX12_RESOURCE_BARRIER::Transition(nativeCapture->resource.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+		CD3DX12_RESOURCE_BARRIER::Transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+	};
+	commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+	ID3D12DescriptorHeap* heaps[]{ composite->descriptors.get() };
+	commands->SetDescriptorHeaps(1, heaps);
+	commands->SetComputeRootSignature(composite->root.get());
+	commands->SetPipelineState(composite->pipeline.get());
+	commands->SetComputeRootDescriptorTable(0, composite->descriptors->GetGPUDescriptorHandleForHeapStart());
+	commands->SetComputeRoot32BitConstants(1, 4, constants, 0);
+	commands->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+	for (auto& barrier : barriers)
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+	commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+	return composite;
+}
+
 void RainLayer::ClearShaderCache()
 {
 	compositeCS.Reset();
 	texture.reset();
+	nativeCapture.reset();
+	nativeComposite.reset();
+	nativeCaptureDesc = {};
+	capturedNative = false;
 	typedUavLoadDevice = nullptr;
 	typedUavLoadFormat = DXGI_FORMAT_UNKNOWN;
 	typedUavLoadSupported = false;
 	failed = false;
+	nativeFailed = false;
 	pending = false;
 	frame = UINT32_MAX;
 }
