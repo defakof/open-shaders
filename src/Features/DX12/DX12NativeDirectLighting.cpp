@@ -1,5 +1,6 @@
 #include "DX12NativeDirectLighting.h"
 #include "DX12GpuRetirement.h"
+#include "DX12TaskScheduler.h"
 #include "GpuPass.h"
 #include "Utils/FileSystem.h"
 
@@ -208,19 +209,64 @@ namespace DX12Native
 		heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 		Eval::Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(replacement->descriptors.put())));
 		replacement->camera = Eval::Buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-		replacement->lights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 		replacement->emptyClusterTable = Eval::Table(device, std::vector<uint32_t>(WorldClusters::kMaskHeaderWords, 0u));
 		replacement->counters = Eval::Buffer(device, kCounterBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 		replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 		replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
-		Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
-		Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
-		Eval::Check(replacement->commands->Close());
+		if (pendingPreparation && pendingPreparation->finished.load(std::memory_order_acquire) &&
+			pendingPreparation->allocator && pendingPreparation->commands && pendingPreparation->lights) {
+			replacement->allocator = std::move(pendingPreparation->allocator);
+			replacement->commands = std::move(pendingPreparation->commands);
+			replacement->lights = std::move(pendingPreparation->lights);
+			replacement->packedLights = std::move(pendingPreparation->packed);
+			pendingPreparation.reset();
+		} else {
+			pendingPreparation.reset();
+			replacement->lights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+			Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
+			Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
+			Eval::Check(replacement->commands->Close());
+		}
 		return replacement;
 	}
 
-	void DirectLightingTrace::Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height)
+	void DirectLightingTrace::QueuePreparation(std::shared_ptr<const std::vector<DirectLightRecord>> prepacked)
+	{
+		const auto scheduler = DX12::GetTaskScheduler();
+		if (!scheduler || pendingPreparation) return;
+		auto job = std::make_shared<PreparedCommands>();
+		std::weak_ptr<PreparedCommands> weak = job;
+		if (!scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
+			[weak, device = owner.d3d12Device, state = pipeline, prepacked = std::move(prepacked)] {
+				const auto work = weak.lock();
+				if (!work) return;
+				try {
+					Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(work->allocator.put())));
+					Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, work->allocator.get(), state.get(), IID_PPV_ARGS(work->commands.put())));
+					Eval::Check(work->commands->Close());
+					work->lights = Eval::Buffer(device.get(), kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+					if (prepacked && !prepacked->empty() && prepacked->size() <= kLightUploadBytes / sizeof(DirectLightRecord)) {
+						work->packed = *prepacked;
+						void* mapped = nullptr;
+						const D3D12_RANGE noRead{};
+						Eval::Check(work->lights->Map(0, &noRead, &mapped));
+						const auto bytes = work->packed.size() * sizeof(DirectLightRecord);
+						std::memcpy(mapped, work->packed.data(), bytes);
+						const D3D12_RANGE written{ 0, bytes };
+						work->lights->Unmap(0, &written);
+					}
+				} catch (...) {
+					work->commands = nullptr; work->lights = nullptr;
+				}
+				work->finished.store(true, std::memory_order_release);
+			}))
+			return;
+		pendingPreparation = std::move(job);
+	}
+
+	void DirectLightingTrace::Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height,
+		std::shared_ptr<const std::vector<DirectLightRecord>> prepacked)
 	{
 		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride)
 			return;
@@ -231,8 +277,12 @@ namespace DX12Native
 			if (completion->GetCompletedValue() == UINT64_MAX)
 				return;
 			auto* selected = FindSlot(width, height);
-			if (selected && (!*selected || (*selected)->width != width || (*selected)->height != height))
-				*selected = AllocateSlot(backend.d3d12Device.get(), width, height);
+			if (selected && (!*selected || (*selected)->width != width || (*selected)->height != height)) {
+				if (!pendingPreparation)
+					QueuePreparation(std::move(prepacked));
+				if (!pendingPreparation || pendingPreparation->finished.load(std::memory_order_acquire))
+					*selected = AllocateSlot(backend.d3d12Device.get(), width, height);
+			}
 		} catch (const std::exception& error) {
 			failure = error.what();
 		}

@@ -361,7 +361,6 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 		return;
 	const auto engine = globals::game::graphicsState->GetFrameCount();
 	const auto plugin = state->frameCount;
-	CheckEarlyCamera(engine, plugin, camera);
 	if (GetWorldFrame(engine, plugin)) return;
 	const auto* identity = RE::Main::WorldRootCamera();
 	// The in-world upload is the actual GPU constant buffer after feature fixups.
@@ -419,6 +418,7 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 		frame->previousDynamicResolution2 = previous->camera.DynamicResolutionParams2;
 	}
 	frame->resetHistory = !consecutive || state->ShouldResetHistory();
+	CheckEarlyCamera(engine, plugin, camera);
 	worldFrame.store(std::move(frame), std::memory_order_release);
 }
 
@@ -432,7 +432,8 @@ void DX12NativeScene::PrepareFullNativeDirect(uint32_t frame)
 		size.x > float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) || size.y > float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION))
 		return;
 	if (!fullNativeDirect) fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
-	fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y));
+	fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y),
+		globals::features::nativeLLF.PeekPackedLights(CurrentAttachedScope()));
 }
 
 void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)

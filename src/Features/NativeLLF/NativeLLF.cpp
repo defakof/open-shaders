@@ -959,6 +959,17 @@ namespace NativeLLF
         }catch(...){logger::warn("[NativeLLF] Engine observation failed");}
     }
 
+    std::shared_ptr<const std::vector<DX12Native::DirectLightRecord>> Producer::PeekPackedLights(uint32_t scope) const
+    {
+        const auto state=inventoryState.load(std::memory_order_acquire);
+        if(!state||!scope||state->scope!=scope)return {};
+        const auto candidate=state->ready.load(std::memory_order_acquire);
+        if(!candidate||candidate->scope!=scope||candidate->cell!=state->currentCell.load(std::memory_order_acquire)||
+            candidate->scene!=state->scene||candidate->contextEpoch!=state->contextEpoch.load(std::memory_order_acquire)||
+            candidate->settings!=globals::features::dx12NativeScene.GetFullNativeLightSettings())return {};
+        return {candidate,&candidate->packed};
+    }
+
     std::shared_ptr<const DirectInputFrame> Producer::CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid,uint32_t scope,
         uint64_t geometryRevision,uint32_t frame,bool opaqueReady,ID3D12Device* clusterDevice)
     {

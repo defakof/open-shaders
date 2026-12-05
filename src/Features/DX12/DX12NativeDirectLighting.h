@@ -9,6 +9,7 @@
 #include "DX12NativeLightRecords.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string>
@@ -67,8 +68,9 @@ namespace DX12Native
 		~DirectLightingTrace();
 		void Poll(uint32_t frame);
 		/** @brief Prepare a free output slot without consuming material or camera inputs. */
-		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height);
-		void Reset() { current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
+		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height,
+			std::shared_ptr<const std::vector<DirectLightRecord>> prepacked = {});
+		void Reset() { pendingPreparation.reset(); current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
 		void Dispatch(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 			uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled = false,
@@ -93,7 +95,16 @@ namespace DX12Native
 	private:
 		void Initialize(const GraphicsBackend& backend);
 		std::shared_ptr<DirectLightingFrame>* FindSlot(uint32_t width, uint32_t height);
+		struct PreparedCommands {
+			std::atomic<bool> finished{ false };
+			winrt::com_ptr<ID3D12CommandAllocator> allocator;
+			winrt::com_ptr<ID3D12GraphicsCommandList> commands;
+			winrt::com_ptr<ID3D12Resource> lights;
+			std::vector<DirectLightRecord> packed;
+		};
+		std::shared_ptr<PreparedCommands> pendingPreparation;
 		std::shared_ptr<DirectLightingFrame> AllocateSlot(ID3D12Device* device, uint32_t width, uint32_t height);
+		void QueuePreparation(std::shared_ptr<const std::vector<DirectLightRecord>> prepacked);
 		GraphicsBackend owner;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
