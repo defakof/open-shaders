@@ -1427,12 +1427,12 @@ namespace DX12Native
 					command->CopyBufferRegion(slot->readback.get(),0,slot->counters.get(),0,kCounterBytes);
 				}
 				Eval::Check(command->Close());
-				Eval::Check(backend.commandQueue->Wait(slot->raster->readyFence.get(),slot->raster->readyValue));
-				if (slot->scene) Eval::Check(backend.commandQueue->Wait(slot->scene->producerFence.get(),slot->scene->producerValue));
-				if (slot->projection) Eval::Check(backend.commandQueue->Wait(slot->projection->readyFence.get(),slot->projection->readyValue));
+				Eval::Check(WaitForPublishedFence(backend.commandQueue.get(),nullptr,slot->raster->readyFence.get(),slot->raster->readyValue));
+				if (slot->scene) Eval::Check(WaitForPublishedFence(backend.commandQueue.get(),nullptr,slot->scene->producerFence.get(),slot->scene->producerValue));
+				if (slot->projection) Eval::Check(WaitForPublishedFence(backend.commandQueue.get(),nullptr,slot->projection->readyFence.get(),slot->projection->readyValue));
 				if (slot->rawInputs) {
-					Eval::Check(backend.commandQueue->Wait(slot->rawInputs->readyFence.get(),slot->rawInputs->readyValue));
-					Eval::Check(backend.commandQueue->Wait(slot->rawInputs->evidence->readyFence.get(),slot->rawInputs->evidence->readyValue));
+					Eval::Check(WaitForPublishedFence(backend.commandQueue.get(),nullptr,slot->rawInputs->readyFence.get(),slot->rawInputs->readyValue));
+					Eval::Check(WaitForPublishedFence(backend.commandQueue.get(),nullptr,slot->rawInputs->evidence->readyFence.get(),slot->rawInputs->evidence->readyValue));
 				}
 				pending=std::move(slot);
 				std::array<ID3D12CommandList*, 2> lists{};

@@ -236,14 +236,20 @@ float NativeDirectHeightVisibility(NativeParallaxShadowSample shadow,NativeTerra
     return 1.0-saturate(accumulated*(8.0/float(taps)));
 }
 
+void ClearDirectReceiver(uint2 pixel)
+{
+    const uint ordinal = pixel.y * Size.x + pixel.x;
+    const uint offset = ordinal * NativeLightingStride;
+    Lighting.Store4(offset, uint4(0,0,0,0));
+    Lighting.Store2(offset+16u, uint2(0,0));
+    VisibilityEvidence.Store(ordinal*4u, 0u);
+}
+
 uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
 {
     rays = 0u;
     const uint outputOffset = (pixel.y * Size.x + pixel.x) * NativeLightingStride;
-    Lighting.Store4(outputOffset, uint4(0,0,0,0));
-    Lighting.Store2(outputOffset+16u,uint2(0,0));
     const uint visibilityOffset = (pixel.y * Size.x + pixel.x) * 4u;
-    VisibilityEvidence.Store(visibilityOffset, 0u);
     const uint offset = pixel.y * MaterialPitch + pixel.x * NativeSurfaceStride;
     float4 base = UnpackHalf4(Materials.Load2(offset));
     float4 normal = UnpackHalf4(Materials.Load2(offset + 8u));
@@ -252,9 +258,9 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
     NativeCoatSample coat=ReadNativeCoat(MaterialLobes,offset);
 #endif
     if (!HasEvaluatedNativeBase(base.a) || !all(isfinite(base)) || !all(isfinite(normal)) || !all(isfinite(f0)) ||
-        dot(normal.xyz, normal.xyz) < 1e-8) return 0u;
+        dot(normal.xyz, normal.xyz) < 1e-8) { ClearDirectReceiver(pixel); return 0u; }
     float3 deltaView = cameraWorld - world;
-    if (dot(deltaView,deltaView) < 1e-8) return 0u;
+    if (dot(deltaView,deltaView) < 1e-8) { ClearDirectReceiver(pixel); return 0u; }
     float3 n = normalize(normal.xyz), view = normalize(deltaView);
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
     NativeSpecializedLighting s=ReadSpecializedLighting(SpecializedDirectory,SpecializedPool,offset/NativeSurfaceStride,SpecializedCapacity,SpecializedEnabled,n);
@@ -397,9 +403,11 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
     bool transmissionValid = HasNativeTransmissionModel(base.a,coat) && all(isfinite(transmission)) && all(abs(transmission) <= 65504.0);
 #endif
     // Half precision stores counts up to 2047 plus one for validity.
-    if (diffuseValid) Lighting.Store2(outputOffset,PackHalf4(float4(diffuse,float(min(inReach,2047u))+1.0)));
-    if (specularValid) Lighting.Store2(outputOffset+8u,PackHalf4(float4(specular,float(min(contributing,2047u))+1.0)));
-    if (transmissionValid) Lighting.Store2(outputOffset+16u,PackOpaqueRadiance(transmission,ContributionTransmission));
+    const uint2 diffusePacked = diffuseValid ? PackHalf4(float4(diffuse,float(min(inReach,2047u))+1.0)) : uint2(0,0);
+    const uint2 specularPacked = specularValid ? PackHalf4(float4(specular,float(min(contributing,2047u))+1.0)) : uint2(0,0);
+    const uint2 transmissionPacked = transmissionValid ? PackOpaqueRadiance(transmission,ContributionTransmission) : uint2(0,0);
+    Lighting.Store4(outputOffset,uint4(diffusePacked,specularPacked));
+    Lighting.Store2(outputOffset+16u,transmissionPacked);
     if (!diffuseValid && !specularValid && !transmissionValid) return 0u;
     return contributing > 0u ? 3u : (inReach > 0u ? 2u : 1u);
 }
@@ -525,12 +533,7 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         uint category = 0u;
         uint rays = 0u;
         if (receiver) category = Shade(pixel,world,cameraWorld,rays);
-        else {
-            uint outputOffset=(pixel.y*Size.x+pixel.x)*NativeLightingStride;
-            Lighting.Store4(outputOffset,uint4(0,0,0,0));
-            Lighting.Store2(outputOffset+16u,uint2(0,0));
-            VisibilityEvidence.Store((pixel.y*Size.x+pixel.x)*4u,0u);
-        }
+        else ClearDirectReceiver(pixel);
         // All lanes participate below, including pixels outside the viewport.
         laneCategory = category;
         laneRays = rays;
