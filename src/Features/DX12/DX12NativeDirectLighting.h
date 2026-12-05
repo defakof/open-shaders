@@ -6,6 +6,7 @@
 #include "DX12Resources.h"
 #include "VideoMemoryBudget.h"
 #include "DX12NativeWorldLightClusters.h"
+#include "DX12NativeLightRecords.h"
 
 #include <array>
 #include <memory>
@@ -15,22 +16,6 @@
 
 namespace DX12Native
 {
-	/** @brief Absolute-position, linear-radiance input shared by native direct light consumers. */
-	struct DirectPointLight
-	{
-		float3 position{}, radiance{};
-		float radius = 0, sourceRadius = 0, fadeZone = 0;
-		bool inverseSquare = false;
-		bool spot = false;
-		std::array<float, 16> worldToSpot{};  // Row-major, row-vector engine projection.
-		bool castsShadow = true;  // Authored/runtime shadow type, not a raster slot assignment.
-	};
-	/** @brief Optional same-frame directional input. No claim of distant caster coverage. */
-	struct DirectDirectionalLight
-	{
-		float4 direction{}, radiance{};  // direction.w: valid input; radiance.w: shadows not requested.
-	};
-
 	// Per-pixel OR mask over admitted emitters. A resident miss is not a world-coverage certificate.
 	enum DirectVisibilityEvidence : uint32_t {
 		DirectReceiverValid = 1u, DirectShadowNotRequested = 2u, DirectOccluded = 4u,

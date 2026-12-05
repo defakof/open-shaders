@@ -12,6 +12,7 @@
 #include "Features/DX12/AccelerationBatchPolicy.h"
 #include "Features/DX12/NativeWorldClusterMask.h"
 #include "Features/DX12/NativeCasterBounds.h"
+#include "Features/DX12/DX12NativeLightRecords.h"
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -1050,4 +1051,21 @@ TEST_CASE("Player and NPC capture intervals can be independent", "[dx12][charact
     CHECK_FALSE(ActorCaptureDue(101, 100, 2, true));
     CHECK(ActorCaptureDue(102, 100, 2, true));
     CHECK_FALSE(ActorRequestCompatible(1, 1, 1, 2));
+}
+
+TEST_CASE("Shared native emitter ABI retains shadow and spotlight metadata", "[dx12][lighting]")
+{
+    DX12Native::DirectPointLight light;
+    light.position = {1,2,3}; light.radiance = {4,5,6}; light.radius = 64;
+    light.castsShadow = false; light.spot = true; light.worldToSpot[15] = 1;
+    REQUIRE(DX12Native::ValidDirectLight(light));
+    std::vector<DX12Native::DirectLightRecord> records;
+    DX12Native::AppendDirectLightRecords(records, light);
+    REQUIRE(records.size() == DX12Native::kDirectLightRecordVectors);
+    CHECK(records[0][3] == 64);
+    CHECK(records[1][3] == 1);
+    CHECK(records[2][3] == 1);
+    CHECK(records[6][3] == 1);
+    light.radius = 0;
+    CHECK_FALSE(DX12Native::ValidDirectLight(light));
 }

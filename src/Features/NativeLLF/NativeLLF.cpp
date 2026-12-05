@@ -736,6 +736,12 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 	const auto shadows = uint32_t(std::ranges::count_if(directLights, [](const auto& light) { return light.castsShadow; }));
 	shadowInputCount.store(shadows, std::memory_order_relaxed);
 	nonShadowInputCount.store(uint32_t(directLights.size()) - shadows, std::memory_order_relaxed);
+	// Validate once before publishing indices. Invalid prepared spot placeholders
+	// cannot disable the world-cluster publication for otherwise valid lights.
+	result.rejectedPoints = uint32_t(std::erase_if(directLights, [](const auto& light) { return !DX12Native::ValidDirectLight(light); }));
+	result.packedPoints.reserve(directLights.size() * DX12Native::kDirectLightRecordVectors);
+	for (const auto& light : directLights)
+		DX12Native::AppendDirectLightRecords(result.packedPoints, light);
 	result.available = runtimeAvailable || !directLights.empty() || directional.direction.w != 0.0f;
 	if (clusterDevice && !directLights.empty()) {
 		std::vector<DX12Native::WorldClusters::Sphere> spheres;
