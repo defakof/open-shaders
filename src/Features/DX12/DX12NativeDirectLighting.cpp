@@ -305,7 +305,9 @@ namespace DX12Native
 		};
 		bool accepted = false;
 		try {
-			accepted = scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, [job, device = owner.d3d12Device] {
+			accepted = scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, [weak = std::weak_ptr<ReusableCommands>(job), device = owner.d3d12Device] {
+				const auto job = weak.lock();
+				if (!job) return;
 				try {
 					Eval::Check(job->slot->allocator->Reset());
 					Eval::Check(job->slot->commands->Reset(job->slot->allocator.get(), job->slot->pipeline.get()));
@@ -325,7 +327,8 @@ namespace DX12Native
 		if (!pendingReuse || !pendingReuse->finished.load(std::memory_order_acquire)) return;
 		auto job = std::exchange(pendingReuse, nullptr);
 		const auto target = job->target.lock();
-		if (!target || target->commands || !job->slot || !job->slot->fixedBindingsRecorded) return;
+		if (!target || target.use_count() != 2 || target->commands || !job->slot || !job->slot->fixedBindingsRecorded ||
+			!GpuFenceRetired(target->readyFence.get(), target->readyValue)) return;
 		target->allocator = std::move(job->slot->allocator);
 		target->commands = std::move(job->slot->commands);
 		target->fixedBindingsRecorded = true;
