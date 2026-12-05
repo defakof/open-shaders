@@ -1,5 +1,6 @@
 #include "Common/ColorSpaces.hlsli"
 #include "NativeWaterMaterial.hlsli"
+#include "NativeWaterRay.hlsli"
 
 Texture2D<float4> Opaque : register(t0);
 Texture2D<float> OpaqueDepth : register(t1);
@@ -8,6 +9,7 @@ Texture2D<float4> Transmission : register(t3);
 Texture2D<uint2> WaterIdentity : register(t4);
 Texture2D<float4> WaterReflection : register(t5);
 TextureCube<float4> WaterEnvironment : register(t6);
+RaytracingAccelerationStructure WaterScene : register(t7);
 ByteAddressBuffer WaterLights : register(t8);
 SamplerState WaterSampler : register(s0);
 RWTexture2D<float4> Scene : register(u0);
@@ -15,13 +17,13 @@ RWTexture2D<float4> Scene : register(u0);
 cbuffer NativeForwardConstants : register(b0)
 {
     uint2 Size;
-    uint Mode; // 0 seed, 1 ordered affine group, 2 final transfer
+    uint Mode; // 0 seed, 1 affine, 2 transfer, 3 raster water, 4 native primary, 5 raster-only uncovered
     uint ReverseDepth;
     uint LinearLighting;
     uint ACEScg;
     uint GroupLinear;
     uint HasSky;
-    uint WaterLightCount,ReflectionEncoding,EnvironmentEncoding,WaterPadding;
+    uint WaterLightCount,ReflectionEncoding,EnvironmentEncoding,WaterSceneFlags;
     row_major float4x4 InverseViewProjection;
     float4 PositionAdjust,SunDirection,SunRadiance;
 };
@@ -51,6 +53,22 @@ bool WaterReceiver(uint2 pixel,float depth,out float3 receiver)
     float4 p=mul(InverseViewProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));
     if(!all(isfinite(p)) || abs(p.w)<=1e-8) return false;
     receiver=p.xyz/p.w;
+    return all(isfinite(receiver));
+}
+bool WorldWaterReceiver(uint2 pixel,float opaqueDepth,out float3 receiver)
+{
+    receiver=0;
+    if((WaterSceneFlags&1u)==0u)return false;
+    float3 samplePosition,nearPosition,farPosition=0,opaquePosition=0;
+    if(!WaterReceiver(pixel,0.5,samplePosition)||
+        !WaterReceiver(pixel,ReverseDepth!=0u?1.0:0.0,nearPosition))return false;
+    const bool hasFar=WaterReceiver(pixel,ReverseDepth!=0u?0.0:1.0,farPosition);
+    const bool hasOpaque=opaqueDepth>0.0&&opaqueDepth<1.0&&WaterReceiver(pixel,opaqueDepth,opaquePosition);
+    RayDesc ray;
+    if(!NativeWaterCameraRay(PositionAdjust.xyz,samplePosition,nearPosition,farPosition,hasFar,opaquePosition,hasOpaque,ray))return false;
+    float distance;
+    if(!TraceNativeWater(WaterScene,ray,distance))return false;
+    receiver=ray.Direction*distance;
     return all(isfinite(receiver));
 }
 float3 WaterPointSpecular(float3 world,float3 n,float3 v,float power)
@@ -87,22 +105,35 @@ void ComposeWater(uint2 pixel)
 {
     // Ping-pong output: uncovered pixels preserve the ordered prefix exactly.
     Scene[pixel]=Opaque.Load(int3(pixel,0));
-    uint2 identity=WaterIdentity.Load(int3(pixel,0));
-    if(identity.x!=1u) return;
-    float surfaceDepth=Radiance.Load(int3(pixel,0)).x;
-    if(!isfinite(surfaceDepth) || surfaceDepth<0.0 || surfaceDepth>1.0) return;
-    float3 receiver;
-    if(!WaterReceiver(pixel,surfaceDepth,receiver) || dot(receiver,receiver)<=1e-8) return;
-    float3 v=normalize(-receiver);
-    uint waterTechnique=(identity.y>>11u)&15u;
-    bool underwater=waterTechnique==8u;
-    bool interior=(identity.y&32u)!=0u;
+    float depth=OpaqueDepth.Load(int3(pixel,0));
+    float3 receiver=0;
+    const bool nativeHit=Mode>=4u&&WorldWaterReceiver(pixel,depth,receiver);
+    // Later raster groups cannot shade the same native surface twice.
+    if(nativeHit&&Mode==5u)return;
+    const bool nativeReceiver=nativeHit&&Mode==4u;
+    bool underwater=false,interior=false;
+    if(nativeReceiver) {
+        underwater=receiver.z>0.0;
+        interior=(WaterSceneFlags&2u)!=0u;
+    }else{
+        const uint2 identity=WaterIdentity.Load(int3(pixel,0));
+        if(identity.x!=1u)return;
+        const float surfaceDepth=Radiance.Load(int3(pixel,0)).x;
+        if(!isfinite(surfaceDepth)||surfaceDepth<0.0||surfaceDepth>1.0)return;
+        // A retained distant raster contribution must not cover closer opaque geometry.
+        if(depth>0.0&&depth<1.0&&(ReverseDepth?depth>surfaceDepth:depth<surfaceDepth))return;
+        if(!WaterReceiver(pixel,surfaceDepth,receiver))return;
+        underwater=((identity.y>>11u)&15u)==8u;
+        interior=(identity.y&32u)!=0u;
+    }
+    if(dot(receiver,receiver)<=1e-8)return;
+    const float3 v=normalize(-receiver);
     // Match the native DXR/SSR flat-water receiver. Waves are a later extension.
     float3 n=NativeWaterNormal(underwater);
     float fresnel=NativeWaterFresnel(n,v);
-    float depth=OpaqueDepth.Load(int3(pixel,0));
-    bool validBottom=isfinite(depth) && depth>0.0 && depth<1.0 &&
-        (ReverseDepth?depth<=surfaceDepth:depth>=surfaceDepth);
+    float3 bottom=0;
+    const bool validBottom=isfinite(depth)&&depth>0.0&&depth<1.0&&WaterReceiver(pixel,depth,bottom)&&
+        dot(bottom,normalize(receiver))>=length(receiver)-0.01;
     float3 background=0.0;
     float pathLength=0.0;
     if(underwater){
@@ -110,12 +141,9 @@ void ComposeWater(uint2 pixel)
         background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
         pathLength=length(receiver);
     } else if(validBottom){
-        float3 bottom;
-        if(WaterReceiver(pixel,depth,bottom)){
-            // The already lit opaque prefix provides actual visible bottom color.
-            background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
-            pathLength=length(bottom-receiver);
-        }
+        // The already lit opaque prefix provides actual visible bottom color.
+        background=DecodeWaterRadiance(Opaque.Load(int3(pixel,0)).rgb,1u);
+        pathLength=length(bottom-receiver);
     }
     float3 diffuse=NativeWaterTransmission(background,pathLength);
     float3 reflection=0.0;
@@ -164,7 +192,7 @@ void main(uint2 pixel : SV_DispatchThreadID)
         if (GroupLinear)
             color = ToGamma(color);
         Scene[pixel] = float4(clamp(color, -65504.0, 65504.0), 1.0);
-    } else if (Mode == 3u) {
+    } else if (Mode >= 3u && Mode <= 5u) {
         ComposeWater(pixel);
     } else if (LinearLighting) {
         Scene[pixel] = float4(clamp(ToWorking(Scene[pixel].rgb), -65504.0, 65504.0), 1.0);

@@ -102,7 +102,7 @@ namespace DX12Native
         if (!(format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) || !(format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
             throw std::runtime_error("Native forward HDR UAV format unsupported");
         CD3DX12_DESCRIPTOR_RANGE ranges[2];
-        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 0);
+        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0);
         ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
         CD3DX12_ROOT_PARAMETER params[3];
         params[0].InitAsDescriptorTable(2, ranges);
@@ -177,6 +177,7 @@ namespace DX12Native
                 slot->opaque.reset();
                 slot->raster.reset();
                 slot->waterLights.reset();
+                slot->waterScene.reset();
                 slot->waterReflection.reset();
                 slot->waterEnvironment.reset();
                 slot->waterCube.reset();
@@ -596,7 +597,11 @@ namespace DX12Native
                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(slot.output.put())));
             slot.output->SetName(L"NativeComposite::WorldColor");
         }
-        if(slot.hasWater){
+        slot.waterScene=slot.raster->cameraValid ?
+            globals::features::dx12NativeScene.GetPublishedWaterScene(slot.opaque->scope):nullptr;
+        if(slot.waterScene || slot.hasWater){
+            if(slot.waterScene)
+                globals::features::nativeCubemaps.EnsureWorldWaterReflection(slot.engineFrame,slot.pluginFrame,slot.opaque);
             slot.waterReflection=globals::features::nativeCubemaps.GetWaterReflection(slot.engineFrame,slot.pluginFrame);
             if(slot.waterReflection && slot.waterReflection->queue.get()!=backend.commandQueue.get()) slot.waterReflection.reset();
             auto environment=globals::features::nativeCubemaps.Get();
@@ -623,6 +628,7 @@ namespace DX12Native
                 slot.waterPrefix->SetName(L"NativeWater::OrderedBackground");
             }
         }
+        else slot.waterPrefix=nullptr;
         // A root SRV needs a valid address even when light count is zero.
         if(!slot.waterLights && !slot.emptyWaterLights){
             const auto allocation=CD3DX12_RESOURCE_DESC::Buffer(16);
@@ -636,8 +642,8 @@ namespace DX12Native
             const D3D12_RANGE written{0,16};
             slot.emptyWaterLights->Unmap(0,&written);
         }
-        constexpr UINT descriptorsPerPass = 8;
-        const size_t passes = slot.usedGroups + 2;
+        constexpr UINT descriptorsPerPass = 9;
+        const size_t passes = slot.usedGroups + 3;
         if (passes > UINT_MAX / descriptorsPerPass)
             throw std::runtime_error("Native forward descriptor count overflow");
         const auto count = static_cast<UINT>(passes * descriptorsPerPass);
@@ -671,7 +677,7 @@ namespace DX12Native
             for (UINT i = 0; i < inputs.size(); ++i) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
                 srv.Format = i == 1 ? DXGI_FORMAT_R32_FLOAT : i==4 ? DXGI_FORMAT_R32G32_UINT :
-                    i==2 && mode==3 ? DXGI_FORMAT_R32_FLOAT : i==6 && slot.waterCube ? slot.waterCube->format : kFormat;
+                    i==2 && mode>=3 ? DXGI_FORMAT_R32_FLOAT : i==6 && slot.waterCube ? slot.waterCube->format : kFormat;
                 srv.ViewDimension = i==6?D3D12_SRV_DIMENSION_TEXTURECUBE:D3D12_SRV_DIMENSION_TEXTURE2D;
                 srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 if(i==6) srv.TextureCube.MipLevels=slot.waterCube?slot.waterCube->mipCount:1;
@@ -680,10 +686,15 @@ namespace DX12Native
                 if (inputs[i])
                     barriers[num++] = CD3DX12_RESOURCE_BARRIER::Transition(inputs[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
+            D3D12_SHADER_RESOURCE_VIEW_DESC waterAS{};
+            waterAS.ViewDimension=D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+            waterAS.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            waterAS.RaytracingAccelerationStructure.Location=slot.waterScene?slot.waterScene->acceleration->GetGPUVirtualAddress():0u;
+            device->CreateShaderResourceView(nullptr,&waterAS,{cpu.ptr+7ull*step});
             D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
             uav.Format = kFormat;
             uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            device->CreateUnorderedAccessView(slot.output.get(), nullptr, &uav, { cpu.ptr + 7ull * step });
+            device->CreateUnorderedAccessView(slot.output.get(), nullptr, &uav, { cpu.ptr + 8ull * step });
             if (num) cmd->ResourceBarrier(num, barriers.data());
             struct Constants{
                 uint32_t base[8],water[4];
@@ -695,7 +706,8 @@ namespace DX12Native
                 {width,height,mode,slot.reverseDepth,slot.linearLighting,slot.aces,linear,slot.skyWritten},
                 {slot.waterLights?slot.waterLights->lightCount:0u,
                     slot.waterReflection?uint32_t(slot.waterReflection->encoding)+1u:0u,
-                    slot.waterCube?uint32_t(slot.waterEnvironment->stamp.encoding)+1u:0u,0u},
+                    slot.waterCube?uint32_t(slot.waterEnvironment->stamp.encoding)+1u:0u,
+                    slot.waterScene?(1u|(slot.waterScene->inputs->residency->wholeCell?2u:0u)):0u},
                 slot.raster->camera.CameraViewProjInverse,slot.raster->camera.CameraPosAdjust,
                 slot.waterLights?slot.waterLights->directional.direction:float4{},
                 slot.waterLights?slot.waterLights->directional.radiance:float4{}};
@@ -711,22 +723,34 @@ namespace DX12Native
             gpu.ptr += descriptorsPerPass * step;
         };
         dispatch(0, false, { slot.opaque->color.get(), slot.raster->depth->resource.get(), slot.skyWritten ? slot.sky->resource.get() : nullptr, nullptr });
+        const auto waterPass=[&](uint32_t mode,const Group* group){
+            // Preserve the exact background prefix; transparent water never
+            // writes opaque depth or replaces an unrelated forward contribution.
+            D3D12_RESOURCE_BARRIER waterBarriers[]{
+                CD3DX12_RESOURCE_BARRIER::Transition(slot.output.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
+                CD3DX12_RESOURCE_BARRIER::Transition(slot.waterPrefix.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+            cmd->ResourceBarrier(2,waterBarriers);
+            std::swap(slot.output,slot.waterPrefix);
+            dispatch(mode,false,{slot.waterPrefix.get(),slot.raster->depth->resource.get(),group?group->radiance->resource.get():nullptr,
+                nullptr,group?group->waterIdentity->resource.get():nullptr,
+                slot.waterReflection?slot.waterReflection->color.get():nullptr,slot.waterCube?slot.waterCube->resource.get():nullptr});
+        };
+        bool nativeWaterComposed=false;
+        if(slot.waterScene && !slot.hasWater){
+            // A native water surface is a valid receiver even when no
+            // raster water stencil/draw was issued in this frame.
+            waterPass(4,nullptr);
+            nativeWaterComposed=true;
+        }
         for (size_t i = 0; i < slot.usedGroups; ++i) {
             const auto& group = slot.groups[i];
             if(!group.water){
                 dispatch(1, group.linear, { nullptr, nullptr, group.radiance->resource.get(), group.transmission->resource.get() });
                 continue;
             }
-            // Ping-pong across a spatial boundary: the old output is immutable
-            // while the new output receives all pixels. No full-image copy pass.
-            D3D12_RESOURCE_BARRIER waterBarriers[]{
-                CD3DX12_RESOURCE_BARRIER::Transition(slot.output.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON),
-                CD3DX12_RESOURCE_BARRIER::Transition(slot.waterPrefix.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-            cmd->ResourceBarrier(2,waterBarriers);
-            std::swap(slot.output,slot.waterPrefix);
-            dispatch(3,false,{slot.waterPrefix.get(),slot.raster->depth->resource.get(),group.radiance->resource.get(),
-                nullptr,group.waterIdentity->resource.get(),
-                slot.waterReflection?slot.waterReflection->color.get():nullptr,slot.waterCube?slot.waterCube->resource.get():nullptr});
+            const uint32_t mode=slot.waterScene?(nativeWaterComposed?5u:4u):3u;
+            waterPass(mode,&group);
+            if(slot.waterScene) nativeWaterComposed=true;
         }
         dispatch(2, false, {});
         const auto finalBarrier=CD3DX12_RESOURCE_BARRIER::Transition(slot.output.get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
@@ -736,6 +760,7 @@ namespace DX12Native
         DX::ThrowIfFailed(backend.commandQueue->Wait(slot.opaque->readyFence.get(), slot.opaque->readyValue));
         DX::ThrowIfFailed(backend.commandQueue->Wait(slot.raster->readyFence.get(), slot.raster->readyValue));
         if(slot.waterLights) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterLights->readyFence.get(),slot.waterLights->readyValue));
+        if(slot.waterScene) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterScene->producerFence.get(),slot.waterScene->producerValue));
         if(slot.waterReflection) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterReflection->readyFence.get(),slot.waterReflection->readyValue));
         if(slot.waterEnvironment) DX::ThrowIfFailed(backend.commandQueue->Wait(slot.waterEnvironment->producerFence.get(),slot.waterEnvironment->producerValue));
         if(slot.waterCube && slot.waterCube->readyFence)
@@ -765,7 +790,7 @@ namespace DX12Native
             // Unused captures belong to an already retired generation.
             // Do not retain peak water/forward group counts in dry or simpler cells.
             slot->groups.resize(slot->usedGroups);
-            if(!slot->hasWater) slot->waterPrefix=nullptr;
+            // RecordComposite releases the prefix only if neither native nor raster water is present.
             // A missing independent contribution must not invalidate native opaque color.
             // Keep the missing coverage explicit; never substitute engine scene color.
             if (!slot->sealed || !slot->opaque || !slot->raster) {

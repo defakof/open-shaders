@@ -266,6 +266,27 @@ void NativeCubemaps::Producer::EndWaterSSR()
         waterScopeInvalid = false;
     }
 }
+void NativeCubemaps::Producer::EnsureWorldWaterReflection(uint32_t engineFrame,uint32_t pluginFrame,
+    std::shared_ptr<const DX12Native::FullNativeFinalColorFrame> opaque)
+{
+    if(!loaded||!opaque||!globals::features::dx12Control.WantsMaterialPreparation()||
+        !globals::features::dx12Control.NativeSSREnabled()||globals::features::dx12Control.UsesLegacyReflectionCapture())return;
+    const auto water=globals::features::dx12NativeScene.GetPublishedWaterScene(opaque->scope);
+    if(!water)return;
+    if(auto existing=GetWaterReflection(engineFrame,pluginFrame);existing&&existing->waterGeometryRevision==water->geometryRevision)return;
+    const auto world=globals::features::dx12NativeScene.GetWorldFrame(engineFrame,pluginFrame);
+    const auto* backend=globals::features::dx12NativeScene.GetNativeBackend();
+    if(!world||!backend)return;
+    if(!waterSSR)waterSSR=std::make_unique<WaterSSR>();
+    const auto color=globals::features::linearLighting.GetCommonBufferData();
+    const auto encoding=color.enableLinearLighting?
+        (color.enableACEScg?DX12Native::EnvironmentEncoding::LinearAP1:DX12Native::EnvironmentEncoding::LinearRec709):
+        DX12Native::EnvironmentEncoding::LegacyScene;
+    waterSSR->Draw(*backend,*world,Get(),globals::features::dx12NativeScene.GetFullNativeDirect(engineFrame),
+        std::move(opaque),encoding,!Util::IsInterior()&&globals::game::sky&&!globals::game::sky->flags.any(RE::Sky::Flags::kHideSky),
+        globals::features::dx12NativeScene.GetFullNativeQuality(engineFrame),globals::features::dx12Control.NativeWaterReflectionRadius(),nullptr);
+}
+
 void NativeCubemaps::Producer::OnDraw()
 {
     // Sky acquisition is independent of the water SSR toggle and admission.

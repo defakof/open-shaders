@@ -63,6 +63,7 @@ namespace NativeCubemaps
         void EndForward();
         void BeginWaterSSR();
         void EndWaterSSR();
+        void EnsureWorldWaterReflection(uint32_t engineFrame,uint32_t pluginFrame,std::shared_ptr<const DX12Native::FullNativeFinalColorFrame> opaque);
         std::shared_ptr<const WaterSSR::ReflectionFrame> GetWaterReflection(uint32_t engineFrame,uint32_t pluginFrame) const
         {
             return waterSSR ? waterSSR->GetReflection(engineFrame,pluginFrame) : nullptr;

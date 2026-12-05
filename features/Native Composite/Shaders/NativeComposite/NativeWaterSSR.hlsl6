@@ -2,6 +2,7 @@
 #include "FullNativeSampling.hlsli"
 #include "Common/ColorSpaces.hlsli"
 #include "NativeWaterMaterial.hlsli"
+#include "NativeWaterRay.hlsli"
 Texture2D<float> Raw : register(t0);
 Texture2D<float> Coverage : register(t1);
 TextureCube<float4> Sky : register(t2);
@@ -15,6 +16,7 @@ RaytracingAccelerationStructure Scene : register(t5);
 #define NATIVE_CHARACTER_REFLECTION
 #include "NativeMaterialAlpha.hlsli"
 RaytracingAccelerationStructure CharacterScene : register(t521);
+RaytracingAccelerationStructure WaterScene : register(t0,space3);
 Texture2D<float> PreviousRaw : register(t525);
 Texture2D<float> PreviousMask : register(t526);
 Texture2D<float4> PreviousResult : register(t527);
@@ -37,7 +39,7 @@ cbuffer Constants : register(b0)
     uint InstanceCount;
     uint CharacterEnabled;
     uint HasOpaqueColor;
-    uint Padding;
+    uint WaterSceneFlags;
     float EmitterRadius;
     uint HasHistory;
     uint StaticEnabled;
@@ -53,12 +55,36 @@ cbuffer Constants : register(b0)
 #include "NativeSecondaryReflection.hlsli"
 cbuffer DispatchPhase : register(b1) { uint Phase; };
 uint2 Pixel(float2 uv){return min(uint2(uv*float2(Size)),Size-1u);}
+bool UnprojectWater(float2 uv,float depth,out float3 relative)
+{
+    relative=0;
+    float4 position=mul(InverseProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));
+    if(!all(isfinite(position))||abs(position.w)<1e-8)return false;
+    float4 absolute=mul(InverseView,float4(position.xyz/position.w,1));
+    if(!all(isfinite(absolute))||abs(absolute.w)<1e-8)return false;
+    relative=absolute.xyz/absolute.w;
+    return all(isfinite(relative));
+}
 bool Receiver(uint2 pixel,out float3 world,out float3 direction)
 {
     world=0;direction=0;
     float2 uv=(float2(pixel)+0.5)/float2(OutputSize);
     uint2 p=Pixel(uv);
-    if(!(Coverage.Load(int3(p,0))>0))return false;
+    if((WaterSceneFlags&1u)!=0u){
+        const bool reverse=(WaterSceneFlags&4u)!=0u;
+        float3 samplePosition,nearPosition,farPosition=0,opaquePosition=0;
+        const float depth=OpaqueDepth.Load(int3(p,0));
+        if(UnprojectWater(uv,0.5,samplePosition)&&UnprojectWater(uv,reverse?1.0:0.0,nearPosition)){
+            const bool hasFar=UnprojectWater(uv,reverse?0.0:1.0,farPosition);
+            const bool hasOpaque=depth>0&&depth<1&&UnprojectWater(uv,depth,opaquePosition);
+            RayDesc ray;float distance;
+            if(NativeWaterCameraRay(PositionAdjust.xyz,samplePosition,nearPosition,farPosition,hasFar,opaquePosition,hasOpaque,ray)&&
+                TraceNativeWater(WaterScene,ray,distance)){
+                direction=ray.Direction;world=ray.Origin+direction*distance;return true;
+            }
+        }
+    }
+    if((WaterSceneFlags&2u)==0u||!(Coverage.Load(int3(p,0))>0))return false;
     float depth=Raw.Load(int3(p,0));
     if(!isfinite(depth)||depth<=0||depth>=1)return false;
     float4 position=mul(InverseProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));

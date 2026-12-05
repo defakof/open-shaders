@@ -23,7 +23,7 @@ namespace
         float4 positionAdjust;
         uint32_t width,height,outputWidth,outputHeight;
         uint32_t sky,encoding,quality,frame;
-        uint32_t instanceCount,characterEnabled,hasOpaqueColor,padding;
+        uint32_t instanceCount,characterEnabled,hasOpaqueColor,waterSceneFlags;
         float emitterRadius;
         uint32_t hasHistory,staticEnabled,historyChanged;
         Matrix previousViewProjection;
@@ -70,6 +70,7 @@ struct NativeCubemaps::WaterSSR::Slot
     std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
     std::shared_ptr<const DirectLightingFrame> direct;
     std::shared_ptr<const FullNativeFinalColorFrame> native;
+    std::shared_ptr<const TopLevel> waterScene;
     std::shared_ptr<Slot> historyInput;
     Policy::WaterHistoryIdentity historyIdentity{};
     uint32_t sourceMask=0;
@@ -111,10 +112,11 @@ void NativeCubemaps::WaterSSR::Initialize(const GraphicsBackend& backend)
     ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,525,0,kHistoryOffset);
     ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1+kProjectedTextureCapacity,530,0,kProjectionOffset);
     ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,NativePBR::kGpuTextureDescriptorCapacity,4,1,kCharacterTextureOffset);
-    CD3DX12_DESCRIPTOR_RANGE accelerationRanges[2];
+    CD3DX12_DESCRIPTOR_RANGE accelerationRanges[3];
     accelerationRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,5);
     accelerationRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,521);
-    CD3DX12_ROOT_PARAMETER params[15];
+    accelerationRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,3);
+    CD3DX12_ROOT_PARAMETER params[19];
     params[0].InitAsDescriptorTable(6,ranges);
     params[1].InitAsConstantBufferView(0);
     params[2].InitAsConstants(1,1);
@@ -125,12 +127,16 @@ void NativeCubemaps::WaterSSR::Initialize(const GraphicsBackend& backend)
     params[9].InitAsShaderResourceView(529);
     for(UINT i=0;i<4;++i)params[10+i].InitAsShaderResourceView(i,1);
     params[14].InitAsShaderResourceView(516,1);
+    params[15].InitAsShaderResourceView(517,1);
+    params[16].InitAsShaderResourceView(518,1);
+    params[17].InitAsConstants(3,1,1);
+    params[18].InitAsDescriptorTable(1,&accelerationRanges[2]);
     std::array<CD3DX12_STATIC_SAMPLER_DESC,4> samplers;
     for(UINT i=0;i<samplers.size();++i)
         samplers[i]=CD3DX12_STATIC_SAMPLER_DESC(i,D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             (i&2)?D3D12_TEXTURE_ADDRESS_MODE_WRAP:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
             (i&1)?D3D12_TEXTURE_ADDRESS_MODE_WRAP:D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-    const CD3DX12_ROOT_SIGNATURE_DESC signature(15,params,UINT(samplers.size()),samplers.data());
+    const CD3DX12_ROOT_SIGNATURE_DESC signature(UINT(std::size(params)),params,UINT(samplers.size()),samplers.data());
     winrt::com_ptr<ID3DBlob> blob,errors;
     winrt::com_ptr<ID3D12RootSignature> nextRoot;
     winrt::com_ptr<ID3D12PipelineState> nextPipeline;
@@ -158,7 +164,7 @@ void NativeCubemaps::WaterSSR::Initialize(const GraphicsBackend& backend)
 
 void NativeCubemaps::WaterSSR::Poll()
 {
-    for(auto& slot:slots) if(slot && GpuFenceRetired(outputFence.get(),slot->ready)) { slot->environment.reset(); slot->native.reset(); slot->direct.reset(); slot->material.reset(); slot->historyInput.reset(); }
+    for(auto& slot:slots) if(slot && GpuFenceRetired(outputFence.get(),slot->ready)) { slot->environment.reset(); slot->native.reset(); slot->direct.reset(); slot->material.reset(); slot->historyInput.reset(); slot->waterScene.reset(); }
 }
 
 void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeWorldFrame& world,std::shared_ptr<const EnvironmentFrame> environment,
@@ -166,7 +172,8 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
 {
     using namespace MaterialFrameContract;
     if (!GraphicsBackend::CheckNativeDeviceHealth(backend.d3d12Device.get(), backend.d3d11Device.get())) return;
-    if (active || !expected || world.width<2 || !world.height || !globals::d3d::context) return;
+    const bool captureRaster=expected!=nullptr;
+    if (active || world.width<2 || !world.height || !globals::d3d::context) return;
     if(!direct || direct->frame!=world.engineFrame || direct->width!=world.width || direct->height!=world.height ||
         direct->quality!=SanitizeNativeQuality(quality) || !direct->material || !direct->lights || direct->lightCount>DX12::kMaxPreparedLights ||
         !direct->material->IsCoherent(world.engineFrame,world.width,world.height) || !direct->readyFence ||
@@ -177,6 +184,8 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         ++rejected;++missingMaterial;return;
     }
     const auto& material=*materialInput;
+    const auto waterScene=globals::features::dx12NativeScene.GetPublishedWaterScene(material.scope);
+    if(!captureRaster && !waterScene)return;
     const auto stamp=RasterIdentityStamp{world.engineFrame,material.scope,material.geometryRevision,material.materialRevision};
     if (native && (native->frame != world.engineFrame || native->width != world.width ||
         native->height != world.height || !native->color || !native->readyFence ||
@@ -196,29 +205,33 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
     auto* context=backend.d3d11Context.get();
     if(!context) return;
     winrt::com_ptr<ID3D11PixelShader> boundShader;
-    context->PSGetShader(boundShader.put(),nullptr,nullptr);
-    if (boundShader.get()!=expected) {++rejected;return;}
-    D3D11_VIEWPORT viewport{};UINT count=1;context->RSGetViewports(&count,&viewport);
-    if(count!=1 || viewport.TopLeftX!=0 || viewport.TopLeftY!=0 ||
-        !std::isfinite(viewport.Width) || !std::isfinite(viewport.Height) ||
-        viewport.Width<1 || viewport.Height<1 || viewport.Width>world.displayWidth || viewport.Height>world.displayHeight ||
-        std::floor(viewport.Width)!=viewport.Width || std::floor(viewport.Height)!=viewport.Height) {++rejected;return;}
-    const uint32_t ow=uint32_t(viewport.Width),oh=uint32_t(viewport.Height);
-    emitterRadius=std::isfinite(emitterRadius)?std::clamp(emitterRadius,0.0f,1.0f):0.0f;
+    uint32_t ow=world.width,oh=world.height;
     std::array<winrt::com_ptr<ID3D11ShaderResourceView>,2> input;
-    context->PSGetShaderResources(0,1,input[0].put());
-    context->PSGetShaderResources(2,1,input[1].put());
-    ID3D11ShaderResourceView* reads[]{input[0].get(),input[1].get()};
-    if(!std::ranges::all_of(input,[](const auto& v){return TextureInput(v.get());})){++rejected;return;}
-    winrt::com_ptr<ID3D11RenderTargetView> target;
-    context->OMGetRenderTargets(1,target.put(),nullptr);
-    if(!target){++rejected;return;}
-    winrt::com_ptr<ID3D11Resource> targetResource;target->GetResource(targetResource.put());
-    auto targetTexture=targetResource.try_as<ID3D11Texture2D>();
-    D3D11_TEXTURE2D_DESC td{};if(targetTexture)targetTexture->GetDesc(&td);
-    if(!targetTexture || td.ArraySize!=1 || td.SampleDesc.Count!=1 || td.Width<ow || td.Height<oh){++rejected;return;}
+    ID3D11ShaderResourceView* reads[2]{};
     const auto scale=world.camera.DynamicResolutionParams1;
-    if(!std::isfinite(scale.x)||!std::isfinite(scale.y)||scale.x<=0||scale.y<=0||scale.x>1||scale.y>1){++rejected;return;}
+    if(captureRaster) {
+        context->PSGetShader(boundShader.put(),nullptr,nullptr);
+        if(boundShader.get()!=expected){++rejected;return;}
+        D3D11_VIEWPORT viewport{};UINT count=1;context->RSGetViewports(&count,&viewport);
+        if(count!=1||viewport.TopLeftX!=0||viewport.TopLeftY!=0||!std::isfinite(viewport.Width)||
+            !std::isfinite(viewport.Height)||viewport.Width<1||viewport.Height<1||
+            viewport.Width>world.displayWidth||viewport.Height>world.displayHeight||
+            std::floor(viewport.Width)!=viewport.Width||std::floor(viewport.Height)!=viewport.Height){++rejected;return;}
+        ow=uint32_t(viewport.Width);oh=uint32_t(viewport.Height);
+        context->PSGetShaderResources(0,1,input[0].put());
+        context->PSGetShaderResources(2,1,input[1].put());
+        reads[0]=input[0].get();reads[1]=input[1].get();
+        if(!std::ranges::all_of(input,[](const auto& v){return TextureInput(v.get());})){++rejected;return;}
+        winrt::com_ptr<ID3D11RenderTargetView> target;
+        context->OMGetRenderTargets(1,target.put(),nullptr);
+        if(!target){++rejected;return;}
+        winrt::com_ptr<ID3D11Resource> targetResource;target->GetResource(targetResource.put());
+        auto targetTexture=targetResource.try_as<ID3D11Texture2D>();
+        D3D11_TEXTURE2D_DESC td{};if(targetTexture)targetTexture->GetDesc(&td);
+        if(!targetTexture||td.ArraySize!=1||td.SampleDesc.Count!=1||td.Width<ow||td.Height<oh||
+            !std::isfinite(scale.x)||!std::isfinite(scale.y)||scale.x<=0||scale.y<=0||scale.x>1||scale.y>1){++rejected;return;}
+    }
+    emitterRadius=std::isfinite(emitterRadius)?std::clamp(emitterRadius,0.0f,1.0f):0.0f;
     std::shared_ptr<Slot>* selected=nullptr;
     try {
         Initialize(backend);
@@ -228,17 +241,17 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         for(auto& slot:slots) if(!slot || (slot.use_count()==1 && GpuFenceRetired(inputFence.fence12.get(),slot->input)&&
             GpuFenceRetired(outputFence.get(),slot->ready))) {
             selected=&slot;
-            if(slot && slot->width==world.width&&slot->height==world.height&&slot->outWidth==ow&&slot->outHeight==oh) break;
+            if(slot && slot->width==world.width&&slot->height==world.height&&slot->outWidth==ow&&slot->outHeight==oh&&bool(slot->raw)==captureRaster) break;
         }
         if(!selected){++rejected;return;}
         auto& slot=*selected;
-        if(!slot||slot->width!=world.width||slot->height!=world.height||slot->outWidth!=ow||slot->outHeight!=oh){
+        if(!slot||slot->width!=world.width||slot->height!=world.height||slot->outWidth!=ow||slot->outHeight!=oh||bool(slot->raw)!=captureRaster){
             const auto alloc=[&](DXGI_FORMAT fmt,uint32_t w,uint32_t h){
                 const auto desc=CD3DX12_RESOURCE_DESC::Tex2D(fmt,w,h,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 return device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
             };
-            const auto a=alloc(DXGI_FORMAT_R32_FLOAT,world.width,world.height);
-            const auto b=alloc(DXGI_FORMAT_R32_FLOAT,world.width,world.height);
+            const auto a=captureRaster?alloc(DXGI_FORMAT_R32_FLOAT,world.width,world.height):0ull;
+            const auto b=captureRaster?alloc(DXGI_FORMAT_R32_FLOAT,world.width,world.height):0ull;
             const auto c=alloc(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh);
             const auto d=alloc(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh);
             if(a==UINT64_MAX||b==UINT64_MAX||c==UINT64_MAX||d==UINT64_MAX||a>UINT64_MAX-b||a+b>UINT64_MAX-c||a+b+c>UINT64_MAX-d)
@@ -252,8 +265,10 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
                 desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
                 return std::make_unique<WrappedResource>(desc,owner.d3d11Device.get(),device,name);
             };
-            next->raw=texture(DXGI_FORMAT_R32_FLOAT,world.width,world.height,"NativeWaterSSR::Depth");
-            next->mask=texture(DXGI_FORMAT_R32_FLOAT,world.width,world.height,"NativeWaterSSR::Mask");
+            if(captureRaster){
+                next->raw=texture(DXGI_FORMAT_R32_FLOAT,world.width,world.height,"NativeWaterSSR::Depth");
+                next->mask=texture(DXGI_FORMAT_R32_FLOAT,world.width,world.height,"NativeWaterSSR::Mask");
+            }
             const auto sparseDesc=CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh,1,1,1,0,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             const CD3DX12_HEAP_PROPERTIES sparseHeap(D3D12_HEAP_TYPE_DEFAULT);
             DX::ThrowIfFailed(device->CreateCommittedResource(&sparseHeap,D3D12_HEAP_FLAG_NONE,&sparseDesc,
@@ -264,7 +279,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             next->sparse->SetName(L"NativeWaterSSR::Sparse");
             next->constants=NativeMaterialEvaluation::Buffer(device,512,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
             next->width=world.width;next->height=world.height;next->outWidth=ow;next->outHeight=oh;next->bytes=a+b+c+d;
-            const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,kAccelerationOffset+2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+            const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,kAccelerationOffset+3,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
             DX::ThrowIfFailed(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(next->descriptors.put())));
             DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(next->allocator.put())));
             DX::ThrowIfFailed(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,next->allocator.get(),pipeline.get(),IID_PPV_ARGS(next->commands.put())));
@@ -273,7 +288,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         }
         slot->input=slot->ready=0;
         slot->reflection={};
-        slot->environment.reset();slot->material=materialInput;slot->direct=direct;slot->native=native;
+        slot->environment.reset();slot->material=materialInput;slot->direct=direct;slot->native=native;slot->waterScene=waterScene;
         const auto fallbackCube=environment ? (skyVisible && environment->reflection ? environment->reflection : environment->base) : nullptr;
         if(environment&&fallbackCube&&environment->stamp.scope==material.scope&&environment->stamp.encoding==encoding&&
             fallbackCube->IsReadyFor(environment->stamp)&&
@@ -289,8 +304,8 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=fmt;d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;d.Texture2D.MipLevels=1;
             device->CreateShaderResourceView(resource,&d,{cpu.ptr+SIZE_T(index)*step});
         };
-        view(slot->raw->resource.get(),DXGI_FORMAT_R32_FLOAT,0);
-        view(slot->mask->resource.get(),DXGI_FORMAT_R32_FLOAT,1);
+        view(slot->raw?slot->raw->resource.get():nullptr,DXGI_FORMAT_R32_FLOAT,0);
+        view(slot->mask?slot->mask->resource.get():nullptr,DXGI_FORMAT_R32_FLOAT,1);
         const auto sky=slot->environment?fallbackCube:nullptr;
         if(!sky)++missingEnvironment;
         const uint32_t sourceMask=(scene?1u:0u)|(characters?2u:0u)|(sky?4u:0u);
@@ -299,7 +314,9 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         const Policy::WaterHistoryIdentity identity{world.engineFrame,world.pluginFrame,world.width,world.height,ow,oh,
             material.scope,quality,uint32_t(encoding),world.cameraIdentity,material.geometryRevision,material.materialRevision,
             slot->environment?slot->environment->stamp.epoch:0u,sky?sky->revision:0u,emitterRadius,world.resetHistory};
-        const auto previous=NativeTemporalEnabled(quality) && latest && identity.CanReproject(latest->historyIdentity) &&
+        // Raster depth/mask history cannot certify a native world-space hit.
+        const auto previous=captureRaster && !waterScene && NativeTemporalEnabled(quality) && latest && latest->raw &&
+            latest->reflection.waterGeometryRevision==0 && identity.CanReproject(latest->historyIdentity) &&
             GpuFenceRetired(outputFence.get(),latest->ready) ? latest : nullptr;
         const bool historyChanged=previous && (!identity.CanReuse(previous->historyIdentity)||sourceMask!=previous->sourceMask);
         slot->historyInput=previous;slot->historyIdentity=identity;
@@ -320,6 +337,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         writeTextures(evaluation,kTextureOffset);
         const auto characterView=characters?characters->Reflections():CharacterCasterFrame::ReflectionView{};
         const auto* actor=characterView.actor;
+        const auto* player=characterView.player;
         const auto* actorEvaluation=characterView.evaluation;
         writeTextures(actorEvaluation,kCharacterTextureOffset);
         D3D12_SHADER_RESOURCE_VIEW_DESC accelerationView{};
@@ -329,6 +347,8 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         device->CreateShaderResourceView(nullptr,&accelerationView,{cpu.ptr+SIZE_T(kAccelerationOffset)*step});
         accelerationView.RaytracingAccelerationStructure.Location=characters?characters->acceleration->GetGPUVirtualAddress():0u;
         device->CreateShaderResourceView(nullptr,&accelerationView,{cpu.ptr+SIZE_T(kAccelerationOffset+1)*step});
+        accelerationView.RaytracingAccelerationStructure.Location=waterScene?waterScene->acceleration->GetGPUVirtualAddress():0u;
+        device->CreateShaderResourceView(nullptr,&accelerationView,{cpu.ptr+SIZE_T(kAccelerationOffset+2)*step});
         const auto projection=scene && material.projection && material.projectionLookup && material.projection->Ready(stamp)?material.projection:nullptr;
         WriteProjectionViews(device,projection.get(),{cpu.ptr+SIZE_T(kProjectionOffset)*step});
         D3D12_SHADER_RESOURCE_VIEW_DESC cube{};cube.Format=sky?sky->format:DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -339,7 +359,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         device->CreateUnorderedAccessView(slot->result.get(),nullptr,&uav,{cpu.ptr+SIZE_T(5)*step});
         device->CreateUnorderedAccessView(slot->sparse.get(),nullptr,&uav,{cpu.ptr+SIZE_T(6)*step});
         const auto common=D3D12_RESOURCE_STATE_COMMON,read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        Transition(cmd,slot->raw->resource.get(),common,read);Transition(cmd,slot->mask->resource.get(),common,read);
+        if(captureRaster){Transition(cmd,slot->raw->resource.get(),common,read);Transition(cmd,slot->mask->resource.get(),common,read);}
         if(sky)Transition(cmd,sky->resource.get(),common,read);
         Transition(cmd,slot->result.get(),common,write);
         Transition(cmd,slot->sparse.get(),common,write);
@@ -350,7 +370,8 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         cmd->SetComputeRootDescriptorTable(0,slot->descriptors->GetGPUDescriptorHandleForHeapStart());
         const Constants constants{world.camera.CameraProj,world.camera.CameraProjInverse,world.camera.CameraViewInverse,world.camera.CameraView,
             world.camera.CameraPosAdjust,world.width,world.height,ow,oh,uint32_t(bool(sky)),uint32_t(encoding),quality,world.engineFrame,
-            evaluation?evaluation->instanceCount:0u,uint32_t(bool(characters)),uint32_t(bool(native)),0u,
+            evaluation?evaluation->instanceCount:0u,uint32_t(bool(characters)),uint32_t(bool(native)),
+            (waterScene?1u:0u)|(captureRaster?2u:0u)|(world.reverseZ?4u:0u),
             emitterRadius,uint32_t(bool(previous)),uint32_t(bool(scene)),uint32_t(historyChanged),previous?previous->viewProjection:Matrix{},previous?previous->positionAdjust:float4{},
             direct?direct->directional.direction:float4{},direct?direct->directional.radiance:float4{},
             direct?direct->lightCount:0u,uint32_t(direct && direct->foliageScattering),
@@ -374,6 +395,11 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         cmd->SetComputeRootShaderResourceView(12,actorEvaluation?actorEvaluation->records->GetGPUVirtualAddress():unusedAddress);
         cmd->SetComputeRootShaderResourceView(13,actorEvaluation?actorEvaluation->bindings->GetGPUVirtualAddress():unusedAddress);
         cmd->SetComputeRootShaderResourceView(14,characterView.movers?characterView.movers->GetGPUVirtualAddress():material.samples->GetGPUVirtualAddress());
+        cmd->SetComputeRootShaderResourceView(15,player?player->positions->GetGPUVirtualAddress():unusedAddress);
+        cmd->SetComputeRootShaderResourceView(16,player?player->indices->GetGPUVirtualAddress():unusedAddress);
+        const uint32_t playerCounts[]{player?player->vertices:0u,player?player->triangles:0u,player?player->parts:0u};
+        cmd->SetComputeRoot32BitConstants(17,3,playerCounts,0);
+        cmd->SetComputeRootDescriptorTable(18,{gpu.ptr+UINT64(kAccelerationOffset+2)*step});
         TransitionProjectionViews(cmd,projection.get(),common,read);
         cmd->SetComputeRoot32BitConstant(2,0,0);
         cmd->Dispatch((ShadowPhysicalWidth(ShadowLogicalExtent(ow,quality),quality)+kGroup-1)/kGroup,
@@ -383,7 +409,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         cmd->SetComputeRoot32BitConstant(2,1,0);
         cmd->Dispatch((ow+kGroup-1)/kGroup,(oh+kGroup-1)/kGroup,1);
         TransitionProjectionViews(cmd,projection.get(),read,common);
-        Transition(cmd,slot->raw->resource.get(),read,common);Transition(cmd,slot->mask->resource.get(),read,common);
+        if(captureRaster){Transition(cmd,slot->raw->resource.get(),read,common);Transition(cmd,slot->mask->resource.get(),read,common);}
         if(sky)Transition(cmd,sky->resource.get(),read,common);
         Transition(cmd,slot->result.get(),write,common);
         Transition(cmd,slot->sparse.get(),write,common);
@@ -391,35 +417,38 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         if(opaqueColor)Transition(cmd,opaqueColor,read,common);
         if(previous){Transition(cmd,previous->raw->resource.get(),read,common);Transition(cmd,previous->mask->resource.get(),read,common);Transition(cmd,previousSignal,read,common);}
         DX::ThrowIfFailed(cmd->Close());
-        // Capture only engine water coverage and native-depth values.
-        const CaptureConstants cap{world.width,world.height,scale.x,scale.y};
-        context->UpdateSubresource(captureCB.get(),0,nullptr,&cap,0,0);
-        winrt::com_ptr<ID3D11ComputeShader> oldCS;context->CSGetShader(oldCS.put(),nullptr,nullptr);
-        ID3D11ShaderResourceView* oldReads[2]{};context->CSGetShaderResources(0,2,oldReads);
-        ID3D11UnorderedAccessView* oldWrites[2]{};context->CSGetUnorderedAccessViews(0,2,oldWrites);
-        winrt::com_ptr<ID3D11Buffer> oldCB;UINT oldFirst=0,oldCount=0;
-        context->CSGetConstantBuffers1(0,1,oldCB.put(),&oldFirst,&oldCount);
-        ID3D11UnorderedAccessView* writes[]{slot->raw->uav,slot->mask->uav};
-        auto* buffer=captureCB.get();
-        context->CSSetShaderResources(0,2,reads);
-        context->CSSetUnorderedAccessViews(0,2,writes,nullptr);
-        context->CSSetConstantBuffers(0,1,&buffer);context->CSSetShader(capture.get(),nullptr,0);
-        ID3D11ShaderResourceView* check[2]{};context->CSGetShaderResources(0,2,check);
-        ID3D11UnorderedAccessView* checkWrites[2]{};context->CSGetUnorderedAccessViews(0,2,checkWrites);
-        bool bound=true;for(UINT i=0;i<2;++i){
-            bound=bound&&check[i]==reads[i]&&checkWrites[i]==writes[i];
-            if(check[i])check[i]->Release();if(checkWrites[i])checkWrites[i]->Release();
+        if(captureRaster) {
+            // Capture only engine water coverage and native-depth values.
+            const CaptureConstants cap{world.width,world.height,scale.x,scale.y};
+            context->UpdateSubresource(captureCB.get(),0,nullptr,&cap,0,0);
+            winrt::com_ptr<ID3D11ComputeShader> oldCS;context->CSGetShader(oldCS.put(),nullptr,nullptr);
+            ID3D11ShaderResourceView* oldReads[2]{};context->CSGetShaderResources(0,2,oldReads);
+            ID3D11UnorderedAccessView* oldWrites[2]{};context->CSGetUnorderedAccessViews(0,2,oldWrites);
+            winrt::com_ptr<ID3D11Buffer> oldCB;UINT oldFirst=0,oldCount=0;
+            context->CSGetConstantBuffers1(0,1,oldCB.put(),&oldFirst,&oldCount);
+            ID3D11UnorderedAccessView* writes[]{slot->raw->uav,slot->mask->uav};
+            auto* buffer=captureCB.get();
+            context->CSSetShaderResources(0,2,reads);
+            context->CSSetUnorderedAccessViews(0,2,writes,nullptr);
+            context->CSSetConstantBuffers(0,1,&buffer);context->CSSetShader(capture.get(),nullptr,0);
+            ID3D11ShaderResourceView* check[2]{};context->CSGetShaderResources(0,2,check);
+            ID3D11UnorderedAccessView* checkWrites[2]{};context->CSGetUnorderedAccessViews(0,2,checkWrites);
+            bool bound=true;for(UINT i=0;i<2;++i){
+                bound=bound&&check[i]==reads[i]&&checkWrites[i]==writes[i];
+                if(check[i])check[i]->Release();if(checkWrites[i])checkWrites[i]->Release();
+            }
+            if(bound){slot->input=UINT64_MAX;context->Dispatch((world.width+kGroup-1)/kGroup,(world.height+kGroup-1)/kGroup,1);}
+            context->CSSetUnorderedAccessViews(0,2,oldWrites,nullptr);context->CSSetShaderResources(0,2,oldReads);
+            buffer=oldCB.get();context->CSSetConstantBuffers1(0,1,&buffer,&oldFirst,&oldCount);context->CSSetShader(oldCS.get(),nullptr,0);
+            for(auto* v:oldReads)if(v)v->Release();for(auto* v:oldWrites)if(v)v->Release();
+            if(!bound){++rejected;return;}
+            auto* context4=owner.d3d11Context.get();
+            const auto inputValue=inputFence.Next();
+            DX::ThrowIfFailed(context4->Signal(inputFence.fence11.get(),inputValue));slot->input=inputValue;
+            context4->Flush();
+            DX::ThrowIfFailed(owner.commandQueue->Wait(inputFence.fence12.get(),inputValue));
         }
-        if(bound){slot->input=UINT64_MAX;context->Dispatch((world.width+kGroup-1)/kGroup,(world.height+kGroup-1)/kGroup,1);}
-        context->CSSetUnorderedAccessViews(0,2,oldWrites,nullptr);context->CSSetShaderResources(0,2,oldReads);
-        buffer=oldCB.get();context->CSSetConstantBuffers1(0,1,&buffer,&oldFirst,&oldCount);context->CSSetShader(oldCS.get(),nullptr,0);
-        for(auto* v:oldReads)if(v)v->Release();for(auto* v:oldWrites)if(v)v->Release();
-        if(!bound){++rejected;return;}
-        auto* context4=owner.d3d11Context.get();
-        const auto inputValue=inputFence.Next();
-        DX::ThrowIfFailed(context4->Signal(inputFence.fence11.get(),inputValue));slot->input=inputValue;
-        context4->Flush();
-        DX::ThrowIfFailed(owner.commandQueue->Wait(inputFence.fence12.get(),inputValue));
+        if(waterScene)DX::ThrowIfFailed(owner.commandQueue->Wait(waterScene->producerFence.get(),waterScene->producerValue));
         if(sky)DX::ThrowIfFailed(owner.commandQueue->Wait(slot->environment->producerFence.get(),slot->environment->producerValue));
         if(direct)DX::ThrowIfFailed(owner.commandQueue->Wait(direct->readyFence.get(),direct->readyValue));
         else DX::ThrowIfFailed(owner.commandQueue->Wait(material.producerFence.get(),material.producerValue));
@@ -431,11 +460,11 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         const auto outputValue=++nextOutputValue;
         DX::ThrowIfFailed(owner.commandQueue->Signal(outputFence.get(),outputValue));slot->ready=outputValue;
         // Native water no longer consumes the engine's image-space reflection target.
-        previousShader=boundShader;active=slot;
-        context->PSSetShader(nullptr,nullptr,0);
+        if(captureRaster){previousShader=boundShader;active=slot;context->PSSetShader(nullptr,nullptr,0);}
         slot->reflection.color=slot->result;
         slot->reflection.readyFence=outputFence;
         slot->reflection.readyValue=outputValue;
+        slot->reflection.waterGeometryRevision=waterScene?waterScene->geometryRevision:0ull;
         slot->reflection.queue=owner.commandQueue;
         slot->reflection.engineFrame=world.engineFrame;
         slot->reflection.pluginFrame=world.pluginFrame;

@@ -69,6 +69,7 @@ namespace DX12Native
             std::shared_ptr<const RasterFrame> raster;
             std::unique_ptr<WrappedResource> sky;
             std::shared_ptr<const DirectLightingFrame> waterLights;
+            std::shared_ptr<const TopLevel> waterScene;
             std::shared_ptr<const NativeCubemaps::WaterSSR::ReflectionFrame> waterReflection;
             std::shared_ptr<const EnvironmentFrame> waterEnvironment;
             std::shared_ptr<const EnvironmentCube> waterCube;

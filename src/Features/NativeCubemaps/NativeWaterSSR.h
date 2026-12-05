@@ -22,7 +22,7 @@ namespace NativeCubemaps
             winrt::com_ptr<ID3D12Resource> color;
             winrt::com_ptr<ID3D12Fence> readyFence;
             winrt::com_ptr<ID3D12CommandQueue> queue;
-            uint64_t readyValue=0;
+            uint64_t readyValue=0, waterGeometryRevision=0;
             uint32_t engineFrame=0,pluginFrame=0,width=0,height=0;
             DX12Native::EnvironmentEncoding encoding{};
         };
