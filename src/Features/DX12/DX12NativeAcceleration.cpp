@@ -181,14 +181,15 @@ namespace DX12Native
 			next.triangle.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
 			next.triangle.Triangles.IndexCount = UINT(shape->indices.size());
 			next.inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-			next.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+			next.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
+			                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
 			next.inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
 			next.inputs.NumDescs = 1;
 			next.inputs.pGeometryDescs = &next.triangle;
 			device->GetRaytracingAccelerationStructurePrebuildInfo(&next.inputs, &next.info);
 			if (!next.info.ResultDataMaxSizeInBytes || !next.info.ScratchDataSizeInBytes ||
 				!batch.Add({ next.vertexBytes + uint64_t(shape->indices.size()) * sizeof(uint32_t), next.info.ScratchDataSizeInBytes,
-							   allocation(next.info.ResultDataMaxSizeInBytes, true) },
+							   next.info.ResultDataMaxSizeInBytes },
 					D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT, allowance, allocation, transientLimit)) {
 				planned.pop_back();
 				break;
@@ -219,26 +220,120 @@ namespace DX12Native
 
 		a_build.scratch = Buffer(batch.scratchBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"DX12NativeScene::BLASScratch");
+		const auto results = Buffer(batch.resultBytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::BLAS");
 		a_build.bottomLevels.reserve(planned.size());
-		for (const auto& entry : planned) {
+		for (size_t i = 0; i < planned.size(); ++i) {
 			auto bottom = std::make_shared<BottomLevel>();
-			bottom->shape = entry.shape;
-			bottom->acceleration = Buffer(entry.info.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
-				D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::BLAS");
+			bottom->shape = planned[i].shape;
+			bottom->mesh = meshKeys.at(planned[i].shape.get());
+			bottom->acceleration = results;
+			bottom->offset = batch.slices[i].result;
 			a_build.bottomLevels.push_back(std::move(bottom));
 		}
+		using CompactedSize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC;
+		const uint64_t sizeBytes = planned.size() * sizeof(CompactedSize);
+		a_build.compactedSizes = Buffer(sizeBytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"DX12NativeScene::BLASCompactedSizes");
+		a_build.compactedSizeReadback = Buffer(sizeBytes, D3D12_HEAP_TYPE_READBACK,
+			D3D12_RESOURCE_STATE_COPY_DEST, L"DX12NativeScene::BLASCompactedSizeReadback");
 		Begin(a_build);
 		for (size_t i = 0; i < planned.size(); ++i) {
 			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
 			build.Inputs = planned[i].inputs;
-			build.DestAccelerationStructureData = a_build.bottomLevels[i]->acceleration->GetGPUVirtualAddress();
+			build.DestAccelerationStructureData = results->GetGPUVirtualAddress() + batch.slices[i].result;
 			build.ScratchAccelerationStructureData = a_build.scratch->GetGPUVirtualAddress() + batch.slices[i].scratch;
-			a_build.commands->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+			D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC size{};
+			size.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+			size.DestBuffer = a_build.compactedSizes->GetGPUVirtualAddress() + i * sizeof(CompactedSize);
+			a_build.commands->BuildRaytracingAccelerationStructure(&build, 1, &size);
+		}
+		const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+		a_build.commands->ResourceBarrier(1, &barrier);
+		const auto readable = CD3DX12_RESOURCE_BARRIER::Transition(a_build.compactedSizes.get(),
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		a_build.commands->ResourceBarrier(1, &readable);
+		a_build.commands->CopyResource(a_build.compactedSizeReadback.get(), a_build.compactedSizes.get());
+		Submit(a_build);
+		return true;
+	}
+
+	void AccelerationScene::QueueCompaction(const Build& a_build)
+	{
+		if (!a_build.compactedSizeReadback)
+			return;
+		using CompactedSize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC;
+		const D3D12_RANGE read{ 0, a_build.bottomLevels.size() * sizeof(CompactedSize) };
+		void* mapped = nullptr;
+		if (FAILED(a_build.compactedSizeReadback->Map(0, &read, &mapped)))
+			return;
+		Compaction compaction;
+		for (size_t i = 0; i < a_build.bottomLevels.size(); ++i) {
+			compaction.sources.push_back(a_build.bottomLevels[i]);
+			compaction.sizes.push_back(static_cast<const CompactedSize*>(mapped)[i].CompactedSizeInBytes);
+		}
+		const D3D12_RANGE noWrite{ 0, 0 };
+		a_build.compactedSizeReadback->Unmap(0, &noWrite);
+		compactions.push_back(std::move(compaction));
+	}
+
+	bool AccelerationScene::BuildCompaction(Build& a_build, const Compaction& a_compaction)
+	{
+		ZoneScopedN("DX12::Acceleration::CompactBLAS");
+		std::vector<std::shared_ptr<const BottomLevel>> sources;
+		std::vector<uint64_t> sizes;
+		for (size_t i = 0; i < a_compaction.sources.size(); ++i) {
+			if (!IsLive(a_compaction.sources[i]))
+				continue;
+			sources.push_back(a_compaction.sources[i]);
+			sizes.push_back(a_compaction.sizes[i]);
+		}
+		if (sources.empty())
+			return false;
+		const auto plan = PlanCompaction(sizes, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT,
+			sources.front()->acceleration->GetDesc().Width, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+		if (plan.offsets.empty())
+			return false;
+
+		const auto results = Buffer(plan.bytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::CompactedBLAS");
+		a_build.bottomLevels.reserve(sources.size());
+		for (size_t i = 0; i < sources.size(); ++i) {
+			auto bottom = std::make_shared<BottomLevel>();
+			bottom->shape = sources[i]->shape;
+			bottom->mesh = sources[i]->mesh;
+			bottom->acceleration = results;
+			bottom->offset = plan.offsets[i];
+			a_build.bottomLevels.push_back(std::move(bottom));
+		}
+		a_build.compacted = std::move(sources);
+		Begin(a_build);
+		for (size_t i = 0; i < a_build.compacted.size(); ++i) {
+			const auto& source = *a_build.compacted[i];
+			a_build.commands->CopyRaytracingAccelerationStructure(results->GetGPUVirtualAddress() + plan.offsets[i],
+				source.acceleration->GetGPUVirtualAddress() + source.offset,
+				D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
 		}
 		const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 		a_build.commands->ResourceBarrier(1, &barrier);
 		Submit(a_build);
 		return true;
+	}
+
+	void AccelerationScene::ApplyCompaction(const Build& a_build)
+	{
+		for (size_t i = 0; i < a_build.compacted.size(); ++i) {
+			if (!IsLive(a_build.compacted[i]))
+				continue;
+			bottoms[a_build.compacted[i]->mesh] = a_build.bottomLevels[i];
+			topStale = true;
+		}
+	}
+
+	bool AccelerationScene::IsLive(const std::shared_ptr<const BottomLevel>& a_bottom) const
+	{
+		const auto found = bottoms.find(a_bottom->mesh);
+		return found != bottoms.end() && found->second == a_bottom;
 	}
 
 	void AccelerationScene::PrepareShadingGeometry(Build& a_build, TopLevel& top)
@@ -364,19 +459,23 @@ namespace DX12Native
 		instances.reserve(target->geometry.size());
 		top->bottoms.reserve(target->geometry.size());
 
+		std::unordered_set<const ID3D12Resource*> resident;
 		for (const auto& input : target->geometry) {
-			const auto found = bottoms.find(input->identity);
-			if (found == bottoms.end() || found->second->shape.get() != input.get())
+			if (!input)
+				return false;
+			const auto found = bottoms.find(meshKeys.at(input.get()));
+			if (found == bottoms.end())
 				return false;
 			D3D12_RAYTRACING_INSTANCE_DESC desc{};
 			std::memcpy(desc.Transform, input->transform.data(), sizeof(desc.Transform));
 			desc.InstanceID = UINT(instances.size());
 			desc.InstanceMask = 0xFF;
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
-			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress();
+			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);
 			top->bottoms.push_back(found->second);
-			top->blasBytes += found->second->acceleration->GetDesc().Width;
+			if (resident.insert(found->second->acceleration.get()).second)
+				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
 
 		const uint64_t bytes = uint64_t(instances.size()) * sizeof(instances.front());
@@ -405,7 +504,13 @@ namespace DX12Native
 		a_build.scratch = Buffer(info.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"DX12NativeScene::TLASScratch");
 		// Only Full Native publishes material candidates. Shadow modes do not enter this path.
-		if (target->materials && !target->materials->recipes.empty()) {
+		if (published && published->inputs == target) {
+			// Compaction changes addresses only. Preserve the instance-indexed material and snow tables.
+			top->shadingGeometry = published->shadingGeometry;
+			top->materialEvaluation = published->materialEvaluation;
+			top->shadingFailure = published->shadingFailure;
+			top->materialFailure = published->materialFailure;
+		} else if (target->materials && !target->materials->recipes.empty()) {
 			try {
 				PrepareShadingGeometry(a_build, *top);
 			} catch (const AllocationDeferred&) {
@@ -432,7 +537,7 @@ namespace DX12Native
 		a_build.commands->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
 		const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(a_build.top->acceleration.get());
 		a_build.commands->ResourceBarrier(1, &barrier);
-		if (const auto& shading = a_build.top->shadingGeometry) {
+		if (const auto& shading = a_build.top->shadingGeometry; shading && a_build.shadingUpload) {
 			a_build.commands->CopyBufferRegion(shading->buffer.get(), 0, a_build.shadingUpload.get(), 0, shading->bytes);
 			const auto shadingBarrier = CD3DX12_RESOURCE_BARRIER::Transition(shading->buffer.get(),
 				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -473,15 +578,6 @@ namespace DX12Native
 		return true;
 	}
 
-	bool AccelerationScene::HasPendingBottom(uint64_t a_identity, const DX12::Shape* a_shape) const
-	{
-		return std::ranges::any_of(builds, [&](const auto& build) {
-			return build.generation == generation && std::ranges::any_of(build.bottomLevels, [&](const auto& bottom) {
-				return bottom->shape->identity == a_identity && bottom->shape.get() == a_shape;
-			});
-		});
-	}
-
 	void AccelerationScene::Retire()
 	{
 		ZoneScopedN("DX12::Acceleration::Retire");
@@ -493,9 +589,12 @@ namespace DX12Native
 		for (auto& build : builds) {
 			if (!build.fence || build.fence > done)
 				continue;
-			if (build.generation == generation) {
+			if (!build.compacted.empty())
+				ApplyCompaction(build);
+			else if (build.generation == generation) {
 				for (const auto& bottom : build.bottomLevels)
-					bottoms[bottom->shape->identity] = bottom;
+					bottoms[bottom->mesh] = bottom;
+				QueueCompaction(build);
 				if (build.top) {
 					materialResidency.PublishCompleted(build.top->materialEvaluation);
 					published = build.top;
@@ -510,6 +609,9 @@ namespace DX12Native
 		++generation;
 		target.reset();
 		bottoms.clear();
+		meshKeys.clear();
+		compactions.clear();
+		topStale = false;
 		materialResidency.Reset();
 		published.reset();
 		targetRevision = 0;
@@ -536,21 +638,38 @@ namespace DX12Native
 				if(!published || published->geometryRevision!=a_inputs->geometryRevision || published->inputs->geometry!=a_inputs->geometry)
 					published.reset();
 			}
+			// Compute keys from immutable final geometry on the acceleration worker,
+			// including procedural shapes. A material-only revision need not rehash.
+			if (!target || target->geometry != a_inputs->geometry) {
+				std::unordered_map<const DX12::Shape*, Util::ContentHash::Hash128> nextKeys;
+				for (const auto& shape : a_inputs->geometry) {
+					if (!shape) continue;
+					if (const auto found = meshKeys.find(shape.get()); found != meshKeys.end())
+						nextKeys.emplace(shape.get(), found->second);
+					else
+						nextKeys.emplace(shape.get(), DX12::MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices))));
+				}
+				meshKeys = std::move(nextKeys);
+			}
 			target = std::move(a_inputs);
 			targetRevision = target->geometryRevision;
 			targetMaterialRevision=target->materialRevision;
 			targetScope = scope;
-			std::unordered_set<uint64_t> wanted;
+			std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> wanted;
 			for (const auto& input : target->geometry)
 				if (input)
-					wanted.insert(input->identity);
+					wanted.insert(meshKeys.at(input.get()));
 			std::erase_if(bottoms, [&](const auto& pair) {
 				return !wanted.contains(pair.first);
+			});
+			std::erase_if(compactions, [&](const Compaction& pending) {
+				return std::ranges::none_of(pending.sources, [&](const auto& source) { return IsLive(source); });
 			});
 		}
 		if (!target)
 			return;
-		if (published && published->geometryRevision == targetRevision && published->scope == targetScope && published->inputs->materialRevision==targetMaterialRevision)
+		const bool current = published && published->geometryRevision == targetRevision && published->scope == targetScope && published->inputs->materialRevision == targetMaterialRevision;
+		if (current && !HasPendingOptimization())
 			return;
 
 		Build* available = nullptr;
@@ -562,36 +681,56 @@ namespace DX12Native
 		if (!available)
 			return;
 		try {
+			std::unordered_set<Util::ContentHash::Hash128, DX12::MeshKeyHash> building, queued;
+			for (const auto& build : builds)
+				if (build.generation == generation)
+					for (const auto& bottom : build.bottomLevels)
+						building.insert(bottom->mesh);
 			std::vector<std::shared_ptr<const DX12::Shape>> missing;
-			bool pendingBottom = false;
+			bool pending = false;
 			for (const auto& input : target->geometry) {
-				if (!input)
+				if (!input || bottoms.contains(meshKeys.at(input.get())))
 					continue;
-				const auto found = bottoms.find(input->identity);
-				if (found != bottoms.end() && found->second->shape.get() == input.get())
-					continue;
-				if (HasPendingBottom(input->identity, input.get())) {
-					pendingBottom = true;
-					continue;
-				}
-				missing.push_back(input);
+				if (building.contains(meshKeys.at(input.get())))
+					pending = true;
+				else if (queued.insert(meshKeys.at(input.get())).second)
+					missing.push_back(input);
 			}
 			if (!missing.empty()) {
 				if (!BuildBottoms(*available, missing))
 					*available = {};
 				return;
 			}
-			if (pendingBottom)
+			if (pending)
+				return;
+			if (current) {
+				while (!compactions.empty()) {
+					const auto compaction = std::move(compactions.back());
+					compactions.pop_back();
+					try {
+						if (BuildCompaction(*available, compaction))
+							return;
+					} catch (const AllocationDeferred&) {
+						*available = {};  // A batch the budget refuses stays uncompacted.
+					}
+				}
+				// One rebuild picks up every compacted batch.
+				if (!topStale || std::ranges::any_of(builds, [](const auto& build) { return !build.compacted.empty(); }))
+					return;
+			}
+			if (std::ranges::any_of(builds, [](const auto& build) { return !build.compacted.empty(); }))
 				return;
 			if (!std::ranges::any_of(builds, [&](const auto& build) {
 					return build.generation == generation && build.top != nullptr;
 				})) {
-								const bool materialOnly=published && published->geometryRevision==targetRevision && published->inputs->geometry==target->geometry;
-				if (!(materialOnly?BuildMaterialUpdate(*available):BuildTop(*available)))
+								const bool materialOnly = !topStale && published && published->geometryRevision == targetRevision && published->inputs->geometry == target->geometry;
+				if (materialOnly ? BuildMaterialUpdate(*available) : BuildTop(*available))
+					topStale = false;
+				else
 					*available = {};
 			}
 		} catch (const AllocationDeferred&) {
-			budgetDeferred = true;
+			budgetDeferred = !current;
 			if (!available->fence)
 				*available = {};
 		} catch (const std::exception& error) {

@@ -1000,6 +1000,8 @@ TEST_CASE("Static BLAS batch uses aligned disjoint upload and scratch slices", "
     REQUIRE(batch.slices.size() == 2);
     CHECK(batch.slices[1].source == 256);
     CHECK(batch.slices[1].scratch == 512);
+    CHECK(batch.slices[1].result == 512);
+    CHECK(batch.resultBytes == 1024);
     CHECK_FALSE(batch.Add({ 4096, 4096, 4096 }, 256, 4096, allocation));
     CHECK(batch.overBudget);
 }
@@ -1117,3 +1119,21 @@ TEST_CASE("Native light hierarchy preserves all emitter indices across separate 
     }
     CHECK(std::ranges::all_of(visited,[](bool v){return v;}));
 }
+
+TEST_CASE("Compacted bottom levels pack at aligned offsets only when they commit fewer pages", "[dx12][acceleration]")
+{
+	using namespace DX12Native;
+	constexpr uint64_t kPage = 64ull * 1024ull;
+
+	const auto packed = PlanCompaction({ 1000, 500, 64 }, 256, 3 * kPage, kPage);
+	REQUIRE(packed.offsets.size() == 3);
+	CHECK(packed.offsets[1] == 1024);
+	CHECK(packed.offsets[2] == 1536);
+	CHECK(packed.bytes == 1600);
+
+	CHECK(PlanCompaction({ 1000 }, 256, kPage, kPage).offsets.empty());
+	CHECK(PlanCompaction({ kPage, kPage }, 256, 2 * kPage, kPage).offsets.empty());
+	CHECK(PlanCompaction({ kPage, 0 }, 256, 8 * kPage, kPage).offsets.empty());
+	CHECK(PlanCompaction({}, 256, kPage, kPage).offsets.empty());
+}
+

@@ -268,7 +268,7 @@ namespace DX12Native
 					deferredRevision = a_state->inputs->geometryRevision;
 				completed = acceleration.GetScene();
 				failure = acceleration.Failure();
-				needsAdvance = (a_state->inputs && (!completed || completed->inputs!=a_state->inputs)) || acceleration.HasPendingBuilds();
+				needsAdvance = (a_state->inputs && (!completed || completed->inputs!=a_state->inputs)) || acceleration.HasPendingBuilds() || acceleration.HasPendingOptimization();
 				for (const auto& build : acceleration.builds) {
 					if (build.fence && build.fence != UINT64_MAX && (!waitValue || build.fence < waitValue))
 						waitValue = build.fence;

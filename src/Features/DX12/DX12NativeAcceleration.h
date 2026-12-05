@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DX12NativeSceneInputs.h"
+#include "DX12MeshKey.h"
 #include "Features/NativePBR/MaterialResidency.h"
 #include "GraphicsBackend.h"
 #include "VideoMemoryBudget.h"
@@ -25,6 +26,8 @@ namespace DX12Native
 	{
 		std::shared_ptr<const DX12::Shape> shape;
 		winrt::com_ptr<ID3D12Resource> acceleration;
+		Util::ContentHash::Hash128 mesh;
+		uint64_t offset = 0;
 	};
 
 	struct ShadingGeometryBinding
@@ -96,8 +99,16 @@ namespace DX12Native
 			std::vector<NativeMaterialEvaluation::Upload> materialUploads;
 			winrt::com_ptr<ID3D12Resource> shadingUpload;
 			std::vector<std::shared_ptr<BottomLevel>> bottomLevels;
+			std::vector<std::shared_ptr<const BottomLevel>> compacted;
+			winrt::com_ptr<ID3D12Resource> compactedSizes, compactedSizeReadback;
 			std::shared_ptr<TopLevel> top;
 			uint64_t fence = 0, generation = 0;
+		};
+
+		struct Compaction
+		{
+			std::vector<std::shared_ptr<const BottomLevel>> sources;
+			std::vector<uint64_t> sizes;
 		};
 
 		winrt::com_ptr<ID3D12Resource> Buffer(uint64_t a_size, D3D12_HEAP_TYPE a_heap, D3D12_RESOURCE_STATES a_state, const wchar_t* a_name) const;
@@ -108,14 +119,21 @@ namespace DX12Native
 		bool BuildTop(Build& a_build);
 		bool BuildMaterialUpdate(Build& a_build);
 		void PrepareShadingGeometry(Build& a_build, TopLevel& top);
-		bool HasPendingBottom(uint64_t a_identity, const DX12::Shape* a_shape) const;
+		bool BuildCompaction(Build& a_build, const Compaction& a_compaction);
+		void QueueCompaction(const Build& a_build);
+		void ApplyCompaction(const Build& a_build);
+		bool IsLive(const std::shared_ptr<const BottomLevel>& a_bottom) const;
+		bool HasPendingOptimization() const { return topStale || !compactions.empty(); }
 
 		GraphicsBackend backend;
 		mutable VideoMemoryBudget videoBudget;
 		winrt::com_ptr<ID3D12Device5> device;
 		winrt::com_ptr<ID3D12Fence> completion;
 		std::array<Build, 2> builds;
-		std::unordered_map<uint64_t, std::shared_ptr<const BottomLevel>> bottoms;
+		std::unordered_map<Util::ContentHash::Hash128, std::shared_ptr<const BottomLevel>, DX12::MeshKeyHash> bottoms;
+		std::unordered_map<const DX12::Shape*, Util::ContentHash::Hash128> meshKeys;
+		std::vector<Compaction> compactions;
+		bool topStale = false;
 		std::shared_ptr<const SceneInputs> target;
 		std::shared_ptr<const TopLevel> published;
 		NativePBR::MaterialResidency materialResidency;
