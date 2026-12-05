@@ -105,6 +105,9 @@ struct DX12NativeScene final : OverlayFeature
 	void RestoreDefaultSettings() override;
 	bool WantsOpaqueRasterReadyHook() const override;
 	void OnOpaqueRasterReady() override;
+	void PostPostLoad() override;
+	void OnFrameJitterReady();
+	void OnWorldCameraPublished();
 	void ObserveWorldCamera(const globals::FrameBuffer& camera);
 	const GraphicsBackend* GetNativeBackend() const { return backend ? &*backend : nullptr; }
 	ID3D11ShaderResourceView* BeginNativeFog(const DX12Native::FogRadianceGrid& grid, const Matrix& clipToWorld, const float4& cameraData);
@@ -164,6 +167,17 @@ private:
 	DX12Native::NativeWaterScene nativeWater;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
 	uint64_t rejectedWorldCameraUploads = 0;
+	std::atomic<uint32_t> renderOwnerThread{ 0 };
+	struct EarlyCameraObservation {
+		uint32_t engineFrame = UINT32_MAX, pluginFrame = UINT32_MAX;
+		Matrix viewProj{};
+		float3 position{};
+		float jitterX = 0, jitterY = 0;
+	};
+	EarlyCameraObservation earlyCamera;
+	uint32_t earlyCameraMatchFrame = UINT32_MAX;
+	uint64_t earlyCameraMatches = 0, earlyCameraMismatches = 0;
+	void CheckEarlyCamera(uint32_t engineFrame, uint32_t pluginFrame, const globals::FrameBuffer& camera);
 	void PrepareFullNativeDirect(uint32_t frame);
 	void DispatchFullNativeMaterial(bool opaqueReady = false);
 	void ObserveFullNativeRasterDraw(RE::BSGeometry& geometry);

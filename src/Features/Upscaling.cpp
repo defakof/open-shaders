@@ -2453,6 +2453,7 @@ void Upscaling::ConfigureUpscaling(RE::BSGraphics::State* a_viewport)
 		nativeRasterJitter = DX12Native::MaterialFrameContract::JitterFromClipOffset(
 			a_viewport->projectionPosScaleX, a_viewport->projectionPosScaleY, nativeRasterJitterWidth, nativeRasterJitterHeight);
 		nativeRasterJitter.valid = nativeRasterJitter.valid && std::isfinite(nativeRasterJitter.x) && std::isfinite(nativeRasterJitter.y);
+		globals::features::dx12NativeScene.OnFrameJitterReady();
 	}
 
 	// Disable dynamic resolution unless the game explicitly enables it

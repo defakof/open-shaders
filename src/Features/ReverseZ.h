@@ -94,6 +94,7 @@ struct ReverseZ : Feature
 	void SetupDepthTargets();
 	/** @brief Installs the depth-target reallocation's device-context vtable detours. */
 	void InstallRuntimeHooks();
+	static void InstallCameraHooks();
 
 	/** @brief Reverses the projection of the cache entry the engine just built. */
 	void ApplyReverseProjection(void* a_cameraStateEntry, const RE::NiCamera* a_camera);

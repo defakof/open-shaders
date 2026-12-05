@@ -251,6 +251,7 @@ void DX12NativeScene::PreShadowMaps()
 	}
 	nativeSessionStarted = true;
 	const uint32_t frame = globals::game::graphicsState->GetFrameCount();
+	renderOwnerThread.store(GetCurrentThreadId(), std::memory_order_release);
 	if (!globals::features::dx12Control.WantsMaterialPreparation())
 		return;
 	const auto scope = CurrentAttachedScope();
@@ -296,6 +297,60 @@ std::shared_ptr<const DX12Native::NativeWorldFrame> DX12NativeScene::GetWorldFra
 	return publication && publication->Matches(engineFrame, pluginFrame) ? publication : nullptr;
 }
 
+void DX12NativeScene::PostPostLoad()
+{
+	if (!globals::game::isVR && globals::features::dx12Control.IsActive())
+		ReverseZ::InstallCameraHooks();
+}
+
+void DX12NativeScene::OnFrameJitterReady()
+{
+	if (!globals::features::dx12Control.WantsMaterialPreparation() || !globals::game::graphicsState ||
+		!globals::state || globals::features::dx12Resources.IsLoading() ||
+		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() || !nativeSessionStarted)
+		return;
+	PrepareFullNativeDirect(globals::game::graphicsState->GetFrameCount());
+}
+
+void DX12NativeScene::OnWorldCameraPublished()
+{
+	if (!globals::features::dx12Control.WantsMaterialPreparation() || !globals::game::graphicsState ||
+		!globals::game::shadowState || !globals::state || globals::state->isMapMenuOpen ||
+		globals::state->nativeFirstPersonDepth || globals::features::dx12Resources.IsLoading() ||
+		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() || !nativeSessionStarted)
+		return;
+	const auto engine = globals::game::graphicsState->GetFrameCount();
+	const auto plugin = globals::state->frameCount;
+	const auto view = Util::GetCameraData(0);
+	const auto eye = Util::GetEyePosition(0);
+	const auto& graphics = *globals::game::graphicsState;
+	earlyCamera = { engine, plugin, view.viewProjMat.Transpose(), float3{ eye.x, eye.y, eye.z },
+		graphics.projectionPosScaleX, graphics.projectionPosScaleY };
+	if (const auto world = GetWorldFrame(engine, plugin))
+		CheckEarlyCamera(engine, plugin, world->camera);
+	PrepareFullNativeDirect(engine);
+}
+
+void DX12NativeScene::CheckEarlyCamera(uint32_t engineFrame, uint32_t pluginFrame, const globals::FrameBuffer& camera)
+{
+	if (renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
+		earlyCamera.engineFrame != engineFrame || earlyCamera.pluginFrame != pluginFrame ||
+		earlyCameraMatchFrame == engineFrame || !globals::game::graphicsState)
+		return;
+	const auto& graphics = *globals::game::graphicsState;
+	if (earlyCamera.jitterX != graphics.projectionPosScaleX || earlyCamera.jitterY != graphics.projectionPosScaleY)
+		return;
+	earlyCameraMatchFrame = engineFrame;
+	bool matches = earlyCamera.position.x == camera.CameraPosAdjust.x && earlyCamera.position.y == camera.CameraPosAdjust.y &&
+		earlyCamera.position.z == camera.CameraPosAdjust.z;
+	for (uint32_t row = 0; row < 4; ++row)
+		for (uint32_t col = 0; col < 4; ++col)
+			matches = matches && std::isfinite(earlyCamera.viewProj.m[row][col]) &&
+				earlyCamera.viewProj.m[row][col] == camera.CameraViewProj.m[row][col];
+	if (matches) ++earlyCameraMatches;
+	else ++earlyCameraMismatches;
+}
+
 void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 {
 	using namespace DX12Native;
@@ -306,6 +361,7 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 		return;
 	const auto engine = globals::game::graphicsState->GetFrameCount();
 	const auto plugin = state->frameCount;
+	CheckEarlyCamera(engine, plugin, camera);
 	if (GetWorldFrame(engine, plugin)) return;
 	const auto* identity = RE::Main::WorldRootCamera();
 	// The in-world upload is the actual GPU constant buffer after feature fixups.
@@ -454,6 +510,8 @@ void DX12NativeScene::ResetFullNativeEnvironment()
 	if (globals::features::nativePBR.HasEvaluator())
 		globals::features::upscaling.nativeComposite.ResetFullNative();
 	worldFrame.store(nullptr, std::memory_order_release);
+	earlyCamera = {};
+	earlyCameraMatchFrame = UINT32_MAX;
 	globals::features::nativeIBL.InvalidateGeneration();
 	globals::features::nativeCubemaps.InvalidateGeneration();
 }
@@ -2390,6 +2448,9 @@ void DX12NativeScene::OnRuntimeDisabled()
 		globals::features::nativePBR.ReleaseProjection();
 	characterCasters.reset();
 	loadingResetPending.store(false, std::memory_order_release);
+	renderOwnerThread.store(0, std::memory_order_release);
+	earlyCamera = {};
+	earlyCameraMatchFrame = UINT32_MAX;
 	if (!nativeSessionStarted) {
 		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
 			globals::features::nativeLLF.OnRuntimeDisabled();
@@ -2450,7 +2511,8 @@ json DX12NativeScene::GetStatus() const
 			{ "pluginFrame", world ? world->pluginFrame : 0u }, { "identity", world ? world->cameraIdentity : 0u },
 			{ "width", world ? world->width : 0u }, { "height", world ? world->height : 0u },
 			{ "jitterX", world ? world->jitter.x : 0.0f }, { "jitterY", world ? world->jitter.y : 0.0f },
-			{ "rejectedUploads", rejectedWorldCameraUploads } };
+			{ "rejectedUploads", rejectedWorldCameraUploads }, { "earlyMatches", earlyCameraMatches },
+			{ "earlyMismatches", earlyCameraMismatches }, { "earlyEngineFrame", earlyCamera.engineFrame } };
 	}
 	if (const auto grid = globals::features::dx12Resources.GetGrid(); grid && !grid->requested.empty()) {
 		json active = json::array();
