@@ -3927,7 +3927,6 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		globals::features::dx12Control.IsActive();
 	if (nativeActive || upscaling.nativeCompositeFrame) {
 		upscaling.nativeCompositeFrame.reset();
-		DX12Native::lastCompositeShadowResult.store(DX12Native::CompositeShadowResult::NotCaptured, std::memory_order_relaxed);
 	}
 	if (nativeGameplay)
 		upscaling.nativeCompositeFrame = std::move(completedWorld);
@@ -3939,11 +3938,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 		auto* renderer = globals::game::renderer;
 		auto* scene = renderer ? Util::AsReal(renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture) : nullptr;
 		const auto renderSize = nrRenderSize;
-		const auto transfer = globals::state->IsMainOrLoadingMenuOpen()                  ? DX12Native::NativeComposite::Transfer::Unknown :
-		                      globals::features::linearLighting.IsLinearLightingActive() ? DX12Native::NativeComposite::Transfer::Linear :
-		                                                                                   DX12Native::NativeComposite::Transfer::LegacyScene;
 		const bool runtimeFSRReads = upscaleMethod == UpscaleMethod::kFSR && upscaling.fidelityFX.RuntimeUpscalerReadsComposite();
-		// The return also covers a frame DX12 DLSS hands to DX11, so its shadows do not drop for that frame.
 		const bool dx12Reads = (globals::features::dx12Control.RequiresNativeUpscaler() &&
 			(upscaleMethod == UpscaleMethod::kFSR || upscaleMethod == UpscaleMethod::kDLSS)) ||
 			runtimeFSRReads || (upscaleMethod == UpscaleMethod::kDLSS && upscaling.nativeDLSS.GetFailure().empty());
@@ -3953,8 +3948,7 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 				upscaling.dx12SwapChain.d3d11Context.get(),
 				upscaling.dx12SwapChain.d3d12Device.get(),
 				upscaling.dx12SwapChain.commandQueue.get(), scene, globals::state->frameCount,
-				static_cast<uint32_t>(renderSize.x), static_cast<uint32_t>(renderSize.y),
-				transfer, nullptr, !runtimeFSRReads);
+				static_cast<uint32_t>(renderSize.x), static_cast<uint32_t>(renderSize.y));
 	}
 
 	if (globals::features::dx12Control.UsesExclusiveMaterials() && !engineMapView)

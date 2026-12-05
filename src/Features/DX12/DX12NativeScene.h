@@ -15,7 +15,6 @@
 #include "DX12NativeFogRadiance.h"
 #include "DX12NativeWaterScene.h"
 #include "DX12NativeIndirectLighting.h"
-#include "DX12NativeShadowTrace.h"
 #include "SCMNativePolicy.h"
 
 #include <atomic>
@@ -143,8 +142,6 @@ struct DX12NativeScene final : OverlayFeature
 	void OnSceneTransitionReset(bool a_opening) override;
 	void OnRuntimeDisabled() override;
 
-	/** @brief Raw mode-sized shadow output, independently fenced for Native Composite. */
-	std::shared_ptr<const DX12Native::ShadowMaskFrame> GetShadowMask(uint32_t) const { return {}; }
 	std::shared_ptr<const DX12Native::NativeScreenProbe::MaterialFrame> GetFullNativeMaterial(uint32_t frame) const;
 
 	std::shared_ptr<const DX12Native::DirectLightingFrame> GetFullNativeDirect(uint32_t frame) const
