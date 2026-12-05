@@ -108,7 +108,7 @@ namespace DX12Native
 		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, NativePBR::kGpuTextureDescriptorCapacity);
 		ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
 		ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 520);
-		CD3DX12_ROOT_PARAMETER parameters[21];
+		CD3DX12_ROOT_PARAMETER parameters[22];
 		parameters[0].InitAsDescriptorTable(1, &ranges[2]);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
@@ -130,6 +130,7 @@ namespace DX12Native
 		parameters[18].InitAsShaderResourceView(525);
 		parameters[19].InitAsShaderResourceView(526);
 		parameters[20].InitAsShaderResourceView(527);
+		parameters[21].InitAsConstants(8, 2);
 		std::array<CD3DX12_STATIC_SAMPLER_DESC, 4> samplers;
 		for (uint32_t mode = 0; mode < 4; ++mode)
 			samplers[mode] = CD3DX12_STATIC_SAMPLER_DESC(mode, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -345,6 +346,9 @@ namespace DX12Native
 			command->SetComputeRootShaderResourceView(18,slot->material->rasterMaterialEvaluation->records->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():unusedAddress);
 			command->SetComputeRootShaderResourceView(20, (slot->clusters ? slot->clusters->table : slot->emptyClusterTable)->GetGPUVirtualAddress());
+			const auto dynamicBounds = slot->characters ? slot->characters->bounds.Pack() : CasterBounds::Packed{};
+			static_assert(sizeof(dynamicBounds) == 8 * sizeof(uint32_t));
+			command->SetComputeRoot32BitConstants(21, 8, &dynamicBounds, 0);
 			if (!fresh) {
 				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 				command->ResourceBarrier(1, &counterStart);

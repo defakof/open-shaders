@@ -12,6 +12,7 @@
 #include "VideoMemoryBudget.h"
 #include "SystemMemoryBudget.h"
 #include "CharacterPreparationPolicy.h"
+#include "NativeCasterBounds.h"
 #include "Utils/ActorUtils.h"
 #include "Utils/FileSystem.h"
 #include "Utils/PerfUtils.h"
@@ -72,6 +73,7 @@ namespace DX12Native
         uint64_t allocationBytes = 0, readyValue = 0;
         uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
         std::vector<uint32_t> topologyIndices;
+        CasterBounds bounds;
         // frame is the source pose frame for actors, never the submission
         // frame. Combined frames retain the independent actorSource stamp.
         uint32_t submittedFrame = UINT32_MAX, captureInterval = 1;
@@ -730,6 +732,7 @@ namespace DX12Native
                 mesh.recorded = std::move(packed.recorded);
                 mesh.shading = std::move(packed.shading);
                 mesh.shadingIndices = std::move(packed.shadingIndices);
+                mesh.localBounds = packed.localBounds;
                 mesh.pending.reset();
             }
             if (mesh.blas) {
@@ -933,6 +936,23 @@ namespace DX12Native
                 next->frame = frame; next->scope = scope; next->allowedAge = ActorMaxPoseAge(interval); next->parts = snapshot.parts;
                 next->captureInterval = ActorCaptureInterval(interval); next->submittedFrame = UINT32_MAX;
                 next->vertices = uint32_t(snapshot.vertices.size()); next->triangles = triangleCount;
+                // A weighted skin vertex is a convex combination of its
+                // transformed bind positions. Union conservative per-bone
+                // envelopes; malformed data disables only the bounds test.
+                next->bounds = {};
+                std::vector<CasterBounds> bindBounds(snapshot.bones.size());
+                std::vector<bool> used(snapshot.bones.size(), false);
+                for (const auto& vertex : snapshot.vertices) {
+                    for (size_t i = 0; i < vertex.weights.size(); ++i) {
+                        if (vertex.weights[i] <= 0.0f) continue;
+                        const auto bone = vertex.bones[i];
+                        if (bone >= bindBounds.size()) { next->bounds.reliable = false; continue; }
+                        bindBounds[bone].IncludePoint(vertex.position);
+                        used[bone] = true;
+                    }
+                }
+                for (size_t i = 0; i < bindBounds.size(); ++i)
+                    if (used[i]) next->bounds.Include(CasterBounds::Transform(bindBounds[i], snapshot.bones[i]));
                 if (snapshot.materialSources.size() != snapshot.parts) throw std::runtime_error("Character material part mapping mismatch");
                 next->materialSources = std::make_shared<const std::vector<DX12::PreparedMaterialSource>>(std::move(snapshot.materialSources));
                 next->materials.reset();
@@ -1161,6 +1181,8 @@ namespace DX12Native
                 next->frame = frame; next->scope = scope; next->allowedAge = 0; next->submittedFrame = frame;
                 next->poseRevision = 0; next->capturedQpc = 0;
                 next->actorSource = current && current->Submitted(frame, scope) ? current : nullptr;
+                next->bounds = {};
+                if (next->actorSource) next->bounds.Include(next->actorSource->bounds);
                 next->parts = next->actorSource ? next->actorSource->parts : 0;
                 next->vertices = next->actorSource ? next->actorSource->vertices : 0;
                 next->triangles = next->actorSource ? next->actorSource->triangles : 0;
@@ -1222,6 +1244,7 @@ namespace DX12Native
                     instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                     instance.AccelerationStructure = blas->GetGPUVirtualAddress();
                     instances.push_back(instance); ++next->rigidInstances;
+                    next->bounds.Include(CasterBounds::Transform(mesh.localBounds, mover.transform));
                     shadingOrder.push_back(mover.mesh);
                     materialSources.push_back(mover.material);
                 }
@@ -1299,6 +1322,7 @@ namespace DX12Native
         };
         struct PackedRigidMesh
         {
+            CasterBounds localBounds;
             std::vector<uint32_t> shadingIndices;
             std::vector<float> shading;
             std::shared_ptr<const RigidRecordedBuild> recorded;
@@ -1333,6 +1357,7 @@ namespace DX12Native
                     std::memcpy(v.position.data(), source, sizeof(v.position));
                     if (!Finite(v.position)) throw std::runtime_error("Invalid rigid vertex");
                     positions.push_back(v.position);
+                    result->localBounds.IncludePoint(v.position);
                     if (withShading) {
                         CaptureAttributes(packet->desc, source, v);
                         for (const auto& field : { std::span<const float>(v.position), std::span<const float>(v.normal),
@@ -1423,6 +1448,7 @@ namespace DX12Native
         }
         struct RigidMesh
         {
+            CasterBounds localBounds;
             RE::NiPointer<RE::BSGeometry> geometry;
             std::shared_ptr<RigidPackJob> pending;
             uint64_t reservedShadingBytes = 0;

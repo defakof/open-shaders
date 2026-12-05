@@ -30,6 +30,8 @@ static const uint DirectReceiverValid = 1u, DirectShadowNotRequested = 2u, Direc
 #include "NativeWetness.hlsli"
 #include "Common/LightingCommon.hlsli"
 #include "Common/BRDF.hlsli"
+#include "Common/NativeRayVisibility.hlsli"
+cbuffer CharacterBounds : register(b2) { float4 DynamicCasterMin; float4 DynamicCasterMax; };
 ByteAddressBuffer MaterialLobes : register(t519);
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
 ByteAddressBuffer SpecializedDirectory : register(t521);
@@ -95,11 +97,13 @@ uint TraceResidentVisibility(RayDesc ray, inout uint rays)
     }
     if (CharacterCastersEnabled != 0u) {
         tested = true;
-        ++rays;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-        query.TraceRayInline(CharacterScene, RAY_FLAG_NONE, 0xff, ray);
-        while (query.Proceed()) {}
-        if (query.CommittedStatus() != COMMITTED_NOTHING) return DirectOccluded;
+        if (NativeRayMayIntersectBounds(ray, DynamicCasterMin, DynamicCasterMax)) {
+            ++rays;
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+            query.TraceRayInline(CharacterScene, RAY_FLAG_NONE, 0xff, ray);
+            while (query.Proceed()) {}
+            if (query.CommittedStatus() != COMMITTED_NOTHING) return DirectOccluded;
+        }
     }
     uint evidence = tested ? DirectResidentMiss : 0u;
     if (StaticVisibilityEnabled == 0u || CharacterCastersEnabled == 0u)
@@ -460,6 +464,7 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             [loop] for (uint i=lane; i<min(LightCount,2048u); i+=64u) AdmitTileLight(i);
     }
     GroupMemoryBarrierWithGroupSync();
+    uint laneCategory = 0u, laneRays = 0u;
     if (all(pixel < Size)) {
         uint category = 0u;
         uint rays = 0u;
@@ -470,8 +475,22 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
             Lighting.Store2(outputOffset+16u,uint2(0,0));
             VisibilityEvidence.Store((pixel.y*Size.x+pixel.x)*4u,0u);
         }
-        InterlockedAdd(TileStats[category],1u);
-        InterlockedAdd(TileRays,rays);
+        // All lanes participate below, including pixels outside the viewport.
+        laneCategory = category;
+        laneRays = rays;
+    }
+    const uint validLane = all(pixel < Size) ? 1u : 0u;
+    const uint wave0 = WaveActiveCountBits(validLane != 0u && laneCategory == 0u);
+    const uint wave1 = WaveActiveCountBits(validLane != 0u && laneCategory == 1u);
+    const uint wave2 = WaveActiveCountBits(validLane != 0u && laneCategory == 2u);
+    const uint wave3 = WaveActiveCountBits(validLane != 0u && laneCategory == 3u);
+    const uint waveRays = WaveActiveSum(laneRays);
+    if (WaveIsFirstLane()) {
+        InterlockedAdd(TileStats[0],wave0);
+        InterlockedAdd(TileStats[1],wave1);
+        InterlockedAdd(TileStats[2],wave2);
+        InterlockedAdd(TileStats[3],wave3);
+        InterlockedAdd(TileRays,waveRays);
     }
     GroupMemoryBarrierWithGroupSync();
     uint ignored;

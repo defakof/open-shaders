@@ -11,6 +11,7 @@
 #include "Features/DX12/CharacterPreparationPolicy.h"
 #include "Features/DX12/AccelerationBatchPolicy.h"
 #include "Features/DX12/NativeWorldClusterMask.h"
+#include "Features/DX12/NativeCasterBounds.h"
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -1021,4 +1022,23 @@ TEST_CASE("Native direct light world masks preserve ordered emitter membership",
     CHECK((table[kMaskHeaderWords+cell(spheres[0])] & 2u) == 0u);
     CHECK((table[kMaskHeaderWords+cell(spheres[1])] & 2u) != 0u);
     CHECK((table[kMaskHeaderWords+cell(spheres[1])] & 1u) == 0u);
+}
+
+TEST_CASE("Dynamic caster envelopes retain transformed geometry conservatively", "[dx12][character]")
+{
+    using DX12Native::CasterBounds;
+    CasterBounds local;
+    local.IncludePoint({-1.0f,-2.0f,-3.0f});
+    local.IncludePoint({1.0f,2.0f,3.0f});
+    const auto world = CasterBounds::Transform(local, {1,0,0,10,0,1,0,20,0,0,1,30});
+    REQUIRE(world.Valid());
+    const auto packed = world.Pack();
+    CHECK(packed.lower[3] == 1.0f);
+    CHECK(packed.lower[0] <= 9.0f);
+    CHECK(packed.upper[2] >= 33.0f);
+    CasterBounds uncertain;
+    uncertain.Include(world);
+    uncertain.Include(CasterBounds{});
+    CHECK_FALSE(uncertain.Valid());
+    CHECK(uncertain.Pack().lower[3] == 0.0f);
 }
