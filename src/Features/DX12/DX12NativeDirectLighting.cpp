@@ -93,6 +93,7 @@ namespace DX12Native
 				slot->material.reset();
 				slot->characters.reset();
 				slot->clusters.reset();
+				slot->lights = nullptr;
 			}
 		}
 	}
@@ -216,15 +217,12 @@ namespace DX12Native
 		replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 		replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
 		if (pendingPreparation && pendingPreparation->finished.load(std::memory_order_acquire) &&
-			pendingPreparation->allocator && pendingPreparation->commands && pendingPreparation->lights) {
+			pendingPreparation->allocator && pendingPreparation->commands) {
 			replacement->allocator = std::move(pendingPreparation->allocator);
 			replacement->commands = std::move(pendingPreparation->commands);
-			replacement->lights = std::move(pendingPreparation->lights);
-			replacement->packedLights = std::move(pendingPreparation->packed);
 			pendingPreparation.reset();
 		} else {
 			pendingPreparation.reset();
-			replacement->lights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 			Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
 			Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
 			Eval::Check(replacement->commands->Close());
@@ -232,33 +230,22 @@ namespace DX12Native
 		return replacement;
 	}
 
-	void DirectLightingTrace::QueuePreparation(std::shared_ptr<const std::vector<DirectLightRecord>> prepacked)
+	void DirectLightingTrace::QueuePreparation()
 	{
 		const auto scheduler = DX12::GetTaskScheduler();
 		if (!scheduler || pendingPreparation) return;
 		auto job = std::make_shared<PreparedCommands>();
 		std::weak_ptr<PreparedCommands> weak = job;
 		if (!scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
-			[weak, device = owner.d3d12Device, state = pipeline, prepacked = std::move(prepacked)] {
+			[weak, device = owner.d3d12Device, state = pipeline] {
 				const auto work = weak.lock();
 				if (!work) return;
 				try {
 					Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(work->allocator.put())));
 					Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, work->allocator.get(), state.get(), IID_PPV_ARGS(work->commands.put())));
 					Eval::Check(work->commands->Close());
-					work->lights = Eval::Buffer(device.get(), kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-					if (prepacked && !prepacked->empty() && prepacked->size() <= kLightUploadBytes / sizeof(DirectLightRecord)) {
-						work->packed = *prepacked;
-						void* mapped = nullptr;
-						const D3D12_RANGE noRead{};
-						Eval::Check(work->lights->Map(0, &noRead, &mapped));
-						const auto bytes = work->packed.size() * sizeof(DirectLightRecord);
-						std::memcpy(mapped, work->packed.data(), bytes);
-						const D3D12_RANGE written{ 0, bytes };
-						work->lights->Unmap(0, &written);
-					}
 				} catch (...) {
-					work->commands = nullptr; work->lights = nullptr;
+					work->commands = nullptr;
 				}
 				work->finished.store(true, std::memory_order_release);
 			}))
@@ -266,8 +253,7 @@ namespace DX12Native
 		pendingPreparation = std::move(job);
 	}
 
-	void DirectLightingTrace::Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height,
-		std::shared_ptr<const std::vector<DirectLightRecord>> prepacked)
+	void DirectLightingTrace::Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height)
 	{
 		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride)
 			return;
@@ -280,7 +266,7 @@ namespace DX12Native
 			auto* selected = FindSlot(width, height);
 			if (selected && (!*selected || (*selected)->width != width || (*selected)->height != height)) {
 				if (!pendingPreparation)
-					QueuePreparation(std::move(prepacked));
+					QueuePreparation();
 				if (!pendingPreparation || pendingPreparation->finished.load(std::memory_order_acquire))
 					*selected = AllocateSlot(backend.d3d12Device.get(), width, height);
 			}
@@ -293,7 +279,8 @@ namespace DX12Native
 		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 		std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 		uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled, std::shared_ptr<const CharacterCasterFrame> characters, uint32_t quality,
-		std::shared_ptr<const WorldLightClusterFrame> clusters,std::span<const DirectLightRecord> prepacked)
+		std::shared_ptr<const WorldLightClusterFrame> clusters, std::span<const DirectLightRecord> prepacked,
+		std::shared_ptr<const PublishedDirectLights> published)
 	{
 		CS_GPU_PASS("NativeLighting::Direct");
 		if (!material || (current && current->material == material)) return;
@@ -335,34 +322,50 @@ namespace DX12Native
 			const auto& raster = *slot->material->raster;
 			auto& records = slot->lightScratch;
 			records.clear();
-			uint32_t shadowCount = 0, rejectedCount = 0;
-			records.reserve(std::min(lights.size(), size_t(DX12::kMaxPreparedLights)) * kLightRecordVectors);
+			uint32_t shadowCount = 0, rejectedCount = 0, lightCount = 0;
+			const bool packedComplete = lights.size() <= DX12::kMaxPreparedLights &&
+				prepacked.size() == lights.size() * kLightRecordVectors;
+			bool shared = packedComplete && published && published->Matches(device, prepacked);
 			for (const auto& light : lights) {
-				if (records.size() / kLightRecordVectors >= DX12::kMaxPreparedLights) { ++rejectedCount; continue; }
-				if (!ValidDirectLight(light)) { ++rejectedCount; continue; }
+				if (lightCount >= DX12::kMaxPreparedLights || !ValidDirectLight(light)) { ++rejectedCount; continue; }
+				++lightCount;
 				shadowCount += light.castsShadow ? 1u : 0u;
-				if(prepacked.size()!=lights.size()*kLightRecordVectors)AppendDirectLightRecords(records, light);
-				else {const auto offset=size_t(&light-lights.data())*kLightRecordVectors;
-					records.insert(records.end(),prepacked.begin()+offset,prepacked.begin()+offset+kLightRecordVectors);}
 			}
-			const uint32_t lightCount = uint32_t(records.size() / kLightRecordVectors);
-			// Clusters index exactly the admitted record order. If validation
-			// removed a source, do not consume its incompatible publication.
+			shared = shared && !rejectedCount;
 			slot->clusters = clusters && clusters->table && !rejectedCount && clusters->lightCount == lightCount &&
 				clusters->scope == slot->material->scope && clusters->device.get() == device ? std::move(clusters) : nullptr;
-			// Invalid individual emitters do not invalidate otherwise usable receiver tiles.
-			// SelectedDirectLights remains diagnostic; a zero-light result is not full coverage.
-			if (records.empty()) records.resize(kLightRecordVectors);
-			slot->lightUploadUpdated = records != slot->packedLights;
-			if (slot->lightUploadUpdated) {
-				void* lightUpload = nullptr;
-				const D3D12_RANGE noRead{};
-				Eval::Check(slot->lights->Map(0, &noRead, &lightUpload));
-				const auto writtenBytes = records.size() * sizeof(records.front());
-				std::memcpy(lightUpload, records.data(), writtenBytes);
-				const D3D12_RANGE written{0, writtenBytes};
-				slot->lights->Unmap(0, &written);
-				slot->packedLights.swap(records);
+			slot->lightUploadUpdated = false;
+			if (shared) {
+				slot->lights = published->buffer;
+			} else {
+				records.reserve(std::max<size_t>(1, lightCount) * kLightRecordVectors);
+				for (const auto& light : lights) {
+					if (records.size() / kLightRecordVectors >= DX12::kMaxPreparedLights) break;
+					if (!ValidDirectLight(light)) continue;
+					if (!packedComplete) AppendDirectLightRecords(records, light);
+					else {
+						const auto offset = size_t(&light - lights.data()) * kLightRecordVectors;
+						records.insert(records.end(), prepacked.begin() + offset, prepacked.begin() + offset + kLightRecordVectors);
+					}
+				}
+				if (records.empty()) records.resize(kLightRecordVectors);
+				if (!slot->localLights) {
+					slot->localLights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+					slot->localLights->SetName(L"NativeLighting::LocalEmitterUpload");
+					slot->packedLights.clear();
+				}
+				slot->lights = slot->localLights;
+				slot->lightUploadUpdated = records != slot->packedLights;
+				if (slot->lightUploadUpdated) {
+					void* lightUpload = nullptr;
+					const D3D12_RANGE noRead{};
+					Eval::Check(slot->lights->Map(0, &noRead, &lightUpload));
+					const auto writtenBytes = records.size() * sizeof(records.front());
+					std::memcpy(lightUpload, records.data(), writtenBytes);
+					const D3D12_RANGE written{0, writtenBytes};
+					slot->lights->Unmap(0, &written);
+					slot->packedLights.swap(records);
+				}
 			}
 			slot->shadowLightCount = shadowCount;
 			slot->rejectedLightCount = rejectedCount;

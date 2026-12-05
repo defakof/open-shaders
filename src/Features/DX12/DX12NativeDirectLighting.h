@@ -23,6 +23,19 @@ namespace DX12Native
 		DirectResidentMiss = 8u, DirectVisibilityUnavailable = 16u
 	};
 
+	/** @brief Immutable CPU/GPU emitter records from the same NativeLLF publication. */
+	struct PublishedDirectLights
+	{
+		std::vector<DirectLightRecord> records;
+		winrt::com_ptr<ID3D12Device> device;
+		winrt::com_ptr<ID3D12Resource> buffer;
+		bool Matches(ID3D12Device* requested, std::span<const DirectLightRecord> packed) const
+		{
+			return buffer && device.get() == requested && !packed.empty() &&
+				packed.data() == records.data() && packed.size() == records.size();
+		}
+	};
+
 	/** @brief Fenced packed diffuse/specular radiance with independent visibility evidence. */
 	struct DirectLightingFrame
 	{
@@ -36,7 +49,7 @@ namespace DX12Native
 		std::shared_ptr<const CharacterCasterFrame> characters;
 		std::shared_ptr<const WorldLightClusterFrame> clusters;
 		winrt::com_ptr<ID3D12Resource> emptyClusterTable;
-		winrt::com_ptr<ID3D12Resource> samples, visibility, lights, camera, counters, readback, counterInit;
+		winrt::com_ptr<ID3D12Resource> samples, visibility, lights, localLights, camera, counters, readback, counterInit;
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
 		winrt::com_ptr<ID3D12GraphicsCommandList> commands;
@@ -68,15 +81,15 @@ namespace DX12Native
 		~DirectLightingTrace();
 		void Poll(uint32_t frame);
 		/** @brief Prepare a free output slot without consuming material or camera inputs. */
-		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height,
-			std::shared_ptr<const std::vector<DirectLightRecord>> prepacked = {});
+		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height);
 		void Reset() { pendingPreparation.reset(); current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
 		void Dispatch(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 			uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled = false,
 			std::shared_ptr<const CharacterCasterFrame> characters = nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<const WorldLightClusterFrame> clusters = nullptr,
-			std::span<const DirectLightRecord> prepacked = {});
+			std::span<const DirectLightRecord> prepacked = {},
+			std::shared_ptr<const PublishedDirectLights> published = {});
 		std::shared_ptr<const DirectLightingFrame> Get(uint32_t frame) const
 		{
 			return current && current->frame == frame && current->readyFence &&
@@ -99,12 +112,10 @@ namespace DX12Native
 			std::atomic<bool> finished{ false };
 			winrt::com_ptr<ID3D12CommandAllocator> allocator;
 			winrt::com_ptr<ID3D12GraphicsCommandList> commands;
-			winrt::com_ptr<ID3D12Resource> lights;
-			std::vector<DirectLightRecord> packed;
 		};
 		std::shared_ptr<PreparedCommands> pendingPreparation;
 		std::shared_ptr<DirectLightingFrame> AllocateSlot(ID3D12Device* device, uint32_t width, uint32_t height);
-		void QueuePreparation(std::shared_ptr<const std::vector<DirectLightRecord>> prepacked);
+		void QueuePreparation();
 		GraphicsBackend owner;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;

@@ -432,8 +432,7 @@ void DX12NativeScene::PrepareFullNativeDirect(uint32_t frame)
 		size.x > float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) || size.y > float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION))
 		return;
 	if (!fullNativeDirect) fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
-	fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y),
-		globals::features::nativeLLF.PeekPackedLights(CurrentAttachedScope()));
+	fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y));
 }
 
 void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
@@ -501,7 +500,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	fullNativeDirect->Dispatch(*backend, material, lights->points, lights->available,
 		lights->directional, uint32_t(viewport.x), uint32_t(viewport.y),
 		globals::features::foliageLighting.loaded && globals::features::foliageLighting.GetCommonBufferData().EnableFoliageScattering != 0,
-		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters, lights->packedPoints);
+		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters, lights->packedPoints, lights->packedUpload);
 }
 
 void DX12NativeScene::ResetFullNativeEnvironment()

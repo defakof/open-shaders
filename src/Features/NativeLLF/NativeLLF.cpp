@@ -380,6 +380,7 @@ namespace NativeLLF
         std::shared_ptr<const PreparedCache> prepared;
         std::vector<Light> points;
         std::vector<DX12Native::DirectLightRecord> packed;
+        std::shared_ptr<const DX12Native::PublishedDirectLights> packedUpload;
         std::shared_ptr<const DX12Native::WorldLightClusterFrame> clusters;
     };
 
@@ -734,6 +735,29 @@ namespace NativeLLF
         }
         void PublishPacked()
         {
+            const auto prior=owner->ready.load(std::memory_order_acquire);
+            if(prior&&prior->packedUpload&&prior->packedUpload->buffer&&
+                prior->packedUpload->device.get()==observation->device.get()&&prior->packedUpload->records==result->packed) {
+                result->packedUpload=prior->packedUpload;
+                result->packed.clear();
+            } else {
+                auto upload=std::make_shared<DX12Native::PublishedDirectLights>();
+                upload->records=std::move(result->packed);
+                upload->device=observation->device;
+                if(upload->device&&!upload->records.empty()&&!GraphicsBackend::NativeDeviceLost()) {
+                    try {
+                        using Eval=DX12Native::NativeMaterialEvaluation;
+                        DX12Native::VideoMemoryBudget budget;
+                        const auto desc=CD3DX12_RESOURCE_DESC::Buffer(upload->records.size()*sizeof(DX12Native::DirectLightRecord));
+                        const auto bytes=upload->device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+                        if(bytes!=UINT64_MAX&&bytes<=budget.Query(upload->device.get(),0).effectiveBytes) {
+                            upload->buffer=Eval::Table(upload->device.get(),upload->records);
+                            upload->buffer->SetName(L"NativeLLF::PublishedEmitters");
+                        }
+                    } catch(...) { upload->buffer=nullptr; }
+                }
+                result->packedUpload=std::move(upload);
+            }
             if(observation->device&&!spheres.empty())result->clusters=owner->clusterWorker.Update(observation->device.get(),result->scope,std::move(spheres),result->preparedCount);
             owner->Complete(std::move(result));
         }
@@ -762,6 +786,7 @@ namespace NativeLLF
     return {{"inventoryObservedFrame",ready?ready->frame:UINT32_MAX},{"inventoryContextEpoch",ready?ready->contextEpoch:0ull},
         {"inventoryReusedInputs",ready?ready->reused:0u},{"inventoryChangedInputs",ready?ready->changed:0u},
         {"inventoryPreparedCount",ready?ready->preparedCount:0u},{"inventoryClustersReady",ready&&bool(ready->clusters)},
+        {"inventoryGpuEmittersReady",ready&&ready->packedUpload&&bool(ready->packedUpload->buffer)},
         {"authoredLightRecords",metadata.size()},{"authoredLightRejected",metadataRejected},
         {"particleSnapshotFrame",currentPluginFrame},{"particleEmitters",current.size()},
         {"preparedInputs",preparedInputCount.load()},{"directInputs",directInputCount.load()},
@@ -959,17 +984,6 @@ namespace NativeLLF
         }catch(...){logger::warn("[NativeLLF] Engine observation failed");}
     }
 
-    std::shared_ptr<const std::vector<DX12Native::DirectLightRecord>> Producer::PeekPackedLights(uint32_t scope) const
-    {
-        const auto state=inventoryState.load(std::memory_order_acquire);
-        if(!state||!scope||state->scope!=scope)return {};
-        const auto candidate=state->ready.load(std::memory_order_acquire);
-        if(!candidate||candidate->scope!=scope||candidate->cell!=state->currentCell.load(std::memory_order_acquire)||
-            candidate->scene!=state->scene||candidate->contextEpoch!=state->contextEpoch.load(std::memory_order_acquire)||
-            candidate->settings!=globals::features::dx12NativeScene.GetFullNativeLightSettings())return {};
-        return {candidate,&candidate->packed};
-    }
-
     std::shared_ptr<const DirectInputFrame> Producer::CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid,uint32_t scope,
         uint64_t geometryRevision,uint32_t frame,bool opaqueReady,ID3D12Device* clusterDevice)
     {
@@ -997,7 +1011,8 @@ namespace NativeLLF
         if(selectedInventory){
             const auto& source=*selectedInventory;
             result.observedFrame=source.frame;result.inventoryLease=selectedInventory;
-            result.points=source.points;result.packedPoints=source.packed;
+            result.points=source.points;result.packedUpload=source.packedUpload;
+            if(result.packedUpload)result.packedPoints=result.packedUpload->records;
             result.preparedCount=source.preparedCount;result.rejectedPoints=source.rejected;result.clusters=source.clusters;
             result.available=true;
             preparedInputCount=uint32_t(source.prepared->lights.size());directInputCount=uint32_t(result.points.size());

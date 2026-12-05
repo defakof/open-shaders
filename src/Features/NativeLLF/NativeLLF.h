@@ -26,6 +26,7 @@ namespace NativeLLF
 		std::shared_ptr<const void> inventoryLease; // Retains the immutable worker publication behind both spans.
 		std::span<const DX12Native::DirectPointLight> points;
 		std::span<const DX12Native::DirectLightRecord> packedPoints;
+		std::shared_ptr<const DX12Native::PublishedDirectLights> packedUpload;
 		uint32_t rejectedPoints = 0, preparedCount = 0;
 		DX12Native::DirectDirectionalLight directional;
 		std::shared_ptr<const DX12Native::WorldLightClusterFrame> clusters;
@@ -46,7 +47,6 @@ namespace NativeLLF
 		void OnSceneTransitionReset(bool opening) override { if (opening) { ResetParticleInput(); ResetSpatialInput(); } }
 		std::optional<ParticleInput::Observation> ObserveParticlePass(RE::BSRenderPass* pass);
 		void ObserveFrame(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint32_t frame, ID3D12Device* clusterDevice);
-		std::shared_ptr<const std::vector<DX12Native::DirectLightRecord>> PeekPackedLights(uint32_t scope) const;
 		std::shared_ptr<const DirectInputFrame> CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady, ID3D12Device* clusterDevice = nullptr);
 
 	private:

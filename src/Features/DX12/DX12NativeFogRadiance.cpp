@@ -228,7 +228,9 @@ namespace DX12Native {
                 void* mapped=nullptr; const D3D12_RANGE noRead{};
                 Eval::Check(slot->upload->Map(0,&noRead,&mapped));
                 std::memcpy(mapped,&constants,sizeof(constants));
-                if (count) std::memcpy(static_cast<std::byte*>(mapped)+lightOffset,in.inventory->packedPoints.data(),
+                const auto& shared=in.inventory->packedUpload;
+                const bool sharedLights=shared&&shared->Matches(d,in.inventory->packedPoints);
+                if (count&&!sharedLights) std::memcpy(static_cast<std::byte*>(mapped)+lightOffset,in.inventory->packedPoints.data(),
                     in.inventory->packedPoints.size()*sizeof(DirectLightRecord));
                 slot->upload->Unmap(0,nullptr);
 
@@ -255,7 +257,7 @@ namespace DX12Native {
                 ID3D12DescriptorHeap* heaps[]{slot->descriptors.get()};
                 cmd->SetDescriptorHeaps(1,heaps); cmd->SetComputeRootSignature(root.get());
                 cmd->SetComputeRootConstantBufferView(0,slot->upload->GetGPUVirtualAddress());
-                cmd->SetComputeRootShaderResourceView(1,slot->upload->GetGPUVirtualAddress()+lightOffset);
+                cmd->SetComputeRootShaderResourceView(1,sharedLights?shared->buffer->GetGPUVirtualAddress():slot->upload->GetGPUVirtualAddress()+lightOffset);
                 const auto& clusters=in.inventory->clusters;
                 const bool validClusters=clusters && clusters->table && clusters->device.get()==d &&
                     clusters->scope==in.scene->scope && clusters->lightCount==count;
