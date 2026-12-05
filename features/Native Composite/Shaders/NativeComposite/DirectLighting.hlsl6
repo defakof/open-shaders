@@ -452,13 +452,13 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint2 pixel = id.xy;
     float3 world, cameraWorld;
     bool receiver = Reconstruct(pixel, world, cameraWorld);
-    const float3 lo = receiver ? world : float3(3.402823e38,3.402823e38,3.402823e38);
-    const float3 hi = receiver ? world : float3(-3.402823e38,-3.402823e38,-3.402823e38);
+    const float3 receiverLo = receiver ? world : float3(3.402823e38,3.402823e38,3.402823e38);
+    const float3 receiverHi = receiver ? world : float3(-3.402823e38,-3.402823e38,-3.402823e38);
     if (lane == 0u) { TileCount = 0u; TileWaveCount = 0u; TileRays = 0u; }
     if (lane < 4u && CollectStats != 0u) TileStats[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const float3 waveLo = WaveActiveMin(lo);
-    const float3 waveHi = WaveActiveMax(hi);
+    const float3 waveLo = WaveActiveMin(receiverLo);
+    const float3 waveHi = WaveActiveMax(receiverHi);
     if (WaveIsFirstLane()) {
         uint index;
         InterlockedAdd(TileWaveCount,1u,index);

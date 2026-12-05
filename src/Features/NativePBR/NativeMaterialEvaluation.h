@@ -68,7 +68,7 @@ namespace DX12Native
 		bool hasMeshVariation=false;
 		bool hasAuthoredEnvironment=false;
 		std::vector<std::array<uint32_t,12>> rasterLandscapeBindingRows;
-		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
+		winrt::com_ptr<ID3D12DescriptorHeap> descriptors; // Immutable CPU-only source for consumer heaps.
 		uint64_t revision = 0, textureBytes = 0;
 		uint32_t recordCount = 0;
 		uint32_t instanceCount = 0, residentRecipes = 0, failedTextures = 0, reusedTextures = 0, archiveTextures = 0;
@@ -87,8 +87,7 @@ namespace DX12Native
 		std::map<std::string, uint32_t> failureReasons;
 		std::vector<std::pair<std::string, std::string>> failedExamples;
 
-		// Rebuild SRVs from immutable texture resources; shader-visible heaps are
-		// not legal CopyDescriptors sources. All material consumers share this view ABI.
+		// All native material consumers share the immutable texture-view ABI.
 		static void WriteTextureView(ID3D12Device* device, const Texture* texture, bool srgb, D3D12_CPU_DESCRIPTOR_HANDLE handle)
 		{
 			if (texture && srgb && DirectX::MakeSRGB(texture->format) == texture->format) texture = nullptr;
@@ -103,6 +102,11 @@ namespace DX12Native
 
 		void WriteTextureViews(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE start) const
 		{
+			if (descriptors) {
+				device->CopyDescriptorsSimple(NativePBR::kGpuTextureDescriptorCapacity, start,
+					descriptors->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+				return;
+			}
 			const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			for (uint32_t i = 0; i < NativePBR::kGpuTextureDescriptorCapacity; ++i) {
 				const auto pool = i % NativePBR::kGpuTexturePoolCapacity;
@@ -320,7 +324,7 @@ namespace DX12Native
 			result->revision = prepared.materialRevision?prepared.materialRevision:prepared.geometryRevision;
 			result->instanceCount = uint32_t(prepared.bindings.size());
 			const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-				NativePBR::kGpuTextureDescriptorCapacity, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+				NativePBR::kGpuTextureDescriptorCapacity, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
 			Check(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(result->descriptors.put())));
 			const auto start = result->descriptors->GetCPUDescriptorHandleForHeapStart();
 			const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

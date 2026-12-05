@@ -212,7 +212,7 @@ namespace DX12Native
 		replacement->camera = Eval::Buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 		replacement->emptyClusterTable = Eval::Table(device, std::vector<uint32_t>(WorldClusters::kMaskHeaderWords, 0u));
 		replacement->counters = Eval::Buffer(device, kCounterBytes, D3D12_HEAP_TYPE_DEFAULT,
-			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 		replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 		replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
 		if (pendingPreparation && pendingPreparation->finished.load(std::memory_order_acquire) &&
@@ -383,8 +383,7 @@ namespace DX12Native
 			const auto gpu = slot->descriptors->GetGPUDescriptorHandleForHeapStart();
 			const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			const auto cap = NativePBR::kGpuTextureDescriptorCapacity;
-			// Shader-visible heaps cannot be descriptor-copy sources. Recreate views
-			// from the immutable material evaluation, retaining the same resources.
+			// Copy the immutable CPU material descriptor publication into this slot.
 			slot->material->rasterMaterialEvaluation->WriteTextureViews(device, cpu);
 			D3D12_SHADER_RESOURCE_VIEW_DESC depthView{};
 			depthView.Format = DXGI_FORMAT_R32_FLOAT;
@@ -430,10 +429,13 @@ namespace DX12Native
 			const auto dynamicBounds = slot->characters ? slot->characters->bounds.Pack() : CasterBounds::Packed{};
 			static_assert(sizeof(dynamicBounds) == 8 * sizeof(uint32_t));
 			command->SetComputeRoot32BitConstants(21, 8, &dynamicBounds, 0);
-			if (collectStats)
+			if (collectStats) {
+				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+				command->ResourceBarrier(1, &counterStart);
 				command->CopyBufferRegion(slot->counters.get(), 0, slot->counterInit.get(), 0, kCounterBytes);
-			const auto counterUav = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-			command->ResourceBarrier(1, &counterUav);
+				const auto counterUav = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				command->ResourceBarrier(1, &counterUav);
+			}
 			const auto depthStart = CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 			command->ResourceBarrier(1, &depthStart);
 			if (!fresh) {
@@ -455,10 +457,7 @@ namespace DX12Native
 				const auto counterEnd = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
 				command->ResourceBarrier(1, &counterEnd);
 				command->CopyBufferRegion(slot->readback.get(), 0, slot->counters.get(), 0, kCounterBytes);
-				const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-				command->ResourceBarrier(1, &restore);
-			} else {
-				const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+				const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 				command->ResourceBarrier(1, &restore);
 			}
 			Eval::Check(command->Close());

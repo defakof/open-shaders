@@ -202,7 +202,10 @@ namespace DX12Native
 				(seed || unavailableRaster->poolTextures.empty())) return unavailableRaster;
 			auto result=std::make_shared<Eval>();
 			result->revision=++nextRasterRevision;
-			if (seed) result->poolTextures=seed->poolTextures;
+			if (seed) {
+				result->poolTextures=seed->poolTextures;
+				result->descriptors=seed->descriptors;
+			}
 			result->records=Eval::Table(device,std::vector<NativePBR::GpuMaterialRecord>(1));
 			result->bindings=Eval::Table(device,std::vector<NativePBR::GpuDrawBinding>{
 				NativePBR::PackGpuDrawBinding(0,0,UINT32_MAX,0)});
