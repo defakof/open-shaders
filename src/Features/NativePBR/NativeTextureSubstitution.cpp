@@ -40,6 +40,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -521,7 +522,12 @@ namespace NativePBR
 
         template<class P> void ReplaceWater(P& field)
         {
-            auto* source=field?netimmerse_cast<RE::NiSourceTexture*>(field.get()):nullptr;
+            if(!field) return;
+            RE::NiSourceTexture* source=nullptr;
+            if constexpr(std::is_convertible_v<decltype(field.get()),RE::NiSourceTexture*>)
+                source=field.get();
+            else
+                source=netimmerse_cast<RE::NiSourceTexture*>(field.get());
             if(!source || !source->name.c_str()) return;
             if(IsDummy(source->name.c_str())) return;
             const auto path=Canonical(source->name.c_str());
