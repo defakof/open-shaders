@@ -11,6 +11,7 @@ Texture2D<float4> WaterReflection : register(t5);
 TextureCube<float4> WaterEnvironment : register(t6);
 RaytracingAccelerationStructure WaterScene : register(t7);
 ByteAddressBuffer WaterLights : register(t8);
+Texture2D<float4> WaterRefracted : register(t9);
 SamplerState WaterSampler : register(s0);
 RWTexture2D<float4> Scene : register(u0);
 
@@ -130,7 +131,7 @@ void ComposeWater(uint2 pixel)
     const float3 v=normalize(-receiver);
     // Match the native DXR/SSR flat-water receiver. Waves are a later extension.
     float3 n=NativeWaterNormal(underwater);
-    float fresnel=NativeWaterFresnel(n,v);
+    float fresnel=NativeWaterInterfaceFresnel(n,v,underwater);
     float3 bottom=0;
     const bool validBottom=isfinite(depth)&&depth>0.0&&depth<1.0&&WaterReceiver(pixel,depth,bottom)&&
         dot(bottom,normalize(receiver))>=length(receiver)-0.01;
@@ -155,6 +156,10 @@ void ComposeWater(uint2 pixel)
         uint2 rp=min(uint2((float2(pixel)+0.5)*float2(rw,rh)/float2(Size)),uint2(rw,rh)-1u);
         float4 rt=WaterReflection.Load(int3(rp,0));
         if(rt.a>0.0 && all(isfinite(rt))) reflection=DecodeWaterRadiance(rt.rgb,ReflectionEncoding);
+        // Refraction is independently valid. If no resident hit can be
+        // evaluated, preserve the native opaque bottom snapshot response.
+        float4 transmitted=WaterRefracted.Load(int3(rp,0));
+        if(transmitted.a>0.0&&all(isfinite(transmitted)))diffuse=DecodeWaterRadiance(transmitted.rgb,ReflectionEncoding);
     }
     float3 specular=WaterPointSpecular(receiver+PositionAdjust.xyz,n,v,NativeWaterSpecularPower)*fresnel;
     if(!interior && !underwater && SunDirection.w!=0.0){

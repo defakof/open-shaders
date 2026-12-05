@@ -7,6 +7,8 @@
 #endif
 #include "NativeIndirectBRDF.hlsli"
 #include "NativeEnvironmentColor.hlsli"
+#include "NativeWaterMaterial.hlsli"
+#include "NativeWaterRay.hlsli"
 
 ByteAddressBuffer Materials : register(t0);
 ByteAddressBuffer AuthoredEnvironment : register(t1,space2);
@@ -30,6 +32,7 @@ cbuffer SpecializedLightingInputs : register(b0,space2) { uint SpecializedCapaci
 ByteAddressBuffer MaterialLobes : register(t522);
 #endif
 RaytracingAccelerationStructure CharacterScene : register(t523);
+RaytracingAccelerationStructure WaterScene : register(t0,space3);
 ByteAddressBuffer SSRDirect : register(t524);
 ByteAddressBuffer SSRRayIdentity : register(t525);
 ByteAddressBuffer SSRTokenTable : register(t526);
@@ -87,10 +90,11 @@ cbuffer IndirectInputs : register(b0)
     uint CharacterMoverCount;
     uint MaterialLobePitch;
     uint AuthoredEnvironmentEnabled;
-    uint CharacterPadding;
+    uint WaterSceneEnabled;
     float4 NativeFresnelControls,NativeFresnelScalars;
 };
 #include "NativeSecondaryReflection.hlsli"
+#include "NativeWaterOpticalTrace.hlsli"
 
 float Luminance(float3 c) { return dot(c, float3(0.2125, 0.7154, 0.0721)); }
 float3 SaturateColor(float3 c, float amount) { return max(0.0, lerp(Luminance(c).xxx, c, amount)); }
@@ -221,6 +225,33 @@ bool SSREvidence(uint2 p, out uint2 identity)
     identity=uint2(hit.x,hit.y&0x7fffffffu);
     return all(hit!=0xffffffffu) && all(SSRTokenTable.Load2((token-1u)*8u)==identity);
 }
+float3 ShadeWaterInterface(uint2 receiver,float3 position,float3 incident,uint lobe,float incidentDistance,out bool valid)
+{
+    const bool underwater=incident.z>0;
+    const float3 normal=NativeWaterNormal(underwater);
+    const float fresnel=NativeWaterInterfaceFresnel(normal,-incident,underwater);
+    NativeWaterSecondaryContext context={InstanceCount,CharacterCastersEnabled,SecondaryLightCount,SecondaryFoliage,
+        SecondaryMaterialControls,SecondaryProjectionRows,CharacterVertexCount,CharacterTriangleCount,
+        CharacterPartCount,CharacterMoverCount,FrameIndex,QualityMode,SecondarySunDirection,SecondarySunRadiance};
+    const float3 reflected=reflect(incident,normal);
+    float3 reflection=0,transmission=0;
+    float distance;
+    valid=TraceWaterOpaqueRadiance(WaterOpticalRay(position,normal,reflected),receiver,lobe,context,reflection,distance);
+    if(!valid&&EnvironmentMipCount!=0u){reflection=CubemapSpecularMiss(reflected,0.0);valid=true;}
+    if(underwater&&distance<3.0e38)reflection=NativeWaterTransmission(reflection,distance);
+    float3 transmitted;
+    if(NativeWaterRefraction(incident,normal,underwater,transmitted)){
+        float3 bottom;
+        if(TraceWaterOpaqueRadiance(WaterOpticalRay(position,-normal,transmitted),receiver,lobe,context,bottom,distance)){
+            transmission=underwater?bottom:NativeWaterTransmission(bottom,distance+0.5);
+            valid=true;
+        }else if(underwater&&EnvironmentMipCount!=0u){
+            transmission=CubemapSpecularMiss(transmitted,0.0);valid=true;
+        }
+    }
+    float3 result=lerp(transmission,reflection,fresnel);
+    return underwater?NativeWaterTransmission(result,incidentDistance):result;
+}
 float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 direction,float roughness,uint lobe,float3 fallback,out bool resolved)
 {
     resolved=EnvironmentMipCount!=0u;
@@ -250,8 +281,15 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
     }
     const bool staticHit=query.CommittedStatus()==COMMITTED_TRIANGLE_HIT;
     const float distance=staticHit?query.CommittedRayT():ray.TMax;
-    if(CharacterCastersEnabled!=0u && distance>ray.TMin) {
-        ray.TMax=distance;
+    float waterDistance=distance;
+    bool waterHit=false;
+    if(WaterSceneEnabled!=0u&&distance>ray.TMin){
+        RayDesc waterRay=ray;waterRay.TMax=distance;
+        waterHit=TraceNativeWater(WaterScene,waterRay,waterDistance);
+    }
+    const float nearest=waterHit?waterDistance:distance;
+    if(CharacterCastersEnabled!=0u && nearest>ray.TMin) {
+        ray.TMax=nearest;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> character;
         character.TraceRayInline(CharacterScene,RAY_FLAG_NONE,0xff,ray);
         while(character.Proceed()) {}
@@ -272,6 +310,16 @@ float3 ResolveRayReflection(uint2 receiver,float3 world,float3 normal,float3 dir
             }
             return fallback;
         }
+    }
+    if(waterHit){
+        if(nearestUnknown<waterDistance)return fallback;
+        bool valid=false;
+        float3 water=ShadeWaterInterface(receiver,ray.Origin+d*waterDistance,d,lobe,waterDistance,valid);
+        if(valid&&all(isfinite(water))){
+            resolved=true;
+            return EnvironmentMipCount!=0u?lerp(fallback,water,saturate(1.0-roughness)):water;
+        }
+        return fallback;
     }
     if(!staticHit || (EnvironmentMipCount==0u && nearestUnknown<distance)) return fallback;
     const uint2 committed=uint2(query.CommittedInstanceID(),query.CommittedPrimitiveIndex());

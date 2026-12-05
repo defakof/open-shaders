@@ -19,7 +19,7 @@ namespace NativeCubemaps
         // transitioning color, using the producer queue to serialize transitions.
         struct ReflectionFrame
         {
-            winrt::com_ptr<ID3D12Resource> color;
+            winrt::com_ptr<ID3D12Resource> color,transmission;
             winrt::com_ptr<ID3D12Fence> readyFence;
             winrt::com_ptr<ID3D12CommandQueue> queue;
             uint64_t readyValue=0, waterGeometryRevision=0;

@@ -2,6 +2,8 @@
 #include "Features/NativeIBL/NativeIBLPolicy.h"
 #include "DX12GpuRetirement.h"
 #include "DX12FullNativeRasterEvidence.h"
+#include "DX12NativeScene.h"
+#include "Globals.h"
 #include "GpuPass.h"
 #include "Utils/FileSystem.h"
 
@@ -43,6 +45,7 @@ namespace DX12Native
         constexpr UINT kCharacterTextureOffset = 6 + NativePBR::kGpuTextureDescriptorCapacity + kProjectedTextureCapacity;
         constexpr UINT kSceneDescriptor = kCharacterTextureOffset + NativePBR::kGpuTextureDescriptorCapacity;
         constexpr UINT kCharacterSceneDescriptor = kSceneDescriptor + 1u;
+        constexpr UINT kWaterSceneDescriptor = kCharacterSceneDescriptor + 1u;
 
         void BuildPipeline(ID3D12Device* device, const std::filesystem::path& path, UINT count, CD3DX12_ROOT_PARAMETER* parameters,
             winrt::com_ptr<ID3D12RootSignature>& root, winrt::com_ptr<ID3D12PipelineState>& pipeline)
@@ -129,7 +132,7 @@ namespace DX12Native
             }
             if (GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
                 if (release && slot.use_count() == 1) { slot.reset(); continue; }
-                slot->material.reset(); slot->environment.reset(); slot->characters.reset(); slot->ssrDirect.reset();
+                slot->material.reset(); slot->environment.reset(); slot->characters.reset(); slot->ssrDirect.reset(); slot->waterScene.reset();
                 slot->baseSH.reset(); slot->skySH.reset();
             }
         }
@@ -174,14 +177,14 @@ namespace DX12Native
         ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 527, 0, 4 + NativePBR::kGpuTextureDescriptorCapacity);
         ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1+kProjectedTextureCapacity,530,0,5+NativePBR::kGpuTextureDescriptorCapacity);
         ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,NativePBR::kGpuTextureDescriptorCapacity,4,1,kCharacterTextureOffset);
-        CD3DX12_ROOT_PARAMETER parameters[28];
+        CD3DX12_ROOT_PARAMETER parameters[29];
         parameters[0].InitAsShaderResourceView(0);
         parameters[1].InitAsDescriptorTable(6, ranges);
         parameters[2].InitAsShaderResourceView(2);
         parameters[3].InitAsShaderResourceView(3);
         parameters[4].InitAsUnorderedAccessView(0);
         parameters[5].InitAsConstantBufferView(0);
-        CD3DX12_DESCRIPTOR_RANGE sceneRange, characterSceneRange;
+        CD3DX12_DESCRIPTOR_RANGE sceneRange, characterSceneRange, waterSceneRange;
         sceneRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,6);
         characterSceneRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,523);
         parameters[6].InitAsDescriptorTable(1,&sceneRange);
@@ -203,6 +206,8 @@ namespace DX12Native
         parameters[25].InitAsShaderResourceView(517,1);
         parameters[26].InitAsShaderResourceView(518,1);
         parameters[27].InitAsConstants(3,1,1);
+        waterSceneRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,3);
+        parameters[28].InitAsDescriptorTable(1,&waterSceneRange);
         winrt::com_ptr<ID3D12RootSignature> pr, ir;
         winrt::com_ptr<ID3D12PipelineState> pp, ip;
         winrt::com_ptr<ID3D12Fence> fence;
@@ -309,7 +314,7 @@ namespace DX12Native
                 replacement->samples->SetName(L"NativeLighting::IndirectDiffuseSpecular");
                 replacement->constants = Eval::Buffer(device, 768, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                 D3D12_DESCRIPTOR_HEAP_DESC heap{};
-                heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; heap.NumDescriptors = kCharacterSceneDescriptor + 1u; heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; heap.NumDescriptors = kWaterSceneDescriptor + 1u; heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
                 Eval::Check(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(replacement->descriptors.put())));
                 Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
                 Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
@@ -323,6 +328,7 @@ namespace DX12Native
             const bool hasSecondary = slot->material->HasSecondaryGeometry();
             slot->screenSpaceReflections = hasSecondary && bool(slot->ssrDirect) && (available & IndirectSpecular);
             if (!hasSecondary) slot->ssrDirect.reset();
+            slot->waterScene=slot->screenSpaceReflections?globals::features::dx12NativeScene.GetPublishedWaterScene(slot->material->scope):nullptr;
             slot->frame = slot->material->frame; slot->quality = SanitizeNativeQuality(quality); slot->available = available;
             slot->timingPending=false;
             if(slot->frame%120u==0u && !slot->timingReadback) {
@@ -369,8 +375,10 @@ namespace DX12Native
             accelerationView.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             accelerationView.RaytracingAccelerationStructure.Location=scene ? scene->acceleration->GetGPUVirtualAddress() : 0u;
             device->CreateShaderResourceView(nullptr,&accelerationView,cpu(kSceneDescriptor));
-            if (slot->characters) accelerationView.RaytracingAccelerationStructure.Location=slot->characters->acceleration->GetGPUVirtualAddress();
+            accelerationView.RaytracingAccelerationStructure.Location=slot->characters?slot->characters->acceleration->GetGPUVirtualAddress():0u;
             device->CreateShaderResourceView(nullptr,&accelerationView,cpu(kCharacterSceneDescriptor));
+            accelerationView.RaytracingAccelerationStructure.Location=slot->waterScene?slot->waterScene->acceleration->GetGPUVirtualAddress():0u;
+            device->CreateShaderResourceView(nullptr,&accelerationView,cpu(kWaterSceneDescriptor));
             const auto characterView = slot->characters ? slot->characters->Reflections() : CharacterCasterFrame::ReflectionView{};
             const auto* actor = characterView.actor;
             const auto* player = characterView.player;
@@ -416,7 +424,7 @@ namespace DX12Native
                 slot->ssrDirect && slot->ssrDirect->foliageScattering ? 1u : 0u,
                 slot->skySH ? 1u : 0u,
                 (slot->material->materialPolicy<<2u) | (uint32_t(slot->material->parallaxShadows)<<1u),
-                projection?projection->rowCount:0u, actor?actor->vertices:0u, actor?actor->triangles:0u, actor?actor->parts:0u, characterView.moverCount, slot->material->materialLobeRowPitch, {slot->material->HasAuthoredEnvironment()?1u:0u,0u}, slot->material->fresnel };
+                projection?projection->rowCount:0u, actor?actor->vertices:0u, actor?actor->triangles:0u, actor?actor->parts:0u, characterView.moverCount, slot->material->materialLobeRowPitch, {slot->material->HasAuthoredEnvironment()?1u:0u,slot->waterScene?1u:0u}, slot->material->fresnel };
             void* mapped = nullptr; const D3D12_RANGE noRead{};
             Eval::Check(slot->constants->Map(0, &noRead, &mapped));
             std::memcpy(mapped, &constants, sizeof(constants)); slot->constants->Unmap(0, nullptr);
@@ -458,6 +466,7 @@ namespace DX12Native
             cmd->SetComputeRootShaderResourceView(26,player?player->indices->GetGPUVirtualAddress():materialAddress);
             const uint32_t playerCounts[]{player?player->vertices:0u,player?player->triangles:0u,player?player->parts:0u};
             cmd->SetComputeRoot32BitConstants(27,3,playerCounts,0);
+            cmd->SetComputeRootDescriptorTable(28,gpu(kWaterSceneDescriptor));
             TransitionProjectionViews(cmd,projection.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if(timingSample) slot->timing.Begin(cmd);
             cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
@@ -470,6 +479,7 @@ namespace DX12Native
             Eval::Check(cmd->Close());
             Eval::Check(backend.commandQueue->Wait(slot->material->producerFence.get(), slot->material->producerValue));
             if (slot->characters) Eval::Check(backend.commandQueue->Wait(slot->characters->readyFence.get(), slot->characters->readyValue));
+            if (slot->waterScene) Eval::Check(backend.commandQueue->Wait(slot->waterScene->producerFence.get(),slot->waterScene->producerValue));
             if (env && (baseCube || skyCube))
                 Eval::Check(backend.commandQueue->Wait(env->producerFence.get(), env->producerValue));
             // Sky has a separate acquisition fence; only admitted sources are waited on.

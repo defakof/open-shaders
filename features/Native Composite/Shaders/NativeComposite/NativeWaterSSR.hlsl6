@@ -23,6 +23,7 @@ Texture2D<float4> PreviousResult : register(t527);
 ByteAddressBuffer SecondaryLights : register(t528);
 RWTexture2D<float4> Result : register(u0);
 RWTexture2D<float4> Sparse : register(u1);
+RWTexture2D<float4> Refracted : register(u2);
 cbuffer Constants : register(b0)
 {
     row_major float4x4 Projection;
@@ -53,6 +54,7 @@ cbuffer Constants : register(b0)
     float4 NativeFresnelControls,NativeFresnelScalars;
 };
 #include "NativeSecondaryReflection.hlsli"
+#include "NativeWaterOpticalTrace.hlsli"
 cbuffer DispatchPhase : register(b1) { uint Phase; };
 uint2 Pixel(float2 uv){return min(uint2(uv*float2(Size)),Size-1u);}
 bool UnprojectWater(float2 uv,float depth,out float3 relative)
@@ -197,6 +199,22 @@ float4 Trace(uint2 receiver,float3 world,float3 incident)
         return float4(clamp(EncodeRadiance(secondary),0,65504),1);
     return Fallback(direction);
 }
+float4 TraceTransmission(uint2 receiver,float3 world,float3 incident)
+{
+    if(StaticEnabled==0u&&CharacterEnabled==0u)return 0;
+    const bool underwater=incident.z>0;
+    const float3 normal=NativeWaterNormal(underwater);
+    float3 direction;
+    if(!NativeWaterRefraction(incident,normal,underwater,direction))return 0;
+    NativeWaterSecondaryContext context={InstanceCount,CharacterEnabled,SecondaryLightCount,SecondaryFoliage,
+        SecondaryMaterialControls,SecondaryProjectionRows,CharacterVertexCount,CharacterTriangleCount,
+        CharacterPartCount,CharacterMoverCount,Frame,Quality,SecondarySunDirection,SecondarySunRadiance};
+    float3 bottom;float distance;
+    if(!TraceWaterOpaqueRadiance(WaterOpticalRay(world,-normal,direction),receiver,1u,context,bottom,distance))return 0;
+    const float opticalPath=underwater?length(world-PositionAdjust.xyz):distance+0.5;
+    const float3 color=NativeWaterTransmission(bottom,opticalPath);
+    return all(isfinite(color))?float4(clamp(EncodeRadiance(color),0,65504),1):0;
+}
 float4 Accumulate(float4 current,float3 world,float3 lo,float3 hi)
 {
     // The water receiver can be stationary while the reflected actor moves.
@@ -232,8 +250,10 @@ void main(uint3 id:SV_DispatchThreadID)
     if(any(id.xy>=OutputSize))return;
     uint2 p=id.xy;
     Result[p]=0;
+    Refracted[p]=0;
     float3 world,direction;
     if(!Receiver(p,world,direction))return;
+    Refracted[p]=TraceTransmission(p,world,direction);
     if (!NativeSpatialEnabled(Quality)) {
         float4 current=Sparse[p];
         Result[p]=NativeTemporalEnabled(Quality)?Accumulate(current,world,current.rgb,current.rgb):current;

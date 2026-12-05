@@ -39,6 +39,7 @@ namespace DX12Native
         static constexpr auto reconstruction = MaterialFrameContract::ReconstructionState::Raw;
         std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
         std::shared_ptr<const CharacterCasterFrame> characters;
+        std::shared_ptr<const TopLevel> waterScene;
         std::shared_ptr<const EnvironmentFrame> environment;
         std::shared_ptr<const DirectLightingFrame> ssrDirect;
         std::shared_ptr<const EnvironmentIrradiance> baseSH, skySH;

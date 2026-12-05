@@ -35,7 +35,7 @@ namespace
     };
     static_assert(offsetof(Constants,fresnel)==480);
     static_assert(sizeof(Constants)==512);
-    constexpr UINT kTextureOffset=7;
+    constexpr UINT kTextureOffset=8;
     constexpr UINT kHistoryOffset=kTextureOffset+NativePBR::kGpuTextureDescriptorCapacity;
     constexpr UINT kProjectionOffset=kHistoryOffset+3;
     constexpr UINT kCharacterTextureOffset=kProjectionOffset+1+kProjectedTextureCapacity;
@@ -64,7 +64,7 @@ struct NativeCubemaps::WaterSSR::Slot
 {
     std::unique_ptr<WrappedResource> raw,mask;
     // Native reflection and reconstruction never return to DX11.
-    winrt::com_ptr<ID3D12Resource> result,sparse;
+    winrt::com_ptr<ID3D12Resource> result,sparse,transmission;
     ReflectionFrame reflection;
     winrt::com_ptr<ID3D12Resource> constants;
     std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
@@ -107,7 +107,7 @@ void NativeCubemaps::WaterSSR::Initialize(const GraphicsBackend& backend)
     auto* device=backend.d3d12Device.get();
     CD3DX12_DESCRIPTOR_RANGE ranges[6];
     ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,5,0,0,0);
-    ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV,2,0,0,5);
+    ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV,3,0,0,5);
     ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,NativePBR::kGpuTextureDescriptorCapacity,9,0,kTextureOffset);
     ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,525,0,kHistoryOffset);
     ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1+kProjectedTextureCapacity,530,0,kProjectionOffset);
@@ -254,11 +254,13 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             const auto b=captureRaster?alloc(DXGI_FORMAT_R32_FLOAT,world.width,world.height):0ull;
             const auto c=alloc(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh);
             const auto d=alloc(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh);
-            if(a==UINT64_MAX||b==UINT64_MAX||c==UINT64_MAX||d==UINT64_MAX||a>UINT64_MAX-b||a+b>UINT64_MAX-c||a+b+c>UINT64_MAX-d)
+            const auto t=alloc(DXGI_FORMAT_R16G16B16A16_FLOAT,ow,oh);
+            if(a==UINT64_MAX||b==UINT64_MAX||c==UINT64_MAX||d==UINT64_MAX||t==UINT64_MAX||
+                a>UINT64_MAX-b||a+b>UINT64_MAX-c||a+b+c>UINT64_MAX-d||a+b+c+d>UINT64_MAX-t)
                 throw std::runtime_error("Water SSR allocation unsupported");
             uint64_t tracked=0;for(const auto& old:slots)if(old)tracked+=old->bytes;
             const auto allowance=budget.Query(device,tracked).effectiveBytes;
-            if(a+b+c+d>allowance||tracked>allowance-(a+b+c+d))throw std::runtime_error("Water SSR deferred by DXGI budget");
+            if(a+b+c+d+t>allowance||tracked>allowance-(a+b+c+d+t))throw std::runtime_error("Water SSR deferred by DXGI budget");
             auto next=std::make_shared<Slot>();
             auto texture=[&](DXGI_FORMAT fmt,uint32_t w,uint32_t h,const char* name){
                 D3D11_TEXTURE2D_DESC desc{};desc.Width=w;desc.Height=h;desc.MipLevels=1;desc.ArraySize=1;desc.Format=fmt;
@@ -277,8 +279,11 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
             DX::ThrowIfFailed(device->CreateCommittedResource(&sparseHeap,D3D12_HEAP_FLAG_NONE,&sparseDesc,
                 D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(next->sparse.put())));
             next->sparse->SetName(L"NativeWaterSSR::Sparse");
+            DX::ThrowIfFailed(device->CreateCommittedResource(&sparseHeap,D3D12_HEAP_FLAG_NONE,&sparseDesc,
+                D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(next->transmission.put())));
+            next->transmission->SetName(L"NativeWater::RefractedRadiance");
             next->constants=NativeMaterialEvaluation::Buffer(device,512,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
-            next->width=world.width;next->height=world.height;next->outWidth=ow;next->outHeight=oh;next->bytes=a+b+c+d;
+            next->width=world.width;next->height=world.height;next->outWidth=ow;next->outHeight=oh;next->bytes=a+b+c+d+t;
             const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,kAccelerationOffset+3,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
             DX::ThrowIfFailed(device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(next->descriptors.put())));
             DX::ThrowIfFailed(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(next->allocator.put())));
@@ -358,11 +363,13 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
         device->CreateUnorderedAccessView(slot->result.get(),nullptr,&uav,{cpu.ptr+SIZE_T(5)*step});
         device->CreateUnorderedAccessView(slot->sparse.get(),nullptr,&uav,{cpu.ptr+SIZE_T(6)*step});
+        device->CreateUnorderedAccessView(slot->transmission.get(),nullptr,&uav,{cpu.ptr+SIZE_T(7)*step});
         const auto common=D3D12_RESOURCE_STATE_COMMON,read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         if(captureRaster){Transition(cmd,slot->raw->resource.get(),common,read);Transition(cmd,slot->mask->resource.get(),common,read);}
         if(sky)Transition(cmd,sky->resource.get(),common,read);
         Transition(cmd,slot->result.get(),common,write);
         Transition(cmd,slot->sparse.get(),common,write);
+        Transition(cmd,slot->transmission.get(),common,write);
         Transition(cmd,opaqueDepth,common,read);
         if(opaqueColor)Transition(cmd,opaqueColor,common,read);
         if(previous){Transition(cmd,previous->raw->resource.get(),common,read);Transition(cmd,previous->mask->resource.get(),common,read);Transition(cmd,previousSignal,common,read);}
@@ -413,6 +420,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         if(sky)Transition(cmd,sky->resource.get(),read,common);
         Transition(cmd,slot->result.get(),write,common);
         Transition(cmd,slot->sparse.get(),write,common);
+        Transition(cmd,slot->transmission.get(),write,common);
         Transition(cmd,opaqueDepth,read,common);
         if(opaqueColor)Transition(cmd,opaqueColor,read,common);
         if(previous){Transition(cmd,previous->raw->resource.get(),read,common);Transition(cmd,previous->mask->resource.get(),read,common);Transition(cmd,previousSignal,read,common);}
@@ -462,6 +470,7 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         // Native water no longer consumes the engine's image-space reflection target.
         if(captureRaster){previousShader=boundShader;active=slot;context->PSSetShader(nullptr,nullptr,0);}
         slot->reflection.color=slot->result;
+        slot->reflection.transmission=slot->transmission;
         slot->reflection.readyFence=outputFence;
         slot->reflection.readyValue=outputValue;
         slot->reflection.waterGeometryRevision=waterScene?waterScene->geometryRevision:0ull;
