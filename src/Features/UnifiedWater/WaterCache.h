@@ -34,6 +34,23 @@ public:
 		std::vector<Instruction>* instructions = nullptr;
 	};
 
+	// Value-only view for native DXR preparation; no engine texture or mesh
+	// lifetime crosses the cache boundary. Coordinates are Skyrim cells.
+	struct NativeTile
+	{
+		int32_t x=0,y=0;
+		uint32_t size=0,formID=0;
+		float height=0;
+		bool operator==(const NativeTile&) const = default;
+	};
+	struct NativeTiles
+	{
+		std::shared_ptr<const void> cache;
+		std::vector<NativeTile> tiles;
+		bool available=false;
+	};
+	NativeTiles GetNativeTiles(const RE::TESWorldSpace* worldSpace,int32_t minX,int32_t minY,int32_t maxX,int32_t maxY) const;
+
 	/** @brief Thread-safe snapshot of asynchronous cache build progress. */
 	struct BuildProgressSnapshot
 	{

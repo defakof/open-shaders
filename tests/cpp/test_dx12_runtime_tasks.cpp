@@ -1186,3 +1186,25 @@ TEST_CASE("Full Native dummy substitution preserves protected texture paths and 
     CHECK(IsDummy("communityshaders/nativepbr/dummy_normal.dds"));
     CHECK(Select(Use::Water,"textures/effects/water_foam.dds",kNoSlot,false)==Kind::Normal);
 }
+
+#include "Features/DX12/DX12NativeWaterGeometryPolicy.h"
+TEST_CASE("Native water plane instances cover negative Skyrim cells without opaque geometry","[dx12][water]")
+{
+    using namespace DX12Native::WaterGeometry;
+    const auto window=Window(-1,0,4096);
+    REQUIRE(window);
+    CHECK(window->minX==-2);
+    CHECK(window->maxX==0);
+    CHECK(window->minY==-1);
+    CHECK(window->maxY==1);
+    const auto transform=PlaneTransform(-2,3,1,127.5f);
+    REQUIRE(transform);
+    CHECK((*transform)[0]==4096);
+    CHECK((*transform)[3]==-8192);
+    CHECK((*transform)[7]==12288);
+    CHECK((*transform)[11]==127.5f);
+    CHECK_FALSE(PlaneTransform(0,0,0,1));
+    CHECK_FALSE(PlaneTransform(0,0,1,std::numeric_limits<float>::infinity()));
+    CHECK(IsWaterInstance(0x80));
+    CHECK_FALSE(IsWaterInstance(0xff));
+}

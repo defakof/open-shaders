@@ -512,6 +512,7 @@ void DX12NativeScene::PreShadowMaps()
 		}
 		if (backend) {
 			NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
+			nativeWater.Update(*grid,globals::d3d::device,globals::d3d::context,frame);
 			if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
 			// Acquire the owned pose early, then admit the recorded work at
 			// the opaque boundary after rigid mover observations.
@@ -2933,6 +2934,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 	if (!loadingResetPending.exchange(false, std::memory_order_acq_rel))
 		return;
 	nativeFog.Reset();
+	nativeWater.Reset();
 	acquisition->Reset();
 	terrainSnapshotScope = 0;
 	iceClassification.Reset();
@@ -2970,6 +2972,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 void DX12NativeScene::OnRuntimeDisabled()
 {
 	nativeFog.Reset();
+	nativeWater.Reset();
 	acquisition->Reset();
 	terrainSnapshotScope = 0;
 	iceClassification.Reset();
@@ -3190,6 +3193,7 @@ json DX12NativeScene::GetStatus() const
 		const auto characterView = characters ? characters->Reflections() : DX12Native::CharacterCasterFrame::ReflectionView{};
 		const auto* characterMaterials = characterView.evaluation;
 		status["nativeFogRadiance"] = nativeFog.GetStatus();
+		status["nativeWaterScene"] = nativeWater.Diagnostics();
 		status["fullNativeCharacterCasters"] = { { "submitted", characters != nullptr },
 			{ "reflectionMaterialsReady", characterMaterials != nullptr },
 			{ "reflectionRigidInstances", characterView.moverCount },

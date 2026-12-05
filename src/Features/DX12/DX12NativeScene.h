@@ -13,6 +13,7 @@
 #include "DX12NativeScreenProbe.h"
 #include "DX12NativeDirectLighting.h"
 #include "DX12NativeFogRadiance.h"
+#include "DX12NativeWaterScene.h"
 #include "DX12NativeIndirectLighting.h"
 #include "DX12NativeRuntimeCapture.h"
 #include "DX12NativeShadowTrace.h"
@@ -79,6 +80,7 @@ struct DX12NativeScene final : OverlayFeature
 	}
 	void ObserveScheduledShadowOrigin(const RE::NiLight* light, const RE::NiPoint3& origin);
 	std::shared_ptr<const DX12Native::TopLevel> GetPublishedScene() const { return acceleration.GetScene(); }
+	std::shared_ptr<const DX12Native::TopLevel> GetPublishedWaterScene(uint32_t scope) const { return nativeWater.Get(scope); }
 	/** @brief The selected mode's exterior preparation and shadow contribution setting. */
 	bool AllowsOutdoorContribution() const;
 	/** @brief Comparison never admits native scene work, even for interiors. */
@@ -165,6 +167,7 @@ private:
 	std::optional<GraphicsBackend> backend;
 	DX12Native::RasterCapture raster;
 	DX12Native::NativeFogRadiance nativeFog;
+	DX12Native::NativeWaterScene nativeWater;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
 	uint64_t rejectedWorldCameraUploads = 0;
 	void DispatchFullNativeMaterial(bool opaqueReady = false);

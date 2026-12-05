@@ -136,6 +136,9 @@ namespace DX12
 		std::array<float, 12> transform{};
 		std::shared_ptr<const PreparedMaterialSource> material;
 		std::string materialObjectEditorId;  // Reference-local, not a shared mesh attribute.
+		// Water belongs to a separately published transmissive acceleration scene.
+		bool proceduralWater = false;
+		uint32_t waterFormID = 0;
 	};
 
 	struct Tile

@@ -104,6 +104,40 @@ WaterCache::InstructionResult WaterCache::GetInstructions(const RE::TESWorldSpac
 	return result;
 }
 
+WaterCache::NativeTiles WaterCache::GetNativeTiles(const RE::TESWorldSpace* worldSpace,int32_t minX,int32_t minY,int32_t maxX,int32_t maxY) const
+{
+	NativeTiles result;
+	if(!worldSpace || minX>maxX || minY>maxY) return result;
+	while(worldSpace->parentWorld && worldSpace->parentUseFlags.all(RE::TESWorldSpace::ParentUseFlag::kUseWaterData))
+		worldSpace=worldSpace->parentWorld;
+	const auto* editorID=worldSpace->GetFormEditorID();
+	const auto snapshot=cacheMap.load(std::memory_order_acquire);
+	if(!snapshot || !editorID) return result;
+	const auto found=snapshot->find(editorID);
+	if(found==snapshot->end() || !found->second) return result;
+	const auto& cache=found->second;
+	result.cache=cache;
+	result.available=true;
+	const auto& bounds=cache->header.bounds;
+	minX=std::max(minX,bounds.minX); minY=std::max(minY,bounds.minY);
+	maxX=std::min(maxX,bounds.maxX); maxY=std::min(maxY,bounds.maxY);
+	if(minX>maxX || minY>maxY) return result;
+	int32_t loX,loY,hiX,hiY;
+	GetLODCoords(4,minX,minY,loX,loY);
+	GetLODCoords(4,maxX,maxY,hiX,hiY);
+	for(int64_t y=loY;y<=hiY;++y)
+		for(int64_t x=loX;x<=hiX;++x) {
+			auto* instructions=cache->GetInstructions(4,int32_t(x*4),int32_t(y*4));
+			if(!instructions) continue;
+			for(const auto& item:*instructions) {
+				if(!item.form.ptr || item.size!=1 || !IsValidCellHeight(item.waterHeight) ||
+					item.x<minX || item.x>maxX || item.y<minY || item.y>maxY) continue;
+				result.tiles.push_back({item.x,item.y,item.size,item.form.ptr->GetFormID(),item.waterHeight});
+			}
+		}
+	return result;
+}
+
 std::vector<WaterCache::Instruction>* WaterCache::RuntimeCache::GetInstructions(const int32_t lodLevel, const int32_t x, const int32_t y)
 {
 	if (lodLevel <= 0)

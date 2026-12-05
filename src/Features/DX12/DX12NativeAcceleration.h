@@ -154,7 +154,7 @@ namespace DX12Native
 		AccelerationWorker& operator=(const AccelerationWorker&) = delete;
 
 		/** @brief Captures device references lazily; initialization runs on the shared pool. */
-		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context);
+		bool Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context, bool geometryOnly = false);
 		/** @brief Replaces the pending grid snapshot; only the latest unpublished request is built. */
 		void Request(std::shared_ptr<const DX12::Grid> a_grid);
 		/** @brief Builds a destination grid without exposing it to gameplay consumers. */

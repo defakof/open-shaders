@@ -53,7 +53,7 @@ namespace DX12Native
 		Stop();
 	}
 
-	bool AccelerationWorker::Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context)
+	bool AccelerationWorker::Start(ID3D11Device* a_device, ID3D11DeviceContext* a_context, bool geometryOnly)
 	{
 		if (!a_device || !a_context)
 			return false;
@@ -63,7 +63,7 @@ namespace DX12Native
 				return false;
 			auto next = std::make_shared<State>();
 			next->scheduler = std::move(scheduler);
-			next->includeMaterials = globals::features::dx12Control.WantsMaterialPreparation();
+			next->includeMaterials = !geometryOnly && globals::features::dx12Control.WantsMaterialPreparation();
 			next->device.copy_from(a_device);
 			next->context.copy_from(a_context);
 			state.store(std::move(next), std::memory_order_release);
