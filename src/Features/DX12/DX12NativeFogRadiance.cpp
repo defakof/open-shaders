@@ -271,7 +271,7 @@ namespace DX12Native {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
                 cmd->ResourceBarrier(1,&barrier); Eval::Check(cmd->Close());
                 Eval::Check(backend.commandQueue->Wait(in.scene->producerFence.get(),in.scene->producerValue));
-                if (slot->characters) Eval::Check(backend.commandQueue->Wait(slot->characters->readyFence.get(),slot->characters->readyValue));
+                if (slot->characters) Eval::Check(WaitForPublishedFence(backend.commandQueue.get(),slot->characters->producerQueue.get(),slot->characters->readyFence.get(),slot->characters->readyValue));
                 ID3D12CommandList* lists[]{cmd};
                 const auto value=ready.Next();
                 backend.commandQueue->ExecuteCommandLists(1,lists);

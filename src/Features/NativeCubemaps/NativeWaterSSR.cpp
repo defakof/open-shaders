@@ -326,11 +326,11 @@ void NativeCubemaps::WaterSSR::Draw(const GraphicsBackend& backend,const NativeW
         DX::ThrowIfFailed(cmd->Close());
         if(waterScene)DX::ThrowIfFailed(owner.commandQueue->Wait(waterScene->producerFence.get(),waterScene->producerValue));
         if(sky)DX::ThrowIfFailed(owner.commandQueue->Wait(slot->environment->producerFence.get(),slot->environment->producerValue));
-        if(direct)DX::ThrowIfFailed(owner.commandQueue->Wait(direct->readyFence.get(),direct->readyValue));
-        else DX::ThrowIfFailed(owner.commandQueue->Wait(material.producerFence.get(),material.producerValue));
-        if(native)DX::ThrowIfFailed(owner.commandQueue->Wait(native->readyFence.get(),native->readyValue));
+        if(direct)DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(),direct->producerQueue.get(),direct->readyFence.get(),direct->readyValue));
+        else DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(),material.producerQueue.get(),material.producerFence.get(),material.producerValue));
+        if(native)DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(),native->producerQueue.get(),native->readyFence.get(),native->readyValue));
         if(projection)DX::ThrowIfFailed(owner.commandQueue->Wait(projection->readyFence.get(),projection->readyValue));
-        if(characters)DX::ThrowIfFailed(owner.commandQueue->Wait(characters->readyFence.get(),characters->readyValue));
+        if(characters)DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(),characters->producerQueue.get(),characters->readyFence.get(),characters->readyValue));
         slot->ready=UINT64_MAX;
         ID3D12CommandList* lists[]{cmd};owner.commandQueue->ExecuteCommandLists(1,lists);
         const auto outputValue=++nextOutputValue;

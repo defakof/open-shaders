@@ -477,8 +477,8 @@ namespace DX12Native
             if (base) Transition(cmd, base, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             if (reflection != base) Transition(cmd, reflection, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             Eval::Check(cmd->Close());
-            Eval::Check(backend.commandQueue->Wait(slot->material->producerFence.get(), slot->material->producerValue));
-            if (slot->characters) Eval::Check(backend.commandQueue->Wait(slot->characters->readyFence.get(), slot->characters->readyValue));
+            Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->material->producerQueue.get(), slot->material->producerFence.get(), slot->material->producerValue));
+            if (slot->characters) Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->characters->producerQueue.get(), slot->characters->readyFence.get(), slot->characters->readyValue));
             if (slot->waterScene) Eval::Check(backend.commandQueue->Wait(slot->waterScene->producerFence.get(),slot->waterScene->producerValue));
             if (env && (baseCube || skyCube))
                 Eval::Check(backend.commandQueue->Wait(env->producerFence.get(), env->producerValue));
@@ -486,13 +486,13 @@ namespace DX12Native
             if (skyCube) Eval::Check(backend.commandQueue->Wait(skyCube->readyFence.get(), skyCube->readyValue));
             if (projection) Eval::Check(backend.commandQueue->Wait(projection->readyFence.get(),projection->readyValue));
             if (slot->screenSpaceReflections) {
-                Eval::Check(backend.commandQueue->Wait(slot->ssrDirect->readyFence.get(), slot->ssrDirect->readyValue));
+                Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->ssrDirect->producerQueue.get(), slot->ssrDirect->readyFence.get(), slot->ssrDirect->readyValue));
             }
             ID3D12CommandList* lists[]{ cmd };
             backend.commandQueue->ExecuteCommandLists(1, lists); submitted = true;
             const uint64_t value = nextFence + 1;
             Eval::Check(backend.commandQueue->Signal(completion.get(), value));
-            nextFence = value; slot->readyValue = value; slot->timingPending=timingSample;
+            nextFence = value; slot->producerQueue = backend.commandQueue; slot->readyValue = value; slot->timingPending=timingSample;
             if (slot->baseSH) baseCache = slot->baseSH;
             if (slot->skySH) skyCache = slot->skySH;
             current = slot; ++submissions; projections += uint64_t(projectBase) + uint64_t(projectSky);

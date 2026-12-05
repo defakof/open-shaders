@@ -51,6 +51,7 @@ namespace DX12Native
         winrt::com_ptr<ID3D12GraphicsCommandList> commands;
         winrt::com_ptr<ID3D12RootSignature> root, projectionRoot;
         winrt::com_ptr<ID3D12PipelineState> pipeline, projectionPipeline;
+        winrt::com_ptr<ID3D12CommandQueue> producerQueue;
         winrt::com_ptr<ID3D12Fence> readyFence;
         uint64_t readyValue = 0, allocationBytes = 0;
         // Includes optional cube source changes, not merely the base generation.

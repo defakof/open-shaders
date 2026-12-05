@@ -199,11 +199,11 @@ namespace DX12Native
 			transition = CD3DX12_RESOURCE_BARRIER::Transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 			cmd->ResourceBarrier(1, &transition);
 			DX::ThrowIfFailed(cmd->Close());
-			DX::ThrowIfFailed(owner.commandQueue->Wait(material->producerFence.get(), material->producerValue));
+			DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(), material->producerQueue.get(), material->producerFence.get(), material->producerValue));
 			if (slot->direct)
-				DX::ThrowIfFailed(owner.commandQueue->Wait(slot->direct->readyFence.get(), slot->direct->readyValue));
+				DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(), slot->direct->producerQueue.get(), slot->direct->readyFence.get(), slot->direct->readyValue));
 			if (slot->indirect)
-				DX::ThrowIfFailed(owner.commandQueue->Wait(slot->indirect->readyFence.get(), slot->indirect->readyValue));
+				DX::ThrowIfFailed(WaitForPublishedFence(owner.commandQueue.get(), slot->indirect->producerQueue.get(), slot->indirect->readyFence.get(), slot->indirect->readyValue));
 			ID3D12CommandList* lists[]{ cmd };
 			owner.commandQueue->ExecuteCommandLists(1, lists);
 			submitted = true;
