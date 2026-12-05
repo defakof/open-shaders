@@ -195,7 +195,12 @@ namespace DX12Native
 		const auto budget = videoBudget.Query(device, tracked);
 		if (!budget.localBudget || required > budget.effectiveBytes || tracked > budget.effectiveBytes - required)
 			throw std::runtime_error("Direct lighting deferred by DXGI budget");
-		auto replacement = std::make_shared<DirectLightingFrame>();
+		std::shared_ptr<DirectLightingFrame> replacement;
+		if (pendingPreparation && pendingPreparation->finished.load(std::memory_order_acquire))
+			replacement = std::move(pendingPreparation->slot);
+		pendingPreparation.reset();
+		if (!replacement)
+			replacement = AllocateFixedSlot(device, root.get(), pipeline.get());
 		replacement->allocationBytes = required;
 		replacement->width = width; replacement->height = height; replacement->rowPitch = width * kLightingStride;
 		replacement->samples = Eval::Buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT,
@@ -205,6 +210,12 @@ namespace DX12Native
 		replacement->visibility = Eval::Buffer(device, visibilityBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 		replacement->visibility->SetName(L"NativeLighting::VisibilityEvidence");
+		return replacement;
+	}
+
+	std::shared_ptr<DirectLightingFrame> DirectLightingTrace::AllocateFixedSlot(ID3D12Device* device, ID3D12RootSignature* signature, ID3D12PipelineState* state)
+	{
+		auto replacement = std::make_shared<DirectLightingFrame>();
 		D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
 		heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 		heapDesc.NumDescriptors = NativePBR::kGpuTextureDescriptorCapacity + 3;
@@ -216,18 +227,37 @@ namespace DX12Native
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 		replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 		replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
-		if (pendingPreparation && pendingPreparation->finished.load(std::memory_order_acquire) &&
-			pendingPreparation->allocator && pendingPreparation->commands) {
-			replacement->allocator = std::move(pendingPreparation->allocator);
-			replacement->commands = std::move(pendingPreparation->commands);
-			pendingPreparation.reset();
-		} else {
-			pendingPreparation.reset();
-			Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
-			Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
-			Eval::Check(replacement->commands->Close());
-		}
+		replacement->root.copy_from(signature);
+		replacement->pipeline.copy_from(state);
+		Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
+		Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), state, IID_PPV_ARGS(replacement->commands.put())));
+		replacement->descriptors->SetName(L"NativeLighting::DirectDescriptors");
+		replacement->allocator->SetName(L"NativeLighting::DirectAllocator");
+		replacement->commands->SetName(L"NativeLighting::DirectCommands");
+		replacement->camera->SetName(L"NativeLighting::DirectCamera");
+		replacement->emptyClusterTable->SetName(L"NativeLighting::EmptyClusterTable");
+		replacement->counters->SetName(L"NativeLighting::DirectCounters");
+		replacement->readback->SetName(L"NativeLighting::DirectReadback");
+		replacement->counterInit->SetName(L"NativeLighting::DirectCounterInit");
+		RecordFixedBindings(*replacement, device);
 		return replacement;
+	}
+
+	void DirectLightingTrace::RecordFixedBindings(DirectLightingFrame& slot, ID3D12Device* device)
+	{
+		auto* command = slot.commands.get();
+		ID3D12DescriptorHeap* heaps[]{ slot.descriptors.get() };
+		const auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart();
+		const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+		const auto cap = NativePBR::kGpuTextureDescriptorCapacity;
+		command->SetDescriptorHeaps(1, heaps);
+		command->SetComputeRootSignature(slot.root.get());
+		command->SetComputeRootDescriptorTable(0, {gpu.ptr + UINT64(cap + 1) * step});
+		command->SetComputeRootDescriptorTable(3, gpu);
+		command->SetComputeRootConstantBufferView(5, slot.camera->GetGPUVirtualAddress());
+		command->SetComputeRootUnorderedAccessView(9, slot.counters->GetGPUVirtualAddress());
+		command->SetComputeRootDescriptorTable(11, {gpu.ptr + UINT64(cap + 2) * step});
+		slot.fixedBindingsRecorded = true;
 	}
 
 	void DirectLightingTrace::QueuePreparation()
@@ -237,15 +267,13 @@ namespace DX12Native
 		auto job = std::make_shared<PreparedCommands>();
 		std::weak_ptr<PreparedCommands> weak = job;
 		if (!scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility,
-			[weak, device = owner.d3d12Device, state = pipeline] {
+			[weak, device = owner.d3d12Device, signature = root, state = pipeline] {
 				const auto work = weak.lock();
 				if (!work) return;
 				try {
-					Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(work->allocator.put())));
-					Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, work->allocator.get(), state.get(), IID_PPV_ARGS(work->commands.put())));
-					Eval::Check(work->commands->Close());
+					work->slot = AllocateFixedSlot(device.get(), signature.get(), state.get());
 				} catch (...) {
-					work->commands = nullptr;
+					work->slot.reset();
 				}
 				work->finished.store(true, std::memory_order_release);
 			}))
@@ -309,8 +337,12 @@ namespace DX12Native
 			if (!slot || slot->width != width || slot->height != height)
 				slot = AllocateSlot(device, width, height);
 			const bool fresh = slot->readyValue == 0;
-			Eval::Check(slot->allocator->Reset());
-			Eval::Check(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
+			if (!slot->fixedBindingsRecorded) {
+				Eval::Check(slot->allocator->Reset());
+				Eval::Check(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
+				RecordFixedBindings(*slot, device);
+			}
+			slot->fixedBindingsRecorded = false;
 			slot->readyFence = completion; slot->readyValue = UINT64_MAX; slot->statsPending = false;
 			slot->root = root; slot->pipeline = pipeline;
 			slot->frame = material->frame; slot->quality = SanitizeNativeQuality(quality); slot->material = std::move(material);
@@ -383,7 +415,6 @@ namespace DX12Native
 			auto* depthResource = raster.depth->resource.get();
 			const auto* scene = slot->staticVisibilityAvailable ? slot->material->scene.get() : nullptr;
 			const auto cpu = slot->descriptors->GetCPUDescriptorHandleForHeapStart();
-			const auto gpu = slot->descriptors->GetGPUDescriptorHandleForHeapStart();
 			const auto step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 			const auto cap = NativePBR::kGpuTextureDescriptorCapacity;
 			// Copy the immutable CPU material descriptor publication into this slot.
@@ -402,22 +433,14 @@ namespace DX12Native
 			as.RaytracingAccelerationStructure.Location = slot->characters ? slot->characters->acceleration->GetGPUVirtualAddress() : 0;
 			device->CreateShaderResourceView(nullptr, &as, {cpu.ptr + SIZE_T(cap + 2) * step});
 			auto* command = slot->commands.get();
-			ID3D12DescriptorHeap* heaps[]{ slot->descriptors.get() };
-			command->SetDescriptorHeaps(1, heaps);
-			command->SetComputeRootSignature(root.get());
-			command->SetComputeRootDescriptorTable(0, {gpu.ptr + UINT64(cap + 1) * step});
 			command->SetComputeRootShaderResourceView(1, slot->material->samples->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(2, slot->lights->GetGPUVirtualAddress());
-			command->SetComputeRootDescriptorTable(3, gpu);
 			command->SetComputeRootUnorderedAccessView(4, slot->samples->GetGPUVirtualAddress());
-			command->SetComputeRootConstantBufferView(5, slot->camera->GetGPUVirtualAddress());
 			const auto unusedAddress = slot->material->samples->GetGPUVirtualAddress();
 			command->SetComputeRootShaderResourceView(6, scene ? scene->shadingGeometry->buffer->GetGPUVirtualAddress() : unusedAddress);
 			command->SetComputeRootShaderResourceView(7, scene ? scene->materialEvaluation->records->GetGPUVirtualAddress() : unusedAddress);
 			command->SetComputeRootShaderResourceView(8, scene ? scene->materialEvaluation->bindings->GetGPUVirtualAddress() : unusedAddress);
-			command->SetComputeRootUnorderedAccessView(9, slot->counters->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(10, slot->material->materialLobes->GetGPUVirtualAddress());
-			command->SetComputeRootDescriptorTable(11, {gpu.ptr + UINT64(cap + 2) * step});
 			command->SetComputeRootUnorderedAccessView(12, slot->visibility->GetGPUVirtualAddress());
 			const auto specialized=slot->material->HasSpecialized();
 			command->SetComputeRootShaderResourceView(13, slot->material->specializedDirectory->GetGPUVirtualAddress());

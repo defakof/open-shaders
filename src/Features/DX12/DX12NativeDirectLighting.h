@@ -60,6 +60,7 @@ namespace DX12Native
 		uint64_t readyValue = 0, allocationBytes = 0;
 		uint32_t frame = 0, width = 0, height = 0, rowPitch = 0;
 		bool statsPending = false, timingSample=false;
+		bool fixedBindingsRecorded = false;
 		GpuTimestampPair timing;
 		bool directionalIncluded = false;
 		uint32_t visibilityRowPitch = 0;
@@ -111,12 +112,13 @@ namespace DX12Native
 		std::shared_ptr<DirectLightingFrame>* FindSlot(uint32_t width, uint32_t height);
 		struct PreparedCommands {
 			std::atomic<bool> finished{ false };
-			winrt::com_ptr<ID3D12CommandAllocator> allocator;
-			winrt::com_ptr<ID3D12GraphicsCommandList> commands;
+			std::shared_ptr<DirectLightingFrame> slot;
 		};
 		std::shared_ptr<PreparedCommands> pendingPreparation;
 		std::shared_ptr<DirectLightingFrame> AllocateSlot(ID3D12Device* device, uint32_t width, uint32_t height);
 		void QueuePreparation();
+		static std::shared_ptr<DirectLightingFrame> AllocateFixedSlot(ID3D12Device* device, ID3D12RootSignature* signature, ID3D12PipelineState* state);
+		static void RecordFixedBindings(DirectLightingFrame& slot, ID3D12Device* device);
 		GraphicsBackend owner;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
