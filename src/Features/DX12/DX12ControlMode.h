@@ -13,6 +13,8 @@ namespace DX12
 		FullNative = 3
 	};
 
+	inline constexpr ControlMode kDefaultControlMode = ControlMode::FullNative;
+
 	constexpr ControlMode SanitizeControlMode(int mode, bool developerMode)
 	{
 		const auto selected = mode == static_cast<int>(ControlMode::FullNative) ? ControlMode::FullNative : static_cast<ControlMode>(std::clamp(mode,

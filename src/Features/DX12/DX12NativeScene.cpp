@@ -43,6 +43,7 @@
 #include "RE/M/MainMenu.h"
 #include "RE/T/TESObjectCELL.h"
 #include "RE/T/TESObjectLIGH.h"
+#include "RE/T/TESWorldSpace.h"
 #include "RE/U/UI.h"
 #include "State.h"
 #include "ShaderCache.h"
@@ -65,6 +66,18 @@
 #include <ranges>
 #include <unordered_map>
 #include <unordered_set>
+
+namespace
+{
+	uint32_t CurrentAttachedScope()
+	{
+		const auto location = Util::GetPlayerSpatialLocation();
+		if (!location || !location->cell || !location->cell->IsAttached() ||
+			(location->cell->IsExteriorCell() && !location->worldspace))
+			return 0;
+		return location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
+	}
+}
 
 void DX12NativeScene::DrawSettings()
 {
@@ -310,6 +323,7 @@ bool DX12NativeScene::CanOffloadShadowsInCurrentCell() const
 DX12::SCMNativeMode DX12NativeScene::GetFrameNativeMode() const
 {
 	if (!loaded || globals::game::isVR || !globals::features::dx12Control.IsActive() ||
+		globals::features::dx12Control.UsesExclusiveMaterials() ||
 		globals::features::dx12Resources.IsLoading() || !globals::game::graphicsState ||
 		frameNativeModeID.load(std::memory_order_acquire) != globals::game::graphicsState->GetFrameCount())
 		return DX12::SCMNativeMode::Disabled;
@@ -481,7 +495,8 @@ void DX12NativeScene::PreShadowMaps()
 	}
 	nativeSessionStarted = true;
 	const uint32_t frame = globals::game::graphicsState->GetFrameCount();
-	if (frameNativeModeID.load(std::memory_order_acquire) != frame) {
+	const bool fullNative = globals::features::dx12Control.UsesExclusiveMaterials();
+	if (!fullNative && frameNativeModeID.load(std::memory_order_acquire) != frame) {
 		const auto& control = globals::features::dx12Control;
 		const auto mode = DX12::SelectSCMNativeMode(control.IsActive(), globals::game::isVR,
 			control.IsShadowOffloadMode(), control.IsFullRTMode(), CanOffloadShadowsInCurrentCell());
@@ -497,14 +512,17 @@ void DX12NativeScene::PreShadowMaps()
 		frameNativeModeID.store(frame, std::memory_order_release);
 	}
 	auto grid = globals::features::dx12Resources.GetGrid();
-	if (!grid || grid->requested.empty() || !grid->requested.front().scope) {
-		shadowLightScope.store(0, std::memory_order_release);
-		shadowLights.store(nullptr, std::memory_order_release);
-		std::scoped_lock lock(runtimeLightMutex);
-		ResetFullLightInventory();
+	if (!grid || grid->requested.empty() || !grid->requested.front().scope ||
+		(fullNative && grid->requested.front().scope != CurrentAttachedScope())) {
+		if (!fullNative) {
+			shadowLightScope.store(0, std::memory_order_release);
+			shadowLights.store(nullptr, std::memory_order_release);
+			std::scoped_lock lock(runtimeLightMutex);
+			ResetFullLightInventory();
+		}
 		return;
 	}
-	if (globals::features::dx12Control.IsFullNativeMode()) {
+	if (fullNative) {
 		// The static scene remains independent of moving character casters.
 		if (!backend) {
 			std::string reason;
@@ -912,7 +930,7 @@ ID3D11ShaderResourceView* DX12NativeScene::BeginNativeFog(const DX12Native::FogR
     auto grid=globals::features::dx12Resources.GetGrid();
     auto scene=acceleration.GetScene();
     if (!grid || grid->requested.empty() || !scene || scene->scope!=grid->requested.front().scope ||
-        scene->geometryRevision!=grid->geometryRevision) return nullptr;
+        scene->scope!=CurrentAttachedScope() || scene->geometryRevision!=grid->geometryRevision) return nullptr;
     const auto inventory=globals::features::nativeLLF.CollectDirectInputs(grid,scene->scope,scene->geometryRevision,frame,false,backend->d3d12Device.get());
     auto characters=characterCasters?characterCasters->Get(frame,scene->scope):nullptr;
     if (!characters && characterCasters) characters=characterCasters->Get(frame-1u,scene->scope);
@@ -936,7 +954,7 @@ void DX12NativeScene::OnOpaqueRasterReady()
 			!globals::state->isMapMenuOpen && !globals::features::dx12Resources.IsLoading() &&
 			!(globals::state->permutationData.ExtraShaderDescriptor &
 				static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) &&
-			grid && !grid->requested.empty())
+			grid && !grid->requested.empty() && grid->requested.front().scope == CurrentAttachedScope())
 			characterCasters->Publish(*backend, globals::game::graphicsState->GetFrameCount(), grid->requested.front().scope, npcUpdateInterval, playerUpdateInterval, grid->geometryRevision);
 		DispatchFullNativeMaterial(true);
 		DispatchFullNativeIndirect();
@@ -1241,10 +1259,7 @@ void DX12NativeScene::BeginFullNativeRasterInputs()
 	// Primary raster scope is the actual attached engine location, not the
 	// asynchronous streaming grid. A missing or old grid cannot establish
 	// secondary correspondence, but must not suppress original raster inputs.
-	const auto location = Util::GetPlayerSpatialLocation();
-	if (location && location->cell && location->cell->IsAttached() &&
-		(!location->cell->IsExteriorCell() || location->worldspace))
-		draws.stamp.scope = location->worldspace ? location->worldspace->GetFormID() : location->cell->GetFormID();
+	draws.stamp.scope = CurrentAttachedScope();
 	if (terrainSnapshotScope!=draws.stamp.scope) {
 		acceleration.ReleaseGeometryMaterials();
 		proceduralPlacementWitnesses.clear();

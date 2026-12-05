@@ -588,6 +588,10 @@ TEST_CASE("Full Native feature ownership excludes legacy lighting and upscaler f
 		CHECK(SelectExecutionRole(FeatureBackend::FullNative, kind) == ExecutionRole::NativeAuthority);
 	CHECK(SelectExecutionRole(FeatureBackend::Baseline, CounterpartKind::RuntimeUpscaler) == ExecutionRole::Baseline);
 	CHECK(SelectExecutionRole(FeatureBackend::FullNative, CounterpartKind::Shared) == ExecutionRole::Baseline);
+	CHECK(kDefaultControlMode == ControlMode::FullNative);
+	CHECK(SelectFeatureBackend(true, kDefaultControlMode, false) == FeatureBackend::FullNative);
+	CHECK(SelectFeatureBackend(false, kDefaultControlMode, false) == FeatureBackend::Baseline);
+	CHECK(SelectFeatureBackend(true, kDefaultControlMode, true) == FeatureBackend::Baseline);
 	CHECK(RequiresModeRestart(ControlMode::FullRT, ControlMode::FullNative));
 	CHECK(RequiresModeRestart(ControlMode::FullNative, ControlMode::FullRT));
 }

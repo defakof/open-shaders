@@ -13,7 +13,7 @@ struct DX12Control final : Feature
 	struct Settings
 	{
 		bool Enabled = true;
-		int Mode = static_cast<int>(DX12::ControlMode::FullRT);
+		int Mode = static_cast<int>(DX12::kDefaultControlMode);
 		bool NativeScreenSpaceReflections = true;
 		float NativeWaterReflectionRadius = 0.05f;
 		int NativeCubemapCaptureInterval = 6;
