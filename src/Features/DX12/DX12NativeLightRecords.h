@@ -36,14 +36,22 @@ namespace DX12Native
             (!light.spot || std::ranges::all_of(light.worldToSpot, [](float v) { return std::isfinite(v); }));
     }
 
-    inline void AppendDirectLightRecords(std::vector<DirectLightRecord>& records, const DirectPointLight& light)
+    inline std::array<DirectLightRecord, kDirectLightRecordVectors> PackDirectLightRecords(const DirectPointLight& light)
     {
-        records.push_back({ light.position.x, light.position.y, light.position.z, light.radius });
-        records.push_back({ light.radiance.x, light.radiance.y, light.radiance.z, light.castsShadow ? 0.0f : 1.0f });
-        records.push_back({ light.sourceRadius, light.fadeZone, light.inverseSquare ? 1.0f : 0.0f, light.spot ? 1.0f : 0.0f });
+        std::array<DirectLightRecord, kDirectLightRecordVectors> records{};
+        records[0] = { light.position.x, light.position.y, light.position.z, light.radius };
+        records[1] = { light.radiance.x, light.radiance.y, light.radiance.z, light.castsShadow ? 0.0f : 1.0f };
+        records[2] = { light.sourceRadius, light.fadeZone, light.inverseSquare ? 1.0f : 0.0f, light.spot ? 1.0f : 0.0f };
         for (size_t row = 0; row < 4; ++row) {
             const size_t offset = row * 4;
-            records.push_back({ light.worldToSpot[offset], light.worldToSpot[offset + 1], light.worldToSpot[offset + 2], light.worldToSpot[offset + 3] });
+            records[row + 3] = { light.worldToSpot[offset], light.worldToSpot[offset + 1], light.worldToSpot[offset + 2], light.worldToSpot[offset + 3] };
         }
+        return records;
+    }
+
+    inline void AppendDirectLightRecords(std::vector<DirectLightRecord>& records, const DirectPointLight& light)
+    {
+        const auto packed = PackDirectLightRecords(light);
+        records.insert(records.end(), packed.begin(), packed.end());
     }
 }

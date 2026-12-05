@@ -1071,6 +1071,14 @@ TEST_CASE("Shared native emitter ABI retains shadow and spotlight metadata", "[d
     std::vector<DX12Native::DirectLightRecord> records;
     DX12Native::AppendDirectLightRecords(records, light);
     REQUIRE(records.size() == DX12Native::kDirectLightRecordVectors);
+    const auto packed = DX12Native::PackDirectLightRecords(light);
+    CHECK(std::ranges::equal(records, packed));
+    auto second = light; second.position.x = 8; second.castsShadow = true;
+    const auto secondPacked = DX12Native::PackDirectLightRecords(second);
+    DX12Native::AppendDirectLightRecords(records, second);
+    CHECK(std::ranges::equal(std::span(records).subspan(DX12Native::kDirectLightRecordVectors), secondPacked));
+    CHECK(secondPacked[0][0] == 8);
+    CHECK(secondPacked[1][3] == 0);
     CHECK(records[0][3] == 64);
     CHECK(records[1][3] == 1);
     CHECK(records[2][3] == 1);

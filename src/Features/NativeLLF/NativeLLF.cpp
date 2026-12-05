@@ -373,7 +373,7 @@ namespace NativeLLF
     struct Producer::Inventory
     {
         uint32_t frame=0,pluginFrame=0,scope=0,cell=0,preparedCount=0,particleCount=0,rejected=0;
-        uint32_t inputCount=0,groupedCount=0,reused=0,changed=0,compatibility=0;
+        uint32_t inputCount=0,groupedCount=0,reused=0,changed=0,compatibility=0,spotCount=0,shadowCount=0;
         uintptr_t scene=0;
         uint64_t contextEpoch=0;
         DX12Native::NativeLightSettings settings;
@@ -444,6 +444,7 @@ namespace NativeLLF
         std::unique_ptr<SpatialPolicy::ParallelGrouping> grouping;
         std::vector<std::optional<std::pair<uint64_t,AsyncState::GroupHold>>> groupHolds;
         std::vector<Light> reducedPrepared,reducedRuntime;
+        std::vector<DX12Native::WorldClusters::Sphere> spheres;
         std::atomic<size_t> remaining{0};
         std::atomic<bool> failed{false};
         Work(std::shared_ptr<AsyncState> s,std::shared_ptr<Observation> o):owner(std::move(s)),observation(std::move(o)){}
@@ -712,15 +713,27 @@ namespace NativeLLF
             const size_t limit=DX12::kMaxPreparedLights;
             auto& points=result->points;points.reserve(std::min<size_t>(limit,reducedPrepared.size()+reducedRuntime.size()));
             auto append=[&](const auto& source){for(const auto& light:source){if(points.size()>=limit)break;
-                if(DX12Native::ValidDirectLight(light))points.push_back(light);else ++result->rejected;}};
+                if(DX12Native::ValidDirectLight(light)){
+                    points.push_back(light);
+                    result->spotCount+=light.spot?1u:0u;
+                    result->shadowCount+=light.castsShadow?1u:0u;
+                }else ++result->rejected;}};
             append(reducedPrepared);result->preparedCount=uint32_t(points.size());append(reducedRuntime);
             result->groupedCount=uint32_t(points.size());
-            std::vector<DX12Native::WorldClusters::Sphere> spheres;spheres.reserve(points.size());
-            result->packed.reserve(points.size()*DX12Native::kDirectLightRecordVectors);
-            for(const auto& light:points){
-                DX12Native::AppendDirectLightRecords(result->packed,light);
-                spheres.push_back({{light.position.x,light.position.y,light.position.z},light.radius});
-            }
+            spheres.resize(points.size());
+            result->packed.resize(points.size()*DX12Native::kDirectLightRecordVectors);
+            Parallel(Lane::LightCollection,points.size(),64,
+                [](Work& w,size_t a,size_t b){
+                    for(size_t i=a;i<b;++i){
+                        const auto& light=w.result->points[i];
+                        const auto packed=DX12Native::PackDirectLightRecords(light);
+                        std::copy(packed.begin(),packed.end(),w.result->packed.data()+i*DX12Native::kDirectLightRecordVectors);
+                        w.spheres[i]={{light.position.x,light.position.y,light.position.z},light.radius};
+                    }
+                },[](Work& w){w.PublishPacked();});
+        }
+        void PublishPacked()
+        {
             if(observation->device&&!spheres.empty())result->clusters=owner->clusterWorker.Update(observation->device.get(),result->scope,std::move(spheres),result->preparedCount);
             owner->Complete(std::move(result));
         }
@@ -775,11 +788,12 @@ namespace NativeLLF
         const auto node=globals::game::smState?globals::game::smState->shadowSceneNode[0]:nullptr;
         const auto location=Util::GetPlayerSpatialLocation();
         const auto* cell=location?location->cell:nullptr;
-        if(!scheduler||!node||!cell||(cell->IsExteriorCell()&&!location->worldspace)){InvalidateInventory();return;}
+        if(!scheduler||!node||!cell||!cell->IsAttached()||(cell->IsExteriorCell()&&!location->worldspace)){InvalidateInventory();return;}
         const uint32_t cellID=cell->GetFormID();const uintptr_t scene=reinterpret_cast<uintptr_t>(node);
         const uint32_t actualScope=location->worldspace?location->worldspace->GetFormID():cellID;
         if(actualScope!=scope){InvalidateInventory();return;}
-        if(!grid||grid->requested.front().scope!=scope){grid=globals::features::dx12Resources.GetGrid();if(grid&&grid->requested.front().scope!=scope)grid.reset();}
+        const auto compatible=[scope](const auto& candidate){return candidate&&!candidate->requested.empty()&&candidate->requested.front().scope==scope;};
+        if(!compatible(grid)){grid=globals::features::dx12Resources.GetGrid();if(!compatible(grid))grid.reset();}
         auto state=inventoryState.load(std::memory_order_acquire);
         if(!state||state->scope!=scope||state->scene!=scene){
             InvalidateInventory();state=std::make_shared<AsyncState>(scheduler,scope,scene);
@@ -978,9 +992,8 @@ namespace NativeLLF
             preparedInputCount=uint32_t(source.prepared->lights.size());directInputCount=uint32_t(result.points.size());
             particleInputCount=source.particleCount;compatibilityMetadataCount=source.compatibility;
             spatialInputCount=source.inputCount;spatialOutputCount=source.groupedCount;spatialPlanApplied=true;
-            spotInputCount=uint32_t(std::ranges::count_if(result.points,[](const auto& l){return l.spot;}));
-            const uint32_t shadows=uint32_t(std::ranges::count_if(result.points,[](const auto& l){return l.castsShadow;}));
-            shadowInputCount=shadows;nonShadowInputCount=uint32_t(result.points.size())-shadows;
+            spotInputCount=source.spotCount;
+            shadowInputCount=source.shadowCount;nonShadowInputCount=uint32_t(result.points.size())-source.shadowCount;
         }
         float4 sunDirection{},sunColor{};
         if(globals::state->GetNativeDirectionalLight(frame,pluginFrame,sunDirection,sunColor)&&

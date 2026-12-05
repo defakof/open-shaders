@@ -495,65 +495,30 @@ void DX12NativeScene::PreShadowMaps()
 	}
 	nativeSessionStarted = true;
 	const uint32_t frame = globals::game::graphicsState->GetFrameCount();
-	const bool fullNative = globals::features::dx12Control.UsesExclusiveMaterials();
-	if (!fullNative && frameNativeModeID.load(std::memory_order_acquire) != frame) {
-		const auto& control = globals::features::dx12Control;
-		const auto mode = DX12::SelectSCMNativeMode(control.IsActive(), globals::game::isVR,
-			control.IsShadowOffloadMode(), control.IsFullRTMode(), CanOffloadShadowsInCurrentCell());
-		const auto previous = frameNativeMode.exchange(mode, std::memory_order_acq_rel);
-		const bool exact = mode == DX12::SCMNativeMode::FullRT && globals::state->IsDeveloperMode() && exactShadowLights.load(std::memory_order_relaxed);
-		const bool previousExact = frameExactShadowLights.exchange(exact, std::memory_order_acq_rel);
-		if (previous != mode || previousExact != exact) {
-			std::scoped_lock lock(runtimeLightMutex);
-			ResetFullLightInventory();
-			runtimeLightFrame = UINT32_MAX;
-			runtimeLightSamples.clear();
-		}
-		frameNativeModeID.store(frame, std::memory_order_release);
-	}
+	if (!globals::features::dx12Control.WantsMaterialPreparation())
+		return;
+	const auto scope = CurrentAttachedScope();
+	if (!scope)
+		return;
 	auto grid = globals::features::dx12Resources.GetGrid();
-	if (!grid || grid->requested.empty() || !grid->requested.front().scope ||
-		(fullNative && grid->requested.front().scope != CurrentAttachedScope())) {
-		if (!fullNative) {
-			shadowLightScope.store(0, std::memory_order_release);
-			shadowLights.store(nullptr, std::memory_order_release);
-			std::scoped_lock lock(runtimeLightMutex);
-			ResetFullLightInventory();
-		}
-		return;
+	if (grid && (grid->requested.empty() || grid->requested.front().scope != scope))
+		grid.reset();
+	if (!backend) {
+		std::string reason;
+		backend = GraphicsBackend::Create(globals::d3d::device, globals::d3d::context, reason);
 	}
-	if (fullNative) {
-		// The static scene remains independent of moving character casters.
-		if (!backend) {
-			std::string reason;
-			backend = GraphicsBackend::Create(globals::d3d::device, globals::d3d::context, reason);
-		}
-		if (backend) {
-			globals::features::nativeLLF.ObserveFrame(grid,grid->requested.front().scope,frame,backend->d3d12Device.get());
-			NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
-			PrepareFullNativeDirect(frame);
-			nativeWater.Update(*grid,globals::d3d::device,globals::d3d::context,frame);
-			if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
-			// Acquire the owned pose early, then admit the recorded work at
-			// the opaque boundary after rigid mover observations.
-			if (!globals::state->isMapMenuOpen && !globals::state->nativeFirstPersonDepth &&
-				!(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
-				characterCasters->PrepareActors(*backend, frame, grid->requested.front().scope, npcUpdateInterval, playerUpdateInterval);
-		}
-		if (acceleration.Start(globals::d3d::device, globals::d3d::context))
-			acceleration.Request(std::move(grid));
-		return;
+	if (backend) {
+		globals::features::nativeLLF.ObserveFrame(grid, scope, frame, backend->d3d12Device.get());
+		NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
+		PrepareFullNativeDirect(frame);
+		if (grid)
+			nativeWater.Update(*grid, globals::d3d::device, globals::d3d::context, frame);
+		if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
+		if (!globals::state->isMapMenuOpen && !globals::state->nativeFirstPersonDepth &&
+			!(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
+			characterCasters->PrepareActors(*backend, frame, scope, npcUpdateInterval, playerUpdateInterval);
 	}
-	shadowLightScope.store(grid->requested.front().scope, std::memory_order_release);
-	// SCM reads a single per-frame publication without re-enumerating tiles
-	// for every shadow light; the same ordered sources feed RayQuery.
-	if (GetFrameNativeMode() != DX12::SCMNativeMode::FullRT)
-		shadowLights.store(std::make_shared<const std::vector<DX12::PreparedLight>>(
-							   globals::features::dx12Resources.GetPreparedLights()),
-			std::memory_order_release);
-	// Only a revision-coalesced mailbox handoff on this thread. All BLAS/TLAS
-	// allocations and command recording run as bounded shared-pool tasks.
-	if (acceleration.Start(globals::d3d::device, globals::d3d::context))
+	if (grid && acceleration.Start(globals::d3d::device, globals::d3d::context))
 		acceleration.Request(std::move(grid));
 }
 
