@@ -131,7 +131,7 @@ namespace DX12Native
 			bool fresh = false, collectStats = false;
 		};
 		std::shared_ptr<RecordWork> pendingRecord;
-		static void TryRecord(const std::shared_ptr<RecordWork>& work) noexcept;
+		static bool TryRecord(const std::shared_ptr<RecordWork>& work) noexcept;
 		static void RecordDispatch(const std::shared_ptr<DirectLightingFrame>& slot, ID3D12GraphicsCommandList* command, bool fresh, bool collectStats);
 		void QueueReuse(const std::shared_ptr<DirectLightingFrame>& slot);
 		void AdoptReuse();

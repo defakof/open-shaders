@@ -500,7 +500,9 @@ namespace DX12Native
 			if (deferRecording) {
 				try {
 					if (const auto scheduler = DX12::GetTaskScheduler())
-						queued = scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, [work] { TryRecord(work); });
+						queued = scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, [weak = std::weak_ptr<RecordWork>(work)] {
+							if (const auto pending = weak.lock()) TryRecord(pending);
+						});
 				} catch (...) {}
 			}
 			if (!queued) SubmitPending(slot->frame);
@@ -510,16 +512,17 @@ namespace DX12Native
 		}
 	}
 
-	void DirectLightingTrace::TryRecord(const std::shared_ptr<RecordWork>& work) noexcept
+	bool DirectLightingTrace::TryRecord(const std::shared_ptr<RecordWork>& work) noexcept
 	{
 		auto expected = RecordState::Queued;
-		if (!work->state.compare_exchange_strong(expected, RecordState::Recording, std::memory_order_acq_rel)) return;
+		if (!work->state.compare_exchange_strong(expected, RecordState::Recording, std::memory_order_acq_rel)) return false;
 		try {
 			RecordDispatch(work->slot, work->commands.get(), work->fresh, work->collectStats);
 			work->state.store(RecordState::Ready, std::memory_order_release);
 		} catch (...) {
 			work->state.store(RecordState::Failed, std::memory_order_release);
 		}
+		return true;
 	}
 
 	void DirectLightingTrace::RecordDispatch(const std::shared_ptr<DirectLightingFrame>& slot,
@@ -592,8 +595,7 @@ namespace DX12Native
 		auto& slot = work->slot;
 		bool submitted = false;
 		try {
-			const bool tryInline = work->state.load(std::memory_order_acquire) == RecordState::Queued;
-			if (tryInline) TryRecord(work);
+			const bool tryInline = TryRecord(work);
 			const auto state = work->state.load(std::memory_order_acquire);
 			if (state == RecordState::Ready) {
 				slot->allocator = std::move(work->allocator);
