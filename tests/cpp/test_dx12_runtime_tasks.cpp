@@ -1271,3 +1271,16 @@ TEST_CASE("NativeLLF parallel grouping agrees with serial discovery and isolates
     CHECK((grouping.runtimeGroups[1]==std::vector<size_t>{4}));
     CHECK((grouping.runtimeGroups[2]==std::vector<size_t>{5}));
 }
+
+TEST_CASE("Published GPU dependencies only wait across queues", "[dx12][fence]")
+{
+	using DX12Native::ProducerWait;
+	using DX12Native::SelectProducerWait;
+	CHECK(SelectProducerWait(true, true, 3, 5) == ProducerWait::None);
+	CHECK(SelectProducerWait(false, true, 3, 5) == ProducerWait::CrossQueue);
+	CHECK(SelectProducerWait(false, true, 5, 5) == ProducerWait::None);
+	CHECK(SelectProducerWait(true, false, 0, 5) == ProducerWait::Invalid);
+	CHECK(SelectProducerWait(true, true, 0, 0) == ProducerWait::Invalid);
+	CHECK(SelectProducerWait(true, true, UINT64_MAX, 5) == ProducerWait::Invalid);
+	CHECK(SelectProducerWait(true, true, 3, UINT64_MAX) == ProducerWait::Invalid);
+}

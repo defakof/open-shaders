@@ -8,6 +8,15 @@ namespace DX12Native
 	// An untracked submission has no ordinary completion marker. Device removal permits retirement, but must never be interpreted as a successful GPU build.
 	inline constexpr uint64_t kUntrackedFenceValue = std::numeric_limits<uint64_t>::max();
 
+	/** @brief A published signal is ordered by its own queue or by a completed fence. */
+	enum class ProducerWait { Invalid, None, CrossQueue };
+	constexpr ProducerWait SelectProducerWait(bool sameQueue, bool hasFence, uint64_t completed, uint64_t target)
+	{
+		if (!hasFence || !target || target == kUntrackedFenceValue || completed == kUntrackedFenceValue)
+			return ProducerWait::Invalid;
+		return sameQueue || completed >= target ? ProducerWait::None : ProducerWait::CrossQueue;
+	}
+
 	/** @brief Only a tracked fence value may prove successful GPU completion. */
 	constexpr bool FenceValueCompleted(bool hasFence, uint64_t completed, uint64_t target)
 	{

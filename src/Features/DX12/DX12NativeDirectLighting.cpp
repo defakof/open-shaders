@@ -464,14 +464,14 @@ namespace DX12Native
 				command->ResourceBarrier(1, &restore);
 			}
 			Eval::Check(command->Close());
-			Eval::Check(backend.commandQueue->Wait(slot->material->producerFence.get(), slot->material->producerValue));
-			if (slot->characters) Eval::Check(backend.commandQueue->Wait(slot->characters->readyFence.get(), slot->characters->readyValue));
+			Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->material->producerQueue.get(), slot->material->producerFence.get(), slot->material->producerValue));
+			if (slot->characters) Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->characters->producerQueue.get(), slot->characters->readyFence.get(), slot->characters->readyValue));
 			ID3D12CommandList* lists[]{ command };
 			backend.commandQueue->ExecuteCommandLists(1, lists);
 			submitted = true;
 			const uint64_t value = nextFence + 1;
 			Eval::Check(backend.commandQueue->Signal(completion.get(), value));
-			nextFence = value; slot->readyValue = value; slot->statsPending = collectStats;
+			nextFence = value; slot->producerQueue = backend.commandQueue; slot->readyValue = value; slot->statsPending = collectStats;
 			current = slot;
 			dispatchedLights = lightCount;
 			failure.clear();

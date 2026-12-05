@@ -680,6 +680,7 @@ namespace DX12Native
 			uint32_t quality = kNativeQualityMedium;
 			static constexpr D3D12_RESOURCE_STATES publishedState = D3D12_RESOURCE_STATE_COMMON;
 			MaterialFrameContract::SurfaceCorrespondence correspondence = MaterialFrameContract::SurfaceCorrespondence::DepthOnly;
+			winrt::com_ptr<ID3D12CommandQueue> producerQueue;
 			winrt::com_ptr<ID3D12Fence> producerFence;
 			uint64_t producerValue=0, geometryRevision=0, materialRevision=0;
 			uint32_t frame=0, width=0, height=0, scope=0;
@@ -1509,6 +1510,7 @@ namespace DX12Native
 					materialFrame->projectionLookup=pending->projectionLookup;
 					materialFrame->raster=pending->raster; materialFrame->scene=pending->scene;
 					materialFrame->descriptors=pending->descriptors;
+					materialFrame->producerQueue=backend.commandQueue;
 					materialFrame->producerValue=value; materialFrame->geometryRevision=pending->geometryRevision;
 					materialFrame->materialRevision=seed ? seed->revision : 0;
 					materialFrame->frame=frame; materialFrame->scope=pending->scope; materialFrame->quality=pending->sampleQuality;

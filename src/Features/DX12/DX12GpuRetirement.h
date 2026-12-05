@@ -24,6 +24,17 @@ namespace DX12Native
 		return device && FAILED(device->GetDeviceRemovedReason());
 	}
 
+	/** @brief Order a previously submitted producer without adding a same-queue wait. */
+	inline HRESULT WaitForPublishedFence(ID3D12CommandQueue* consumer, ID3D12CommandQueue* producer,
+		ID3D12Fence* fence, uint64_t value)
+	{
+		if (!consumer) return E_INVALIDARG;
+		const auto decision = SelectProducerWait(consumer == producer, fence != nullptr,
+			fence ? fence->GetCompletedValue() : 0, value);
+		if (decision == ProducerWait::Invalid) return E_FAIL;
+		return decision == ProducerWait::CrossQueue ? consumer->Wait(fence, value) : S_OK;
+	}
+
 	struct FenceDependency
 	{
 		winrt::com_ptr<ID3D12Fence> fence;

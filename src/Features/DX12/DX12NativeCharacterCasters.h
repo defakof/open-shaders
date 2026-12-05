@@ -92,6 +92,7 @@ namespace DX12Native
         uint32_t rigidShadingCount = 0;
         std::vector<winrt::com_ptr<ID3D12Resource>> rigidResources;
         std::vector<std::shared_ptr<const RigidRecordedBuild>> rigidBuilds;
+        winrt::com_ptr<ID3D12CommandQueue> producerQueue;
         winrt::com_ptr<ID3D12Fence> readyFence;
         winrt::com_ptr<ID3D12Resource> acceleration, bottom, positions, scratch, bind, palette, indices, instance;
         winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -1146,6 +1147,7 @@ namespace DX12Native
                 backend.commandQueue->ExecuteCommandLists(1, lists);
                 const auto value = ++nextFence;
                 Eval::Check(backend.commandQueue->Signal(completion.get(), value));
+                next->producerQueue = backend.commandQueue;
                 next->readyValue = value;
                 current = std::move(next);
                 failure.clear();
@@ -1401,6 +1403,7 @@ namespace DX12Native
                 }
                 const auto value = ++nextFence;
                 Eval::Check(backend.commandQueue->Signal(completion.get(), value));
+                next->producerQueue = backend.commandQueue;
                 next->readyValue = value;
                 combined = std::move(next);
             } catch (const std::exception& error) {
