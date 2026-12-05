@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace DX12Native::WaterGeometry
 {
@@ -21,12 +22,38 @@ namespace DX12Native::WaterGeometry
             loX>hiX || loY>hiY) return {};
         return CellWindow{int32_t(loX),int32_t(loY),int32_t(hiX),int32_t(hiY)};
     }
+    struct CellRectangle
+    {
+        int32_t x,y;
+        uint32_t width,height;
+        bool operator==(const CellRectangle&) const = default;
+    };
+    // Rectangles remain disjoint. Subtract an attached cell without expanding
+    // the entire coarse tile into individual cells.
+    inline void RemoveCell(std::vector<CellRectangle>& rectangles,int32_t x,int32_t y)
+    {
+        for(size_t i=0;i<rectangles.size();++i) {
+            const auto r=rectangles[i];
+            const int64_t right=int64_t(r.x)+r.width, top=int64_t(r.y)+r.height;
+            if(x<r.x || y<r.y || x>=right || y>=top) continue;
+            rectangles.erase(rectangles.begin()+i);
+            if(y>r.y) rectangles.push_back({r.x,r.y,r.width,uint32_t(int64_t(y)-r.y)});
+            if(int64_t(y)+1<top) rectangles.push_back({r.x,int32_t(int64_t(y)+1),r.width,uint32_t(top-y-1)});
+            if(x>r.x) rectangles.push_back({r.x,y,uint32_t(int64_t(x)-r.x),1});
+            if(int64_t(x)+1<right) rectangles.push_back({int32_t(int64_t(x)+1),y,uint32_t(right-x-1),1});
+            return;
+        }
+    }
+    inline std::optional<std::array<float,12>> PlaneTransform(CellRectangle rect,float height)
+    {
+        if(!rect.width || !rect.height || !std::isfinite(height) || std::abs(height)>=50000.0f) return {};
+        const float sx=float(double(rect.width)*kCellSize),sy=float(double(rect.height)*kCellSize);
+        const float px=float(double(rect.x)*kCellSize),py=float(double(rect.y)*kCellSize);
+        return std::array<float,12>{sx,0,0,px,0,sy,0,py,0,0,1,height};
+    }
     inline std::optional<std::array<float,12>> PlaneTransform(int32_t x,int32_t y,uint32_t size,float height)
     {
-        if(!size || !std::isfinite(height) || std::abs(height)>=50000.0f) return {};
-        const float extent=float(double(size)*kCellSize);
-        const float px=float(double(x)*kCellSize), py=float(double(y)*kCellSize);
-        return std::array<float,12>{extent,0,0,px,0,extent,0,py,0,0,1,height};
+        return PlaneTransform({x,y,size,size},height);
     }
     constexpr bool IsWaterInstance(uint8_t mask) { return mask==kInstanceMask; }
 }

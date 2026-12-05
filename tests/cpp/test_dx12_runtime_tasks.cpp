@@ -1208,3 +1208,26 @@ TEST_CASE("Native water plane instances cover negative Skyrim cells without opaq
     CHECK(IsWaterInstance(0x80));
     CHECK_FALSE(IsWaterInstance(0xff));
 }
+
+TEST_CASE("World water coarse rectangles exclude attached cells without gaps or overlaps","[dx12][water]")
+{
+    using namespace DX12Native::WaterGeometry;
+    std::vector<CellRectangle> rectangles{{-16,-16,32,32}};
+    RemoveCell(rectangles,-1,-1);
+    RemoveCell(rectangles,0,0);
+    RemoveCell(rectangles,-1,-1);
+    RemoveCell(rectangles,32,32);
+    uint64_t area=0;
+    for(const auto& r:rectangles) {
+        area+=uint64_t(r.width)*r.height;
+        REQUIRE(PlaneTransform(r,123.0f));
+    }
+    CHECK(area==1022);
+    for(int y=-16;y<16;++y)
+        for(int x=-16;x<16;++x) {
+            unsigned count=0;
+            for(const auto& r:rectangles)
+                count+=x>=r.x && y>=r.y && x<int64_t(r.x)+r.width && y<int64_t(r.y)+r.height;
+            CHECK(count==((x==y && (x==-1 || x==0))?0u:1u));
+        }
+}

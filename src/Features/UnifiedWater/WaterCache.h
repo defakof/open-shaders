@@ -49,7 +49,7 @@ public:
 		std::vector<NativeTile> tiles;
 		bool available=false;
 	};
-	NativeTiles GetNativeTiles(const RE::TESWorldSpace* worldSpace,int32_t minX,int32_t minY,int32_t maxX,int32_t maxY) const;
+	NativeTiles GetNativeWorldTiles(const RE::TESWorldSpace* worldSpace,const std::shared_ptr<const void>& previous) const;
 
 	/** @brief Thread-safe snapshot of asynchronous cache build progress. */
 	struct BuildProgressSnapshot

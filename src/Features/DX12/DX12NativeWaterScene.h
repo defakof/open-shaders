@@ -5,6 +5,7 @@
 #include "RE/B/BSTriShape.h"
 #include <atomic>
 #include <unordered_map>
+#include <set>
 
 namespace DX12Native
 {
@@ -26,14 +27,28 @@ namespace DX12Native
             std::array<float,12> transform{};
             std::shared_ptr<const DX12::Shape> shape;
         };
-        struct Tile { WaterCache::NativeTile tile; std::shared_ptr<const DX12::Shape> shape; };
+        struct Tile { WaterGeometry::CellRectangle rect; uint32_t formID; float height; std::shared_ptr<const DX12::Shape> shape; };
+        using AttachedCells=std::set<std::pair<int32_t,int32_t>>;
+        using CachedSource=std::vector<WaterCache::NativeTile>;
+        using PreparedTiles=std::vector<Tile>;
+        struct PrepareJob
+        {
+            std::shared_ptr<const CachedSource> source;
+            AttachedCells attached;
+            std::shared_ptr<const PreparedTiles> result;
+            std::atomic<bool> finished{false};
+        };
+        bool PrepareWorldTiles(const AttachedCells& attached);
         struct Desired { uint32_t scope=0; uint64_t revision=0; bool interior=false; uint32_t cached=0,live=0,rejected=0; bool cacheAvailable=false; };
         AccelerationWorker worker;
         std::unordered_map<const RE::BSTriShape*,Live> live;
-        std::vector<Tile> tiles;
+        std::shared_ptr<const PreparedTiles> tiles,publishedTiles;
+        std::shared_ptr<const CachedSource> cachedSource,preparedSource;
+        AttachedCells preparedAttached;
+        std::shared_ptr<PrepareJob> prepareJob;
+        std::shared_ptr<std::atomic<uint64_t>> tileIDs=std::make_shared<std::atomic<uint64_t>>(0);
         std::shared_ptr<const DX12::Grid> lastGrid;
         std::shared_ptr<const void> cacheOwner;
-        std::optional<WaterGeometry::CellWindow> cacheWindow;
         uint64_t nextID=0,nextRevision=0;
         uint32_t capturedScope=0,lastCacheFrame=UINT32_MAX;
         bool cacheAvailable=false;

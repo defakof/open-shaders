@@ -126,9 +126,9 @@ struct UnifiedWater : OverlayFeature
 	/** @brief Installs engine hooks for water mesh replacement and worldspace handling. */
 	virtual void PostPostLoad() override;
 
-	WaterCache::NativeTiles GetNativeWaterTiles(const RE::TESWorldSpace* world,int32_t minX,int32_t minY,int32_t maxX,int32_t maxY) const
+	WaterCache::NativeTiles GetNativeWorldWaterTiles(const RE::TESWorldSpace* world,const std::shared_ptr<const void>& previous) const
 	{
-		return waterCache ? waterCache->GetNativeTiles(world,minX,minY,maxX,maxY) : WaterCache::NativeTiles{};
+		return waterCache ? waterCache->GetNativeWorldTiles(world,previous) : WaterCache::NativeTiles{};
 	}
 
 private:
