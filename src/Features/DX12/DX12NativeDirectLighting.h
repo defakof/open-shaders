@@ -84,7 +84,7 @@ namespace DX12Native
 		void Poll(uint32_t frame);
 		/** @brief Prepare a free output slot without consuming material or camera inputs. */
 		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height);
-		void Reset() { pendingPreparation.reset(); current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
+		void Reset() { pendingPreparation.reset(); pendingReuse.reset(); current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
 		void Dispatch(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 			uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled = false,
@@ -114,7 +114,14 @@ namespace DX12Native
 			std::atomic<bool> finished{ false };
 			std::shared_ptr<DirectLightingFrame> slot;
 		};
+		struct ReusableCommands : PreparedCommands {
+			std::weak_ptr<DirectLightingFrame> target;
+		};
 		std::shared_ptr<PreparedCommands> pendingPreparation;
+		std::shared_ptr<ReusableCommands> pendingReuse;
+		void QueueReuse(const std::shared_ptr<DirectLightingFrame>& slot);
+		void AdoptReuse();
+		static void CreateCommands(DirectLightingFrame& slot, ID3D12Device* device);
 		std::shared_ptr<DirectLightingFrame> AllocateSlot(ID3D12Device* device, uint32_t width, uint32_t height);
 		void QueuePreparation();
 		static std::shared_ptr<DirectLightingFrame> AllocateFixedSlot(ID3D12Device* device, ID3D12RootSignature* signature, ID3D12PipelineState* state);

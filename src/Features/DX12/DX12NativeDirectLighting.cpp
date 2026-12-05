@@ -229,11 +229,8 @@ namespace DX12Native
 		replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
 		replacement->root.copy_from(signature);
 		replacement->pipeline.copy_from(state);
-		Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
-		Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), state, IID_PPV_ARGS(replacement->commands.put())));
+		CreateCommands(*replacement, device);
 		replacement->descriptors->SetName(L"NativeLighting::DirectDescriptors");
-		replacement->allocator->SetName(L"NativeLighting::DirectAllocator");
-		replacement->commands->SetName(L"NativeLighting::DirectCommands");
 		replacement->camera->SetName(L"NativeLighting::DirectCamera");
 		replacement->emptyClusterTable->SetName(L"NativeLighting::EmptyClusterTable");
 		replacement->counters->SetName(L"NativeLighting::DirectCounters");
@@ -241,6 +238,14 @@ namespace DX12Native
 		replacement->counterInit->SetName(L"NativeLighting::DirectCounterInit");
 		RecordFixedBindings(*replacement, device);
 		return replacement;
+	}
+
+	void DirectLightingTrace::CreateCommands(DirectLightingFrame& slot, ID3D12Device* device)
+	{
+		Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(slot.allocator.put())));
+		Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.get(), slot.pipeline.get(), IID_PPV_ARGS(slot.commands.put())));
+		slot.allocator->SetName(L"NativeLighting::DirectAllocator");
+		slot.commands->SetName(L"NativeLighting::DirectCommands");
 	}
 
 	void DirectLightingTrace::RecordFixedBindings(DirectLightingFrame& slot, ID3D12Device* device)
@@ -281,6 +286,50 @@ namespace DX12Native
 		pendingPreparation = std::move(job);
 	}
 
+	void DirectLightingTrace::QueueReuse(const std::shared_ptr<DirectLightingFrame>& slot)
+	{
+		const auto scheduler = DX12::GetTaskScheduler();
+		if (!scheduler || pendingReuse || !slot || slot.use_count() != 1 ||
+			slot->fixedBindingsRecorded || !slot->allocator || !slot->commands ||
+			!GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) return;
+		auto job = std::make_shared<ReusableCommands>();
+		job->target = slot;
+		auto& packet = job->slot = std::make_shared<DirectLightingFrame>();
+		packet->root = slot->root; packet->pipeline = slot->pipeline;
+		packet->descriptors = slot->descriptors; packet->camera = slot->camera; packet->counters = slot->counters;
+		packet->allocator = std::move(slot->allocator); packet->commands = std::move(slot->commands);
+		const auto restore = [&] {
+			slot->allocator = std::move(packet->allocator);
+			slot->commands = std::move(packet->commands);
+		};
+		bool accepted = false;
+		try {
+			accepted = scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, [job, device = owner.d3d12Device] {
+				try {
+					Eval::Check(job->slot->allocator->Reset());
+					Eval::Check(job->slot->commands->Reset(job->slot->allocator.get(), job->slot->pipeline.get()));
+					RecordFixedBindings(*job->slot, device.get());
+				} catch (...) {
+					job->slot.reset();
+				}
+				job->finished.store(true, std::memory_order_release);
+			});
+		} catch (...) {}
+		if (!accepted) { restore(); return; }
+		pendingReuse = std::move(job);
+	}
+
+	void DirectLightingTrace::AdoptReuse()
+	{
+		if (!pendingReuse || !pendingReuse->finished.load(std::memory_order_acquire)) return;
+		auto job = std::exchange(pendingReuse, nullptr);
+		const auto target = job->target.lock();
+		if (!target || target->commands || !job->slot || !job->slot->fixedBindingsRecorded) return;
+		target->allocator = std::move(job->slot->allocator);
+		target->commands = std::move(job->slot->commands);
+		target->fixedBindingsRecorded = true;
+	}
+
 	void DirectLightingTrace::Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height)
 	{
 		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride)
@@ -291,12 +340,15 @@ namespace DX12Native
 			Initialize(backend);
 			if (completion->GetCompletedValue() == UINT64_MAX)
 				return;
+			AdoptReuse();
 			auto* selected = FindSlot(width, height);
 			if (selected && (!*selected || (*selected)->width != width || (*selected)->height != height)) {
 				if (!pendingPreparation)
 					QueuePreparation();
 				if (!pendingPreparation || pendingPreparation->finished.load(std::memory_order_acquire))
 					*selected = AllocateSlot(backend.d3d12Device.get(), width, height);
+			} else if (selected) {
+				QueueReuse(*selected);
 			}
 		} catch (const std::exception& error) {
 			failure = error.what();
@@ -330,6 +382,7 @@ namespace DX12Native
 			Initialize(backend);
 			if (completion->GetCompletedValue() == UINT64_MAX)
 				throw std::runtime_error("Direct lighting device removed");
+			AdoptReuse();
 			selected = FindSlot(width, height);
 			if (!selected) { failure = "Direct lighting frame pool busy"; return; }
 			auto& slot = *selected;
@@ -338,8 +391,12 @@ namespace DX12Native
 				slot = AllocateSlot(device, width, height);
 			const bool fresh = slot->readyValue == 0;
 			if (!slot->fixedBindingsRecorded) {
-				Eval::Check(slot->allocator->Reset());
-				Eval::Check(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
+				if (!slot->commands) {
+					CreateCommands(*slot, device);
+				} else {
+					Eval::Check(slot->allocator->Reset());
+					Eval::Check(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
+				}
 				RecordFixedBindings(*slot, device);
 			}
 			slot->fixedBindingsRecorded = false;
