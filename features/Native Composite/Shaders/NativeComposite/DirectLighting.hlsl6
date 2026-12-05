@@ -66,6 +66,7 @@ cbuffer DirectInputs : register(b0)
     uint StaticVisibilityEnabled;
     uint TerrainSourceCount,TerrainBindingCount,TerrainRecordCount;
     uint AuthoredEnvironmentEnabled;
+    uint CollectStats;
 };
 
 float4 UnpackHalf4(uint2 value)
@@ -150,6 +151,7 @@ groupshared float3 TileMin[64];
 groupshared float3 TileMax[64];
 groupshared uint TileLights[2048];
 groupshared uint TileCount;
+groupshared uint TileWaveCount;
 groupshared uint TileStats[4];
 groupshared uint TileRays;
 
@@ -284,7 +286,7 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
     }
     float viewDistance=length(deltaView);
     NativeTerrainField terrainField; float terrainWeights[8]; float4 terrainVariation; float terrainTapWeight,terrainReference;
-    bool terrainReady=NativePrepareTerrainShadow(shadow,offset,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference);
+    bool terrainReady=false, terrainEvaluated=false;
     // Stable interleaved gradient noise avoids temporal shimmer.
     float shadowNoise=frac(52.9829189*frac(dot(float2(pixel),float2(0.06711056,0.00583715))));
     float ndv = max(saturate(dot(n,view)), 1e-4);
@@ -317,6 +319,10 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
             evidence |= visibility;
             if ((visibility & DirectOccluded) == 0u) {
                 ++contributing;
+                if (!terrainEvaluated) {
+                    terrainReady=NativePrepareTerrainShadow(shadow,offset,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference);
+                    terrainEvaluated=true;
+                }
                 float3 dd=0,ds=0,dt=0;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
                 float heightVisibility=NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,true);
@@ -364,6 +370,10 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
             evidence |= DirectShadowNotRequested;
         }
         ++contributing;
+        if (!terrainEvaluated) {
+            terrainReady=NativePrepareTerrainShadow(shadow,offset,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference);
+            terrainEvaluated=true;
+        }
         float3 dd=0,ds=0,dt=0;
 #ifdef NATIVE_SPECIALIZED_V2_RUNTIME
         float heightVisibility=NativeDirectHeightVisibility(shadow,terrainField,terrainWeights,terrainVariation,terrainTapWeight,terrainReference,terrainReady,NativeSpecializedBaseDirection(l,s),viewDistance,shadowNoise,false);
@@ -442,18 +452,30 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint2 pixel = id.xy;
     float3 world, cameraWorld;
     bool receiver = Reconstruct(pixel, world, cameraWorld);
-    TileMin[lane] = receiver ? world : float3(3.402823e38,3.402823e38,3.402823e38);
-    TileMax[lane] = receiver ? world : float3(-3.402823e38,-3.402823e38,-3.402823e38);
-    if (lane == 0u) { TileCount = 0u; TileRays = 0u; }
-    if (lane < 4u) TileStats[lane] = 0u;
+    const float3 lo = receiver ? world : float3(3.402823e38,3.402823e38,3.402823e38);
+    const float3 hi = receiver ? world : float3(-3.402823e38,-3.402823e38,-3.402823e38);
+    if (lane == 0u) { TileCount = 0u; TileWaveCount = 0u; TileRays = 0u; }
+    if (lane < 4u && CollectStats != 0u) TileStats[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    [unroll] for (uint step=32u; step>0u; step>>=1u) {
-        if (lane < step) {
-            TileMin[lane] = min(TileMin[lane],TileMin[lane+step]);
-            TileMax[lane] = max(TileMax[lane],TileMax[lane+step]);
-        }
-        GroupMemoryBarrierWithGroupSync();
+    const float3 waveLo = WaveActiveMin(lo);
+    const float3 waveHi = WaveActiveMax(hi);
+    if (WaveIsFirstLane()) {
+        uint index;
+        InterlockedAdd(TileWaveCount,1u,index);
+        TileMin[index] = waveLo;
+        TileMax[index] = waveHi;
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u) {
+        float3 tileLo = TileMin[0], tileHi = TileMax[0];
+        [loop] for (uint i=1u; i<TileWaveCount; ++i) {
+            tileLo = min(tileLo,TileMin[i]);
+            tileHi = max(tileHi,TileMax[i]);
+        }
+        TileMin[0] = tileLo;
+        TileMax[0] = tileHi;
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (all(TileMin[0] <= TileMax[0])) {
         bool dense = true;
         if (WorldLightClusters.Load(0u) != 0u && WorldLightClusters.Load(4u) == LightCount) {
@@ -513,6 +535,8 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         laneCategory = category;
         laneRays = rays;
     }
+    // Only sampled frames aggregate GPU diagnostics; lighting is identical.
+    if (CollectStats == 0u) return;
     const uint validLane = all(pixel < Size) ? 1u : 0u;
     const uint wave0 = WaveActiveCountBits(validLane != 0u && laneCategory == 0u);
     const uint wave1 = WaveActiveCountBits(validLane != 0u && laneCategory == 1u);

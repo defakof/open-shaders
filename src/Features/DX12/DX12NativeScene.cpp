@@ -2667,7 +2667,7 @@ json DX12NativeScene::GetStatus() const
 		const auto& stats = fullNativeDirect->GetStats();
 		status["nativeDirectLighting"] = { { "lights", fullNativeDirect->DispatchedLights() },
 			{ "failure", fullNativeDirect->Failure() }, { "gpuMilliseconds", stats.gpuMilliseconds },
-			{ "timingFrame", stats.timingFrame } };
+			{ "timingFrame", stats.timingFrame }, { "counterFrame", stats.frame }, { "counts", stats.counts } };
 	}
 	return status;
 }

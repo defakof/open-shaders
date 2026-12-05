@@ -33,6 +33,7 @@ namespace DX12Native
 			uint32_t staticVisibilityEnabled;
 			uint32_t terrainSourceCount, terrainBindingCount, terrainRecordCount;
 			uint32_t authoredEnvironmentEnabled;
+			uint32_t collectStats;
 		};
 		static_assert(sizeof(Constants) <= 256);
 
@@ -326,7 +327,8 @@ namespace DX12Native
 			slot->readyFence = completion; slot->readyValue = UINT64_MAX; slot->statsPending = false;
 			slot->root = root; slot->pipeline = pipeline;
 			slot->frame = material->frame; slot->quality = SanitizeNativeQuality(quality); slot->material = std::move(material);
-			slot->timingSample=slot->frame%120u==0u && (slot->timing.heap || slot->timing.Initialize(device,backend.commandQueue.get()));
+			const bool collectStats = slot->frame % 120u == 0u;
+			slot->timingSample = collectStats && (slot->timing.heap || slot->timing.Initialize(device,backend.commandQueue.get()));
 			slot->characters = characters && characters->Submitted(slot->frame, slot->material->scope) ? std::move(characters) : nullptr;
 			slot->staticVisibilityAvailable = slot->material->HasSecondaryGeometry();
 			slot->dynamicVisibilityAvailable = bool(slot->characters);
@@ -369,7 +371,7 @@ namespace DX12Native
 				0.0f, 0u, slot->staticVisibilityAvailable ? slot->material->scene->materialEvaluation->instanceCount : 0u, (slot->material->parallaxShadows ? 1u : 0u)|(slot->material->terrainHeightShadows ? 2u : 0u), directional.direction, directional.radiance, foliageScatteringEnabled ? 1u : 0u, slot->characters ? 1u : 0u, slot->quality, slot->frame, slot->staticVisibilityAvailable ? 1u : 0u,
 				slot->material->rasterMaterialEvaluation->rasterSourceCount,
 				slot->material->rasterMaterialEvaluation->instanceCount,
-				slot->material->rasterMaterialEvaluation->recordCount, slot->material->HasAuthoredEnvironment()?1u:0u };
+				slot->material->rasterMaterialEvaluation->recordCount, slot->material->HasAuthoredEnvironment()?1u:0u, collectStats?1u:0u };
 			slot->directionalIncluded = directional.direction.w != 0.0f;
 			slot->directional = directional;
 			slot->lightCount = lightCount;
@@ -428,11 +430,8 @@ namespace DX12Native
 			const auto dynamicBounds = slot->characters ? slot->characters->bounds.Pack() : CasterBounds::Packed{};
 			static_assert(sizeof(dynamicBounds) == 8 * sizeof(uint32_t));
 			command->SetComputeRoot32BitConstants(21, 8, &dynamicBounds, 0);
-			if (!fresh) {
-				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-				command->ResourceBarrier(1, &counterStart);
-			}
-			command->CopyBufferRegion(slot->counters.get(), 0, slot->counterInit.get(), 0, kCounterBytes);
+			if (collectStats)
+				command->CopyBufferRegion(slot->counters.get(), 0, slot->counterInit.get(), 0, kCounterBytes);
 			const auto counterUav = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			command->ResourceBarrier(1, &counterUav);
 			const auto depthStart = CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -452,9 +451,16 @@ namespace DX12Native
 				CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)
 			};
 			command->ResourceBarrier(UINT(end.size()), end.data());
-			const auto counterEnd = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-			command->ResourceBarrier(1, &counterEnd);
-			command->CopyBufferRegion(slot->readback.get(), 0, slot->counters.get(), 0, kCounterBytes);
+			if (collectStats) {
+				const auto counterEnd = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+				command->ResourceBarrier(1, &counterEnd);
+				command->CopyBufferRegion(slot->readback.get(), 0, slot->counters.get(), 0, kCounterBytes);
+				const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+				command->ResourceBarrier(1, &restore);
+			} else {
+				const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+				command->ResourceBarrier(1, &restore);
+			}
 			Eval::Check(command->Close());
 			Eval::Check(backend.commandQueue->Wait(slot->material->producerFence.get(), slot->material->producerValue));
 			if (slot->characters) Eval::Check(backend.commandQueue->Wait(slot->characters->readyFence.get(), slot->characters->readyValue));
@@ -463,7 +469,7 @@ namespace DX12Native
 			submitted = true;
 			const uint64_t value = nextFence + 1;
 			Eval::Check(backend.commandQueue->Signal(completion.get(), value));
-			nextFence = value; slot->readyValue = value; slot->statsPending = true;
+			nextFence = value; slot->readyValue = value; slot->statsPending = collectStats;
 			current = slot;
 			dispatchedLights = lightCount;
 			failure.clear();
