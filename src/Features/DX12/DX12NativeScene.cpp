@@ -326,7 +326,7 @@ void DX12NativeScene::OnWorldCameraBuilt(const Util::CameraStateEntry& entry, bo
 		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() || !nativeSessionStarted ||
 		entry.referenceCamera != RE::Main::WorldRootCamera())
 		return;
-	const auto& graphics = *globals::game::graphicsState;
+	auto& graphics = *globals::game::graphicsState;
 	const auto engine = graphics.GetFrameCount();
 	const auto plugin = globals::state->frameCount;
 	if (!jittered && builtCamera.engineFrame == engine && builtCamera.pluginFrame == plugin && builtCamera.jittered)

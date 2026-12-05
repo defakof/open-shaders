@@ -114,7 +114,9 @@ TEST_CASE("Native reservation bounds capture before submission without occupying
     CHECK(scheduler.Snapshot().active == 0);
     CHECK_FALSE(scheduler.TryReserve(TaskLane::Acceleration));
     CHECK_FALSE(scheduler.TrySubmit(TaskLane::Acceleration, [] {}));
+    const auto blockedGeneration=scheduler.CapacityGeneration();
     CHECK(scheduler.CompleteReservation(reservations.back()));
+    CHECK(scheduler.CapacityGeneration()>blockedGeneration);
     reservations.pop_back();
     std::atomic<bool> ran{ false };
     CHECK(scheduler.CompleteReservation(reservations.back(), [&] { ran.store(true); }));
@@ -137,4 +139,15 @@ TEST_CASE("Texture residency participates in the dedicated native pool", "[dx12]
     REQUIRE(scheduler.TrySubmit(TaskLane::TextureResidency,[&]{ran.store(true);}));
     scheduler.Close();
     CHECK(ran.load());
+}
+
+TEST_CASE("Dequeued native tasks publish admission capacity", "[dx12][runtime-task]")
+{
+    using namespace DX12;
+    TaskScheduler scheduler(1);
+    const auto generation=scheduler.CapacityGeneration();
+    std::atomic<uint64_t> observed{0};
+    REQUIRE(scheduler.TrySubmit(TaskLane::ScenePrepare,[&]{observed.store(scheduler.CapacityGeneration());}));
+    scheduler.Close();
+    CHECK(observed.load()>generation);
 }

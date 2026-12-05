@@ -3,6 +3,8 @@
 #include <BS_thread_pool.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <span>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +114,7 @@ namespace DX12
 		TaskScheduler& operator=(const TaskScheduler&) = delete;
 
 		unsigned Capacity() const { return capacity; }
+		uint64_t CapacityGeneration() const { return capacityGeneration.load(std::memory_order_acquire); }
 
 		bool TrySubmit(TaskLane lane, Task task)
 		{
@@ -152,8 +155,13 @@ namespace DX12
 			const auto lane = found->second;
 			--reserved[static_cast<size_t>(lane)];
 			reservations.erase(found);
-			if (!task) return true;
-			return SubmitLocked(lane, std::move(task));
+			if (!task) {
+				capacityGeneration.fetch_add(1, std::memory_order_release);
+				return true;
+			}
+			const bool accepted = SubmitLocked(lane, std::move(task));
+			if (!accepted) capacityGeneration.fetch_add(1, std::memory_order_release);
+			return accepted;
 		}
 
 		// Loading changes priority, not the physical worker budget. Both
@@ -229,6 +237,7 @@ namespace DX12
 				accepting = false;
 				reservations.clear();
 				reserved.fill(0);
+				capacityGeneration.fetch_add(1, std::memory_order_release);
 			}
 			if (pool) {
 				pool->wait();
@@ -338,7 +347,7 @@ namespace DX12
 				L::SceneDecode, L::ScenePrepare, L::Acceleration, L::LightCollection, L::FogVisibility, L::SurfaceVisibility, L::TextureResidency };
 			// Under engine/FXC pressure do not promote background residency over imminent
 			// render work, even during a load. Both schedules include every lane.
-			const auto& order = loading && engineCpuFraction < 0.9 && !shaderCompiling ? load : gameplay;
+			const std::span<const L> order = loading && engineCpuFraction < 0.9 && !shaderCompiling ? std::span<const L>(load) : std::span<const L>(gameplay);
 			for (size_t n = 0; n < order.size(); ++n) {
 				const auto lane = order[cursor++ % order.size()];
 				if (RunnableLocked(lane))
@@ -364,6 +373,7 @@ namespace DX12
 					const auto i = static_cast<size_t>(lane);
 					entry = std::move(pending[i].front());
 					pending[i].pop_front();
+					capacityGeneration.fetch_add(1, std::memory_order_release);
 					++counters[i].active;
 					concurrent = ++active;
 					peakActive = std::max(peakActive, concurrent);

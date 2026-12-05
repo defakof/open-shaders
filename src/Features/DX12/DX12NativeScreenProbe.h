@@ -252,15 +252,17 @@ namespace DX12Native
 			if (rasterCacheScope == scope) account(rasterSources);
 			// Reserve queue capacity before materializing the job. The byte lease
 			// is retained by the resulting native material publication.
+			const auto beforeReservation=capacityGeneration();
 			uint64_t reservation=gate->TryReserve(DX12::TaskLane::ScenePrepare);
 			if (!reservation) {
 				blockedRasterGate=gate;
-				blockedRasterGeneration=capacityGeneration();
+				blockedRasterGeneration=beforeReservation;
 				return;
 			}
 			const SKSE::stl::scope_exit cancelReservation([&]() noexcept {
 				if (reservation) (void)gate->CompleteReservation(reservation);
 			});
+			const auto beforeLease=rasterSnapshotBudget.Generation();
 			auto snapshotMemory=rasterSnapshotBudget.TryAcquire(snapshotBytes);
 			TracyPlot("NativePBR::AdmittedSnapshotBytes", int64_t(rasterSnapshotBudget.Bytes()));
 			if (!snapshotMemory) {
@@ -269,7 +271,7 @@ namespace DX12Native
 				if (snapshotBytes > DX12::MaterialSnapshotBudget::kLimit) lastRasterFailure=frame;
 				else {
 					blockedRasterGate=gate;
-					blockedRasterGeneration=capacityGeneration();
+					blockedRasterGeneration=gate->CapacityGeneration()+beforeLease;
 				}
 				return;
 			}

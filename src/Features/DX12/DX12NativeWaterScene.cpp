@@ -6,6 +6,7 @@
 #include "Features/UnifiedWater.h"
 #include "SystemMemoryBudget.h"
 #include "Utils/TracyZones.h"
+#include "Utils/Game.h"
 #include "RE/T/TESWaterSystem.h"
 #include "RE/T/TESWaterObject.h"
 #include "RE/T/TESWaterForm.h"
@@ -118,11 +119,12 @@ namespace DX12Native
     {
         ZoneScopedN("DX12::WaterScene::Capture");
         if(!device || !context || !globals::features::dx12Control.WantsMaterialPreparation() ||
-            !globals::game::player || !globals::game::tes || !grid.requested.front().scope) return;
-        auto* cell=globals::game::player->GetParentCell();
-        if(!cell) return;
+            !globals::game::player || !globals::game::tes || grid.requested.empty() || !grid.requested.front().scope) return;
+        const auto location=Util::GetPlayerSpatialLocation();
+        if(!location || !location->cell || !location->cell->IsAttached()) return;
+        const auto* cell=location->cell;
         const bool interior=cell->IsInteriorCell();
-        auto* world=interior?nullptr:globals::game::tes->worldSpace;
+        const auto* world=interior?nullptr:location->worldspace;
         const uint32_t scope=grid.requested.front().scope;
         if((interior?cell->GetFormID():(world?world->GetFormID():0u))!=scope) {Reset();return;}
         if(capturedScope!=scope) {Reset();capturedScope=scope;}
@@ -171,9 +173,10 @@ namespace DX12Native
                     const auto& rt=tri->GetGeometryRuntimeData();
                     const auto* renderer=rt.rendererData;
                     const auto count=tri->GetTrishapeRuntimeData();
-                    const auto stride=rt.vertexDesc.GetSize();
+                    auto desc=rt.vertexDesc;
+                    const auto stride=desc.GetSize();
                     if(rt.skinInstance || !renderer || !renderer->rawVertexData || !renderer->rawIndexData ||
-                        !rt.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || stride<16 || stride>256 ||
+                        !desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || stride<16 || stride>256 ||
                         !count.vertexCount || !count.triangleCount) {++rejected;continue;}
                     std::array<float,12> transform{};
                     for(uint32_t i=0;i<3;++i) for(uint32_t j=0;j<3;++j) transform[4*i+j]=tri->world.rotate.entry[i][j]*tri->world.scale;

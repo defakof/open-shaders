@@ -3,6 +3,8 @@
 #include "NativeTextureSubstitutionPolicy.h"
 #include "RE/N/NiSourceTexture.h"
 
+struct ID3D12Device;
+
 namespace RE { class BSShaderMaterial; class BSLightingShaderMaterialBase; class BSTextureSet; class BSShaderProperty; }
 
 namespace NativePBR

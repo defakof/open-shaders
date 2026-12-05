@@ -54,6 +54,16 @@ namespace NativePBR
         using Pointer=RE::NiSourceTexturePtr;
         using Eval=DX12Native::NativeMaterialEvaluation;
 
+        // Read the pinned CommonLib intrusive counter without modifying ownership.
+        struct MaterialRefCountAccess : RE::BSIntrusiveRefCounted {
+            static uint32_t Read(RE::BSIntrusiveRefCounted& material) noexcept
+            {
+                constexpr auto member=&MaterialRefCountAccess::_refCount;
+                SKSE::stl::atomic_ref count{material.*member};
+                return count.load(std::memory_order_acquire);
+            }
+        };
+
         constexpr size_t kMaxAliasMaterials=32768, kMaxPendingAssets=32768;
         struct Alias { std::string path; const RE::NiSourceTexture* dummy=nullptr; };
         struct MaterialAliases {
@@ -176,7 +186,7 @@ namespace NativePBR
 
         bool MarkMaterialProtected(Material& material,bool allowUnattached=false)
         {
-            if(!allowUnattached && !material.GetRefCount()) return false;
+            if(!allowUnattached && !MaterialRefCountAccess::Read(material)) return false;
             auto& registry=State();
             std::scoped_lock lock(registry.mutex);
             auto it=registry.aliases.find(&material);
@@ -199,7 +209,7 @@ namespace NativePBR
         {
             // No raw-address-only identity: retain the actual material until
             // all live engine references are gone, then trim on the owner thread.
-            if(!allowUnattached && !material.GetRefCount()) return false;
+            if(!allowUnattached && !MaterialRefCountAccess::Read(material)) return false;
             auto& registry=State();
             std::scoped_lock lock(registry.mutex);
             auto it=registry.aliases.find(&material);
@@ -296,7 +306,7 @@ namespace NativePBR
             ~Scope(){currentContext=previous;}
         };
 
-        struct TextureRequest {
+        struct NativeDummyTextureRequest {
             static void thunk(const char* path,bool demand,RE::NiPointer<RE::NiTexture>& out,bool isHeightMap);
             static inline REL::Relocation<decltype(thunk)> func;
         };
@@ -312,7 +322,7 @@ namespace NativePBR
             }
             RE::NiPointer<RE::NiTexture> texture;
             // Direct trampoline: never recursively redirect the dummy request.
-            TextureRequest::func(Asset(kind),true,texture,false);
+            NativeDummyTextureRequest::func(Asset(kind),true,texture,false);
             auto* source=texture?netimmerse_cast<RE::NiSourceTexture*>(texture.get()):nullptr;
             if(!source || !source->name.c_str() || Canonical(source->name.c_str())!=Canonical(Asset(kind)) ||
                 !source->rendererTexture || !source->rendererTexture->resourceView) {
@@ -376,7 +386,7 @@ namespace NativePBR
             static inline REL::Relocation<decltype(thunk)> func;
         };
 
-        void TextureRequest::thunk(const char* path,bool demand,RE::NiPointer<RE::NiTexture>& out,bool isHeightMap)
+        void NativeDummyTextureRequest::thunk(const char* path,bool demand,RE::NiPointer<RE::NiTexture>& out,bool isHeightMap)
         {
             try {
                 const auto* context=currentContext;
@@ -607,7 +617,7 @@ namespace NativePBR
     {
         static std::once_flag once;
         std::call_once(once,[] {
-            stl::detour_thunk<TextureRequest>(REL::RelocationID(98986,105640));
+            stl::detour_thunk<NativeDummyTextureRequest>(REL::RelocationID(98986,105640));
             stl::write_vfunc<0x26,SetTexture<RE::BSShaderTextureSet>>(RE::BSShaderTextureSet::VTABLE[0]);
             stl::write_vfunc<0x26,SetTexture<RE::BGSTextureSet>>(RE::BGSTextureSet::VTABLE[1]);
             InstallMaterial<RE::BSLightingShaderMaterialBase>();
@@ -679,7 +689,7 @@ namespace NativePBR
                 if(original.empty()) {++State().protectedRestoreFailures;return;}
                 std::replace(original.begin(),original.end(),'/','\\');
                 RE::NiPointer<RE::NiTexture> restored;
-                TextureRequest::func(original.c_str(),true,restored,slot==4);
+                NativeDummyTextureRequest::func(original.c_str(),true,restored,slot==4);
                 auto* source=restored?netimmerse_cast<RE::NiSourceTexture*>(restored.get()):nullptr;
                 if(!source || !source->name.c_str() || Canonical(source->name.c_str())!=Canonical(original)) {
                     ++State().protectedRestoreFailures;
@@ -725,7 +735,7 @@ namespace NativePBR
             if(now-registry.lastTrim>=std::chrono::seconds(1)) {
                 registry.lastTrim=now;
                 for(auto it=registry.aliases.begin();it!=registry.aliases.end();) {
-                    if(it->second.owner->GetRefCount()==1 && now-it->second.touched>std::chrono::seconds(10)) {
+                    if(MaterialRefCountAccess::Read(*it->second.owner)==1 && now-it->second.touched>std::chrono::seconds(10)) {
                         retired.push_back(std::move(it->second.owner));
                         it=registry.aliases.erase(it);
                     } else ++it;
