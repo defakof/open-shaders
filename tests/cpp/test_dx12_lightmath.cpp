@@ -60,12 +60,12 @@ TEST_CASE("Native spatial grouping retains prepared authority and evaluates live
 	std::vector<Light> runtime{ { {100,0,0}, {2,0,0}, 50, 0 }, { {500,0,0}, {1,0,0}, 60, 0 }, { {600,0,0}, {3,0,0}, 80, 0 }, { {510,0,0}, {5,0,0}, 40, 0 } };
 	const auto merged = ApplyGrouping<Light>(publication.grouping, prepared, runtime);
 	REQUIRE(merged.size() == 3);
-	REQUIRE(merged[0].radiance.x == Approx(3.0f));
-	REQUIRE(merged[1].radiance.x == Approx(4.0f));
+	REQUIRE(merged[0].radiance.x == Approx(2.0f));
+	REQUIRE(merged[1].radiance.x == Approx(3.0f));
 	REQUIRE(merged[1].position.x == Approx(575.0f));
 	REQUIRE(merged[1].radius == Approx(80.0f));
 	runtime[0].radiance.x = 8;
-	REQUIRE(ApplyGrouping<Light>(publication.grouping, prepared, runtime)[0].radiance.x == Approx(9.0f));
+	REQUIRE(ApplyGrouping<Light>(publication.grouping, prepared, runtime)[0].radiance.x == Approx(8.0f));
 	auto changed = publication.signature;
 	changed.runtime.pop_back();
 	REQUIRE_FALSE(SameSignature(publication.signature, changed));

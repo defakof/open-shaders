@@ -286,7 +286,7 @@ TEST_CASE("Full-shadow consolidation preserves prepared authority", "[dx12][shad
 	REQUIRE(result.size() == 2);
 	CHECK(SamePreparedShadowLight(result[0], prepared[0]));
 	CHECK(result[1].unifiedCount == 2);
-	CHECK(result[1].color.x * result[1].fade == 2);
+	CHECK(result[1].color.x * result[1].fade == 1);
 	CHECK(result[1].position.x == 134);
 	result = ConsolidateFullShadowLights<Light>(prepared, runtime, 0, 0);
 	CHECK(result.size() == 4);
@@ -309,10 +309,10 @@ TEST_CASE("Full-shadow runtime grouping is owner-aware and deterministic", "[dx1
 	const auto result = ConsolidateFullShadowLights<Light>({}, runtime, 64, 0);
 	REQUIRE(result.size() == 5);
 	CHECK(result[0].unifiedCount == 2);
-	CHECK(result[0].color.x == 2);
-	CHECK(result[0].color.y == 3);
+	CHECK(result[0].color.x == 0);
+	CHECK(result[0].color.y == 1);
 	CHECK(result[0].color.z == 0);
-	CHECK(result[0].fade == 1);
+	CHECK(result[0].fade == 3);
 	CHECK(result[0].radius == 200);
 	CHECK(result[0].position.x > 0);
 	CHECK(result[0].position.x < 2);
@@ -325,7 +325,7 @@ TEST_CASE("Full-shadow runtime grouping is owner-aware and deterministic", "[dx1
 	}
 }
 
-TEST_CASE("Four equal brazier emitters yield four times the native emission", "[dx12][shadow]")
+TEST_CASE("Four equal brazier emitters retain one peak emission", "[dx12][shadow]")
 {
 	using namespace DX12Native;
 	using Light = ConsolidationLight;
@@ -338,7 +338,7 @@ TEST_CASE("Four equal brazier emitters yield four times the native emission", "[
 	const auto result = ConsolidateFullShadowLights<Light>({}, runtime, 64, 0);
 	REQUIRE(result.size() == 1);
 	CHECK(result.front().unifiedCount == 4);
-	CHECK(result.front().color.x * result.front().fade == 4);
+	CHECK(result.front().color.x * result.front().fade == 1);
 	CHECK(result.front().position.x == 0);
 	CHECK(result.front().position.y == 0);
 	const std::vector<Light> prepared{ { .referenceID = 9, .position = { 0, 0, 0 } } };
@@ -348,7 +348,7 @@ TEST_CASE("Four equal brazier emitters yield four times the native emission", "[
 	CHECK(excluded.front().unifiedCount == 1);
 }
 
-TEST_CASE("Prepared emission addition is opt-in and assigned once", "[dx12][shadow]")
+TEST_CASE("Prepared peak replacement is opt-in and assigned once", "[dx12][shadow]")
 {
 	using namespace DX12Native;
 	using Light = ConsolidationLight;
@@ -367,10 +367,10 @@ TEST_CASE("Prepared emission addition is opt-in and assigned once", "[dx12][shad
 	CHECK(SamePreparedShadowLight(disabled[1], prepared[1]));
 	const auto enabled = ConsolidateFullShadowLights<Light>(prepared, runtime, 128, 256, true);
 	REQUIRE(enabled.size() == 2);
-	CHECK(enabled[0].color.x * enabled[0].fade == 9);
-	CHECK(enabled[0].color.y * enabled[0].fade == 7);
-	CHECK(enabled[0].color.z * enabled[0].fade == 7);
-	CHECK(enabled[1].color.x * enabled[1].fade == 4);
+	CHECK(enabled[0].color.x * enabled[0].fade == 2);
+	CHECK(enabled[0].color.y * enabled[0].fade == 4);
+	CHECK(enabled[0].color.z * enabled[0].fade == 6);
+	CHECK(enabled[1].color.x * enabled[1].fade == 3);
 	CHECK(enabled[0].position.x == prepared[0].position.x);
 	CHECK(enabled[0].radius == prepared[0].radius);
 	CHECK(enabled[0].referenceID == prepared[0].referenceID);

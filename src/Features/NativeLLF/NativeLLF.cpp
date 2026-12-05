@@ -32,12 +32,15 @@ namespace
 	using NativeLLF::Policy::AuthoredLight;
 	AuthoredLight ReadAuthoredLight(const RE::TESObjectLIGH& light)
 	{
-		return NativeLLF::Policy::MakeAuthoredLight(light.formID,
+		auto result = NativeLLF::Policy::MakeAuthoredLight(light.formID,
 			light.data.flags.any(static_cast<RE::TES_LIGHT_FLAGS>(LLFCommon::TES_LIGHT_FLAGS_EXT::kInverseSquare)),
 			light.data.flags.any(RE::TES_LIGHT_FLAGS::kSpotlight, RE::TES_LIGHT_FLAGS::kSpotShadow),
 			light.data.fallofExponent, light.data.fov,
 			light.data.flags.any(static_cast<RE::TES_LIGHT_FLAGS>(LLFCommon::TES_LIGHT_FLAGS_EXT::kLinear)),
 			light.data.flags.any(RE::TES_LIGHT_FLAGS::kSpotShadow, RE::TES_LIGHT_FLAGS::kHemiShadow, RE::TES_LIGHT_FLAGS::kOmniShadow));
+		result.flickers = !light.GetNoFlicker();
+		result.movementAmplitude = light.data.flickerMovementAmplitude;
+		return result;
 	}
 
 	std::optional<AuthoredLight> ReadPlacedLight(uint32_t placed)
@@ -456,6 +459,14 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 			float3 rest{ position.x, position.y, position.z };
 			const auto authored = FindMetadata(ni, placed);
 			DX12Native::ReadFullLightRestPosition(ni, placed, rest, authored ? authored->formID : 0);
+			if (authored && authored->flickers && ni->parent) {
+				const auto& local = ni->local.translate;
+				if (ShadowCasterManager::WithinFlickerReach(local.x, local.y, local.z, authored->movementAmplitude)) {
+					const auto& parent = ni->parent->world.translate;
+					if (std::isfinite(parent.x) && std::isfinite(parent.y) && std::isfinite(parent.z))
+						rest = { parent.x, parent.y, parent.z };
+				}
+			}
 			size_t best = preparedCount;
 			float bestDistance = std::numeric_limits<float>::infinity();
 			bool ambiguous = false;
@@ -565,6 +576,27 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 					return;
 				}
 				ApplyInverseSquare(value, snapshot.fade, ShadowCasterManager::IsShadowLightType(light), snapshot.cutoffOverride, snapshot.size);
+			}
+			// Hold the authored flicker/pulse emission per retained light identity.
+			// Position still follows the rest transform of a moving owner; spot
+			// projection stays consistent with its live transform.
+			if (authored && authored->flickers) {
+				if (!value.spot && std::isfinite(rest.x) && std::isfinite(rest.y) && std::isfinite(rest.z))
+					value.position = rest;
+				std::scoped_lock lock(metadataMutex);
+				if (auto it = metadata.find(ni); it != metadata.end()) {
+					auto& held = it->second;
+					if (!held.heldEmission || held.heldScope != scope || held.heldEmission->inverseSquare != value.inverseSquare ||
+						held.heldEmission->spot != value.spot) {
+						held.heldEmission = value;
+						held.heldScope = scope;
+					} else {
+						value.radiance = held.heldEmission->radiance;
+						value.radius = held.heldEmission->radius;
+						value.sourceRadius = held.heldEmission->sourceRadius;
+						value.fadeZone = held.heldEmission->fadeZone;
+					}
+				}
 			}
 			// The engine LOD dimmer changes emitted radiance, not the authored radius.
 			if (!std::isfinite(light->lodDimmer)) { reject(); return; }

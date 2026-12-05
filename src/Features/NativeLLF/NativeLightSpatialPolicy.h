@@ -73,37 +73,39 @@ namespace NativeLLF::SpatialPolicy
 	std::vector<Light> ApplyGrouping(const DX12Native::FullShadowGrouping& grouping,
 		std::span<const Light> prepared, std::span<const Light> runtime)
 	{
-		const auto toFloat = [](double value) { return float(std::min(value, double(std::numeric_limits<float>::max()))); };
+		using DX12Native::FullShadowDetail::PeakEmission;
+		const auto apply = [](auto& light, const PeakEmission& peak) {
+			light.radiance = { float(peak.rgb[0]), float(peak.rgb[1]), float(peak.rgb[2]) };
+		};
 		std::vector<Light> result(prepared.begin(), prepared.end());
 		result.reserve(prepared.size() + grouping.runtimeGroups.size());
 		for (size_t i = 0; i < grouping.preparedRuntime.size(); ++i) {
 			const auto& group = grouping.preparedRuntime[i];
 			if (group.empty()) continue;
 			auto& anchor = result[i];
-			double r = std::max(0.0f, anchor.radiance.x), g = std::max(0.0f, anchor.radiance.y), b = std::max(0.0f, anchor.radiance.z);
-			for (auto index : group) {
-				const auto& light = runtime[index];
-				r += std::max(0.0f, light.radiance.x); g += std::max(0.0f, light.radiance.y); b += std::max(0.0f, light.radiance.z);
-			}
-			anchor.radiance = { toFloat(r), toFloat(g), toFloat(b) };
+			PeakEmission peak;
+			peak.Consider(anchor.radiance, 1.0f);
+			for (auto index : group)
+				peak.Consider(runtime[index].radiance, 1.0f, index);
+			apply(anchor, peak);
 		}
 		for (const auto& group : grouping.runtimeGroups) {
 			if (group.empty()) continue;
 			auto merged = runtime[group.front()];
 			if (group.size() > 1) {
-				double r = 0, g = 0, b = 0, weightSum = 0, x = 0, y = 0, z = 0, px = 0, py = 0, pz = 0;
+				PeakEmission peak;
+				double weightSum = 0, x = 0, y = 0, z = 0, px = 0, py = 0, pz = 0;
 				for (auto index : group) {
 					const auto& light = runtime[index];
-					const double red = std::max(0.0f, light.radiance.x), green = std::max(0.0f, light.radiance.y), blue = std::max(0.0f, light.radiance.z);
-					const double weight = .2126 * red + .7152 * green + .0722 * blue;
-					r += red; g += green; b += blue; weightSum += weight;
+					const double weight = peak.Consider(light.radiance, 1.0f, index);
+					weightSum += weight;
 					x += weight * light.position.x; y += weight * light.position.y; z += weight * light.position.z;
 					px += light.position.x; py += light.position.y; pz += light.position.z;
 					merged.radius = std::max(merged.radius, light.radius);
 					merged.sourceRadius = std::max(merged.sourceRadius, light.sourceRadius);
 				}
 				const double n = double(group.size());
-				merged.radiance = { toFloat(r), toFloat(g), toFloat(b) };
+				apply(merged, peak);
 				merged.position = { float(weightSum > 0 ? x / weightSum : px / n), float(weightSum > 0 ? y / weightSum : py / n), float(weightSum > 0 ? z / weightSum : pz / n) };
 			}
 			result.push_back(merged);

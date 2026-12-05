@@ -75,6 +75,8 @@ namespace NativeLLF
 			RE::NiPointer<RE::NiLight> identity;
 			Policy::AuthoredLight authored;
 			uint32_t lastSeen = 0;
+			std::optional<DX12Native::DirectPointLight> heldEmission;
+			uint32_t heldScope = 0;
 		};
 		std::mutex metadataMutex;
 		std::unordered_map<const RE::NiLight*, MetadataEntry> metadata;
