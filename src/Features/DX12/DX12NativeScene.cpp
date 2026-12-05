@@ -542,6 +542,9 @@ void DX12NativeScene::OnOpaqueRasterReady()
 			characterCasters->Publish(*backend, globals::game::graphicsState->GetFrameCount(), grid->requested.front().scope, npcUpdateInterval, playerUpdateInterval, grid->geometryRevision);
 		DispatchFullNativeMaterial(true);
 		DispatchFullNativeIndirect();
+		// Prewarm a free slot at the current extent without advancing the publication frame.
+		if (globals::game::graphicsState)
+			PrepareFullNativeDirect(globals::game::graphicsState->GetFrameCount());
 		return;
 	}
 }

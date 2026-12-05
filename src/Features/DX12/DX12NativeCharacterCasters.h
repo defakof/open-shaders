@@ -17,6 +17,10 @@
 #include "Utils/FileSystem.h"
 #include "Utils/PerfUtils.h"
 #include "Utils/SkinnedMesh.h"
+#include "Utils/Game.h"
+#include "RE/T/TESObjectREFR.h"
+#include "RE/T/TESObjectCELL.h"
+#include "RE/T/TESWorldSpace.h"
 #include "Utils/TracyZones.h"
 
 #include <DirectXPackedVector.h>
@@ -635,17 +639,10 @@ namespace DX12Native
         // Alan's rigid mover approach: local-space immutable mesh BLASes,
         // independent per-frame instance transforms. Capture missing meshes
         // immediately, so raw engine pointers are never read at submission.
-        void ObserveRigidMover(const GraphicsBackend& backend, RE::BSGeometry& geometry, uint32_t frame, uint32_t scope, uint64_t geometryRevision)
+        void ObserveRigidMover(const GraphicsBackend& backend, RE::BSGeometry& geometry, uint32_t frame, uint32_t scope, uint64_t geometryRevision, bool observed = true)
         {
             CS_DRAW_ZONE("DX12::RigidMover::Observe");
-            if (moverScope != scope || moverGeometryRevision != geometryRevision) {
-                if (!moverMeshes.empty()) ++rigidRevisionInvalidations;
-                moverMeshes.clear(); moverShadingOrder.clear(); moverShadingCache = nullptr; moverMaterialWorker.Reset();
-                moverScope = scope; moverGeometryRevision = geometryRevision; moverFrame = UINT32_MAX;
-            }
-            if (moverFrame != frame) {
-                movers.clear(); seenMovers.clear(); moverFrame = frame; newMoverMeshes = 0;
-            }
+            BeginMoverFrame(frame, scope, geometryRevision);
             if (movers.size() >= kMaxMovers || std::find(seenMovers.begin(), seenMovers.end(), static_cast<const RE::BSGeometry*>(&geometry)) != seenMovers.end())
                 return;
             auto* tri = geometry.AsTriShape();
@@ -678,6 +675,7 @@ namespace DX12Native
             if (!Finite(transform)) return;
             auto found = moverMeshes.find(key);
             if (found == moverMeshes.end()) {
+                if (!observed) return;
                 ++rigidMeshMisses;
                 // Do not grow a cache of unbounded uploads. At most eight new
                 // rigid mesh captures/builds per frame, as in Alan's path.
@@ -731,7 +729,7 @@ namespace DX12Native
                 ++newMoverMeshes;
             } else ++rigidMeshHits;
             auto& mesh = *found->second;
-            mesh.lastFrame = frame;
+            if (observed) mesh.lastFrame = frame;
             if (mesh.pending) {
                 if (!mesh.pending->finished.load(std::memory_order_acquire)) return;
                 if (!mesh.pending->result) {
@@ -827,6 +825,7 @@ namespace DX12Native
             ZoneScopedN("DX12::Characters::Publish");
             if (!scope || (attemptedFrame == frame && attemptedScope == scope)) return;
             attemptedFrame = frame; attemptedScope = scope;
+            RefreshKnownMovers(backend, frame, scope, geometryRevision);
             combined.reset();
             for (auto& slot : moverSlots) {
                 if (slot && slot->readyValue == UINT64_MAX && completion && completion->GetCompletedValue() != UINT64_MAX) {
@@ -848,6 +847,52 @@ namespace DX12Native
         }
 
     private:
+        void BeginMoverFrame(uint32_t frame, uint32_t scope, uint64_t geometryRevision)
+        {
+            if (moverScope != scope || moverGeometryRevision != geometryRevision) {
+                if (!moverMeshes.empty()) ++rigidRevisionInvalidations;
+                moverMeshes.clear(); moverShadingOrder.clear(); moverShadingCache = nullptr; moverMaterialWorker.Reset();
+                moverScope = scope; moverGeometryRevision = geometryRevision; moverFrame = UINT32_MAX;
+            }
+            if (moverFrame != frame) {
+                movers.clear(); seenMovers.clear(); moverFrame = frame; newMoverMeshes = 0;
+            }
+        }
+
+        void RefreshKnownMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint64_t geometryRevision)
+        {
+            BeginMoverFrame(frame, scope, geometryRevision);
+            // Snapshot retained identities because failed pack promotion can erase a cache entry.
+            std::vector<RE::NiPointer<RE::BSGeometry>> candidates;
+            for (const auto& entry : moverMeshes) {
+                const auto& mesh = entry.second;
+                if (mesh && frame - mesh->lastFrame == 1u && mesh->geometry)
+                    candidates.push_back(mesh->geometry);
+            }
+            for (const auto& retained : candidates) {
+                if (movers.size() >= kMaxMovers) break;
+                auto* geometry = retained.get();
+                if (!geometry || geometry->GetAppCulled() || std::ranges::find(seenMovers, geometry) != seenMovers.end())
+                    continue;
+                bool read = false;
+                const auto* reference = Util::FindSceneOwner(geometry, false, &read);
+                if (!read || !reference || !reference->IsDynamicForm() || reference->IsActor() || !reference->Is3DLoaded())
+                    continue;
+                const auto* cell = reference->GetParentCell();
+                const auto* world = cell && cell->IsExteriorCell() ? reference->GetWorldspace() : nullptr;
+                if (!cell || !cell->IsAttached() || (cell->IsExteriorCell() && !world) ||
+                    scope != (world ? world->GetFormID() : cell->GetFormID()))
+                    continue;
+                const auto* referenceRoot = reference->Get3D(false);
+                const RE::NiAVObject* ancestor = geometry;
+                for (uint32_t depth = 0; ancestor && ancestor != referenceRoot && depth < 16u; ++depth)
+                    ancestor = ancestor->parent;
+                if (!referenceRoot || ancestor != referenceRoot) continue;
+                // Refresh the live transform and material; never extend observation lifetime.
+                ObserveRigidMover(backend, *geometry, frame, scope, geometryRevision, false);
+            }
+        }
+
         struct ActorRecordJob
         {
             std::atomic<bool> finished{ false };
