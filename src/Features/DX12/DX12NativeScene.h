@@ -170,6 +170,7 @@ private:
 	DX12Native::NativeWaterScene nativeWater;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
 	uint64_t rejectedWorldCameraUploads = 0;
+	void PrepareFullNativeDirect(uint32_t frame);
 	void DispatchFullNativeMaterial(bool opaqueReady = false);
 	void ObserveFullNativeRasterDraw(RE::BSGeometry& geometry);
 	void FinishFullNativeRasterDraws();

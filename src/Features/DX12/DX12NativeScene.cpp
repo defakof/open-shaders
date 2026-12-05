@@ -531,12 +531,7 @@ void DX12NativeScene::PreShadowMaps()
 		if (backend) {
 			globals::features::nativeLLF.ObserveFrame(grid,grid->requested.front().scope,frame,backend->d3d12Device.get());
 			NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
-			const auto size = globals::features::upscaling.GetNativeRenderSize(globals::state->frameCount, {});
-			if (std::isfinite(size.x) && std::isfinite(size.y) && size.x >= 1.0f && size.y >= 1.0f &&
-				size.x <= float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) && size.y <= float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) {
-				if (!fullNativeDirect) fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
-				fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y));
-			}
+			PrepareFullNativeDirect(frame);
 			nativeWater.Update(*grid,globals::d3d::device,globals::d3d::context,frame);
 			if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
 			// Acquire the owned pose early, then admit the recorded work at
@@ -802,6 +797,19 @@ void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
 	worldFrame.store(std::move(frame), std::memory_order_release);
 }
 
+void DX12NativeScene::PrepareFullNativeDirect(uint32_t frame)
+{
+	if (!backend || !globals::state || globals::state->isMapMenuOpen || globals::state->nativeFirstPersonDepth ||
+		(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
+		return;
+	const auto size = globals::features::upscaling.GetNativeRenderSize(globals::state->frameCount, {});
+	if (!std::isfinite(size.x) || !std::isfinite(size.y) || size.x < 1.0f || size.y < 1.0f ||
+		size.x > float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) || size.y > float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION))
+		return;
+	if (!fullNativeDirect) fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
+	fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y));
+}
+
 void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 {
 	if (!loaded || globals::game::isVR || !globals::features::dx12Control.WantsMaterialPreparation() ||
@@ -828,12 +836,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 			return;
 	}
 	if (!opaqueReady) {
-		const auto size = globals::features::upscaling.GetNativeRenderSize(globals::state->frameCount, {});
-		if (std::isfinite(size.x) && std::isfinite(size.y) && size.x >= 1.0f && size.y >= 1.0f &&
-			size.x <= float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) && size.y <= float(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) {
-			if (!fullNativeDirect) fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
-			fullNativeDirect->Prepare(*backend, frame, uint32_t(size.x), uint32_t(size.y));
-		}
+		PrepareFullNativeDirect(frame);
 		return;
 	}
 	// Infrequent ownership sweep, not a frame-age eviction. Engine references

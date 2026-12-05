@@ -216,19 +216,21 @@ TEST_CASE("Native caster source requires matching mesh and transform", "[dx12][s
 	CHECK_FALSE(DX12::SameCasterSource({}, source, transform, transform));
 }
 
-TEST_CASE("DX12 mode IDs and legacy sanitization remain stable", "[dx12][mode]")
+TEST_CASE("Vol2 migrates persisted legacy modes to Full Native", "[dx12][mode]")
 {
 	using namespace DX12;
 	CHECK(static_cast<int>(ControlMode::ShadowOffload) == 0);
 	CHECK(static_cast<int>(ControlMode::RasterComparison) == 1);
 	CHECK(static_cast<int>(ControlMode::FullRT) == 2);
 	CHECK(static_cast<int>(ControlMode::FullNative) == 3);
-	CHECK(SanitizeControlMode(-1, true) == ControlMode::ShadowOffload);
-	CHECK(SanitizeControlMode(1, false) == ControlMode::ShadowOffload);
-	CHECK(SanitizeControlMode(1, true) == ControlMode::RasterComparison);
-	CHECK(SanitizeControlMode(2, false) == ControlMode::FullRT);
-	CHECK(SanitizeControlMode(3, false) == ControlMode::FullNative);
-	CHECK(SanitizeControlMode(4, true) == ControlMode::FullRT);
+	for (int mode : { -1, 0, 1, 2, 3, 4 }) {
+		for (bool developer : { false, true }) {
+			const auto migrated = SanitizeControlMode(mode, developer);
+			CHECK(migrated == ControlMode::FullNative);
+			CHECK(SelectFeatureBackend(true, migrated, false) == FeatureBackend::FullNative);
+			CHECK(SelectFeatureBackend(false, migrated, false) == FeatureBackend::Baseline);
+		}
+	}
 }
 
 TEST_CASE("Only Full Native admits material preparation and requires restart on transitions", "[dx12][mode]")

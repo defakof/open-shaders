@@ -17,34 +17,11 @@
 #include "Features/SubsurfaceScattering.h"
 #include "Globals.h"
 #include "State.h"
-#include "Utils/DevBenchUx.h"
 #include "Utils/UI.h"
 
 #include <algorithm>
 #include <cmath>
 
-DX12::ControlMode DX12Control::GetMode() const
-{
-	using DX12::ControlMode;
-	int mode = selectedMode.load(std::memory_order_relaxed);
-	// Check the existing developer gate only for the diagnostic mode.
-	if (mode == static_cast<int>(ControlMode::RasterComparison) &&
-		(!globals::state || !globals::state->IsDeveloperMode())) {
-		const int fallback = static_cast<int>(ControlMode::ShadowOffload);
-		if (selectedMode.compare_exchange_strong(mode, fallback, std::memory_order_relaxed))
-			mode = fallback;
-	}
-	return static_cast<ControlMode>(mode);
-}
-
-void DX12Control::RequestMode(DX12::ControlMode mode)
-{
-	settings.Mode = static_cast<int>(mode);
-	if (!bootCaptured || !DX12::RequiresModeRestart(GetMode(), mode))
-		selectedMode.store(settings.Mode, std::memory_order_relaxed);
-}
-
-	
 std::array<Feature*, 4> DX12Control::NativeCounterparts()
 {
 	return { &globals::features::nativeLLF, &globals::features::nativeCubemaps,
@@ -116,7 +93,7 @@ void DX12Control::InitializeFeatureBackend()
 	if (authorityCaptured)
 		return;
 	authorityCaptured = true;
-	const auto backend = DX12::SelectFeatureBackend(IsActive(), GetMode(), globals::game::isVR);
+	const auto backend = DX12::SelectFeatureBackend(IsActive(), DX12::kDefaultControlMode, globals::game::isVR);
 	if (backend != DX12::FeatureBackend::FullNative)
 		return;
 
@@ -164,26 +141,8 @@ void DX12Control::InstallMaterialBackendHooks()
 	}
 }
 
-void DX12Control::DrawSimpleSettings(bool developerMode)
+void DX12Control::DrawSimpleSettings()
 {
-	using DX12::ControlMode;
-	const char* modes[] = {
-		T("menu.dx12.mode.shadow_offload", "Shadow offload"),
-		T("menu.dx12.mode.ray_traced_static_shadows", "Ray-Traced Static Shadows"),
-		T("menu.dx12.mode.full_native", "Full Native (experimental)"),
-		T("menu.dx12.mode.raster_comparison", "Raster comparison")
-	};
-	constexpr ControlMode modeIDs[]{ ControlMode::ShadowOffload, ControlMode::FullRT, ControlMode::FullNative, ControlMode::RasterComparison };
-	const auto active = GetMode();
-	const auto requested = DX12::SanitizeControlMode(settings.Mode, developerMode);
-	const auto selected = DX12::RequiresModeRestart(active, requested) ? requested : active;
-	int index = static_cast<int>(std::find(std::begin(modeIDs), std::end(modeIDs), selected) - std::begin(modeIDs));
-	settings.Mode = static_cast<int>(selected);
-	if (ImGui::Combo(T("menu.dx12.mode.label", "Mode"), &index, modes, developerMode ? int(std::size(modes)) : int(std::size(modes)) - 1)) {
-		RequestMode(modeIDs[index]);
-	}
-	if (DX12::RequiresModeRestart(GetMode(), static_cast<ControlMode>(settings.Mode)))
-		ImGui::TextDisabled(T("menu.dx12.mode.restart_full_native", "Entering or leaving Full Native requires a restart."));
 	if (IsFullNativeMode() && backendInitializationFailed.load(std::memory_order_acquire))
 		ImGui::TextDisabled("Full Native initialization failed. Check OpenShaders.log and restart.");
 	ImGui::Checkbox(T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"), &settings.Enabled);
@@ -220,7 +179,7 @@ void DX12Control::DrawSettings()
 		Util::EndPillTabItem();
 	}
 	if (Util::BeginPillTabItem(T("menu.dx12.tab.settings", "Settings"))) {
-		DrawSimpleSettings(developerMode);
+		DrawSimpleSettings();
 		Util::EndPillTabItem();
 	}
 	if (IsActive() && developerMode && Util::BeginPillTabItem(T("menu.dx12.tab.dev", "Dev"))) {
@@ -259,9 +218,6 @@ void DX12Control::LoadSettings(json& input)
 	captureInterval.store(uint32_t(settings.NativeCubemapCaptureInterval), std::memory_order_relaxed);
 	waterReflectionRadius.store(settings.NativeWaterReflectionRadius, std::memory_order_relaxed);
 	nativeSSR.store(settings.NativeScreenSpaceReflections, std::memory_order_relaxed);
-	settings.Mode = static_cast<int>(DX12::SanitizeControlMode(input.value("Mode", defaults.Mode),
-		globals::state && globals::state->IsDeveloperMode()));
-	RequestMode(static_cast<DX12::ControlMode>(settings.Mode));
 	if (!bootCaptured) {
 		bootActive.store(settings.Enabled, std::memory_order_release);
 		bootCaptured = true;
@@ -270,10 +226,7 @@ void DX12Control::LoadSettings(json& input)
 
 void DX12Control::SaveSettings(json& output)
 {
-	const auto active = GetMode();
-	const auto requested = DX12::SanitizeControlMode(settings.Mode, globals::state && globals::state->IsDeveloperMode());
-	const auto saved = DX12::RequiresModeRestart(active, requested) ? requested : active;
-	output = { { "Enabled", settings.Enabled }, { "Mode", static_cast<int>(saved) },
+	output = { { "Enabled", settings.Enabled }, { "Mode", static_cast<int>(DX12::kDefaultControlMode) },
 		{ "NativeScreenSpaceReflections", settings.NativeScreenSpaceReflections },
 		{ "NativeWaterReflectionRadius", settings.NativeWaterReflectionRadius },
 		{ "NativeCubemapCaptureInterval", settings.NativeCubemapCaptureInterval },
@@ -287,7 +240,6 @@ void DX12Control::RestoreDefaultSettings()
 	captureInterval.store(uint32_t(settings.NativeCubemapCaptureInterval), std::memory_order_relaxed);
 	waterReflectionRadius.store(settings.NativeWaterReflectionRadius, std::memory_order_relaxed);
 	nativeSSR.store(settings.NativeScreenSpaceReflections, std::memory_order_relaxed);
-	RequestMode(static_cast<DX12::ControlMode>(settings.Mode));
 	if (!bootCaptured) {
 		bootActive.store(settings.Enabled, std::memory_order_release);
 		bootCaptured = true;
@@ -306,19 +258,3 @@ void DX12Control::OnRuntimeDisabled()
 	}
 }
 
-void DX12Control::RegisterUxActions()
-{
-	FEATURE_COMMAND("setValidationMode", "Developer-only live mode switch for shadow A/B tests. Params: mode (int).",
-		[](Feature* self, const json& args) {
-			if (!globals::state || !globals::state->IsDeveloperMode())
-				return;
-			auto* control = static_cast<DX12Control*>(self);
-			if (!control->IsActive())
-				return;
-			const auto mode = DX12::SanitizeControlMode(args.value("mode", 0), true);
-			// The validation command remains restricted to the existing live shadow A/B modes.
-			if (mode == DX12::ControlMode::FullNative || control->IsFullNativeMode())
-				return;
-			control->RequestMode(mode);
-		});
-}

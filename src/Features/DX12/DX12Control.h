@@ -13,7 +13,6 @@ struct DX12Control final : Feature
 	struct Settings
 	{
 		bool Enabled = true;
-		int Mode = static_cast<int>(DX12::kDefaultControlMode);
 		bool NativeScreenSpaceReflections = true;
 		float NativeWaterReflectionRadius = 0.05f;
 		int NativeCubemapCaptureInterval = 6;
@@ -29,9 +28,9 @@ struct DX12Control final : Feature
 	bool SupportsVR() override { return false; }
 	/** @brief Whether native work may be submitted this frame. */
 	bool IsActive() const { return loaded && bootActive.load(std::memory_order_acquire) && !backendInitializationFailed.load(std::memory_order_acquire) && !GraphicsBackend::NativeDeviceLost(); }
-	bool IsShadowOffloadMode() const { return GetMode() == DX12::ControlMode::ShadowOffload; }
-	bool IsFullRTMode() const { return GetMode() == DX12::ControlMode::FullRT; }
-	bool IsFullNativeMode() const { return GetMode() == DX12::ControlMode::FullNative; }
+	bool IsShadowOffloadMode() const { return false; }
+	bool IsFullRTMode() const { return false; }
+	bool IsFullNativeMode() const { return UsesExclusiveMaterials(); }
 	/** @brief Material capture is admitted only for an active Full Native session. */
 	bool WantsMaterialPreparation() const { return IsActive() && UsesExclusiveMaterials(); }
 	/** @brief Session authority is independent of runtime DX12 availability. */
@@ -50,7 +49,6 @@ struct DX12Control final : Feature
 	void InitializeFeatureBackend();
 	void InstallMaterialBackendHooks();
 	void DrawSettings() override;
-	void RegisterUxActions() override;
 	bool NativeSSREnabled() const { return WantsMaterialPreparation() && !UsesLegacyReflectionCapture() && nativeSSR.load(std::memory_order_relaxed); }
 	float NativeWaterReflectionRadius() const { return waterReflectionRadius.load(std::memory_order_relaxed); }
 	uint32_t NativeCubemapCaptureInterval() const { return captureInterval.load(std::memory_order_relaxed); }
@@ -66,10 +64,7 @@ private:
 	std::atomic<bool> backendInitializationFailed{ false };
 	bool authorityCaptured = false;
 	bool bootCaptured = false;
-	DX12::ControlMode GetMode() const;
-	void DrawSimpleSettings(bool developerMode);
-	void RequestMode(DX12::ControlMode mode);
-	mutable std::atomic<int> selectedMode{ Settings{}.Mode };
+	void DrawSimpleSettings();
 	std::atomic<bool> nativeSSR{ true };
 	std::atomic<float> waterReflectionRadius{ Settings{}.NativeWaterReflectionRadius };
 	std::atomic<uint32_t> captureInterval{ uint32_t(Settings{}.NativeCubemapCaptureInterval) };

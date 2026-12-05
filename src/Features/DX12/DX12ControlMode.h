@@ -15,11 +15,9 @@ namespace DX12
 
 	inline constexpr ControlMode kDefaultControlMode = ControlMode::FullNative;
 
-	constexpr ControlMode SanitizeControlMode(int mode, bool developerMode)
+	constexpr ControlMode SanitizeControlMode(int, bool)
 	{
-		const auto selected = mode == static_cast<int>(ControlMode::FullNative) ? ControlMode::FullNative : static_cast<ControlMode>(std::clamp(mode,
-			static_cast<int>(ControlMode::ShadowOffload), static_cast<int>(ControlMode::FullRT)));
-		return selected == ControlMode::RasterComparison && !developerMode ? ControlMode::ShadowOffload : selected;
+		return kDefaultControlMode;
 	}
 	// Authority is session-wide; availability of native GPU work is a separate concern.
 	enum class FeatureBackend
