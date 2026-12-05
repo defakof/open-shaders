@@ -71,7 +71,8 @@ namespace DX12Native
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 			uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled = false,
 			std::shared_ptr<const CharacterCasterFrame> characters = nullptr, uint32_t quality = kShadowQualityQuality,
-			std::shared_ptr<const WorldLightClusterFrame> clusters = nullptr);
+			std::shared_ptr<const WorldLightClusterFrame> clusters = nullptr,
+			std::span<const DirectLightRecord> prepacked = {});
 		std::shared_ptr<const DirectLightingFrame> Get(uint32_t frame) const
 		{
 			return current && current->frame == frame && current->readyFence &&

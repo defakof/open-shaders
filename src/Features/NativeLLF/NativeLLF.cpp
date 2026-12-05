@@ -13,6 +13,8 @@
 #include "Globals.h"
 #include "RE/T/TESObjectLIGH.h"
 #include "RE/T/TESObjectREFR.h"
+#include "RE/T/TESWorldSpace.h"
+#include "Utils/Game.h"
 #include "State.h"
 #include "ShaderCache.h"
 #include "Features/DX12/DX12TaskScheduler.h"
@@ -25,6 +27,10 @@
 #include <cmath>
 #include <limits>
 #include <ranges>
+#include <numeric>
+#include <tuple>
+#include <utility>
+#include "Utils/TracyZones.h"
 #include <unordered_set>
 
 namespace
@@ -116,47 +122,11 @@ std::optional<NativeLLF::Policy::AuthoredLight> NativeLLF::Producer::FindMetadat
 
 void NativeLLF::Producer::ResetSpatialInput()
 {
-	spatialWorker.store(nullptr, std::memory_order_release);
-	clusterWorker.Reset();
-	preparedCache.store(nullptr, std::memory_order_release);
-	directInputPublication.store(nullptr, std::memory_order_release);
-	directInputCacheHits.store(0, std::memory_order_relaxed);
-	spatialInputCount = spatialOutputCount = 0;
-	spatialPlanApplied = false;
-}
-
-std::shared_ptr<const NativeLLF::SpatialPolicy::Publication> NativeLLF::Producer::UpdateSpatialInput(SpatialPolicy::Signature signature)
-{
-	auto worker = spatialWorker.load(std::memory_order_acquire);
-	if (!worker) {
-		worker = std::make_shared<SpatialWorkerState>();
-		spatialWorker.store(worker, std::memory_order_release);
-	}
-	auto latest = worker->latest.load(std::memory_order_acquire);
-	if (latest && SpatialPolicy::CanReuseGrouping(latest->signature, signature, globals::features::dx12NativeScene.GetLightObservationFrames()))
-		return latest;
-	const auto gate = DX12::GetTaskScheduler();
-	if (!gate || worker->busy.exchange(true, std::memory_order_acq_rel))
-		return {};
-	try {
-		const bool accepted = gate->TrySubmit(DX12::TaskLane::Grouping, [worker, signature = std::move(signature)]() mutable {
-			worker->tasks.fetch_add(1, std::memory_order_relaxed);
-			try {
-				auto publication = std::make_shared<SpatialPolicy::Publication>();
-				publication->signature = std::move(signature);
-				SpatialPolicy::BuildGrouping(*publication);
-				worker->latest.store(std::move(publication), std::memory_order_release);
-				worker->publications.fetch_add(1, std::memory_order_relaxed);
-			} catch (...) {
-				worker->deferred.fetch_add(1, std::memory_order_relaxed);
-			}
-			worker->busy.store(false, std::memory_order_release);
-		});
-		if (accepted) return {};
-	} catch (...) {}
-	worker->busy.store(false, std::memory_order_release);
-	worker->deferred.fetch_add(1, std::memory_order_relaxed);
-	return {};
+    InvalidateInventory();
+    preparedCache.store(nullptr, std::memory_order_release);
+    directInputCacheHits.store(0, std::memory_order_relaxed);
+    spatialInputCount = spatialOutputCount = 0;
+    spatialPlanApplied = false;
 }
 
 std::shared_ptr<const NativeLLF::Producer::PreparedCache> NativeLLF::Producer::GetPreparedCache(std::shared_ptr<const DX12::Grid> grid)
@@ -172,12 +142,8 @@ std::shared_ptr<const NativeLLF::Producer::PreparedCache> NativeLLF::Producer::G
 	next->authored.resize(next->lights.size());
 	for (size_t i = 0; i < next->lights.size(); ++i) {
 		const auto& light = next->lights[i];
-		next->byReference[light.referenceID].push_back(i);
-		if (std::isfinite(light.position.x)) next->byX.push_back(i);
-		if (light.flags & static_cast<uint32_t>(LLFCommon::TES_LIGHT_FLAGS_EXT::kInverseSquare))
-			next->authored[i] = ReadPlacedLight(light.referenceID);
+		if (light.referenceID) next->authored[i] = ReadPlacedLight(light.referenceID);
 	}
-	std::ranges::sort(next->byX, {}, [&](size_t i) { return next->lights[i].position.x; });
 	preparedCache.store(next, std::memory_order_release);
 	return next;
 }
@@ -192,25 +158,6 @@ void NativeLLF::Producer::OnRuntimeDisabled()
 	metadataRejected = 0;
 	preparedInputCount = directInputCount = spotInputCount = particleInputCount = compatibilityMetadataCount = 0;
 	shadowInputCount = nonShadowInputCount = 0;
-}
-
-json NativeLLF::Producer::GetDiagnostics()
-{
-	std::scoped_lock lock(metadataMutex, observationMutex);
-	const auto worker = spatialWorker.load(std::memory_order_acquire);
-	return { { "spatialPlanApplied", spatialPlanApplied.load(std::memory_order_relaxed) },
-		{ "spatialInputs", spatialInputCount.load(std::memory_order_relaxed) },
-		{ "spatialOutputs", spatialOutputCount.load(std::memory_order_relaxed) },
-		{ "spatialTasks", worker ? worker->tasks.load(std::memory_order_relaxed) : 0ull },
-		{ "spatialPublications", worker ? worker->publications.load(std::memory_order_relaxed) : 0ull },
-		{ "spatialDeferred", worker ? worker->deferred.load(std::memory_order_relaxed) : 0ull },
-		{ "spatialBusy", worker && worker->busy.load(std::memory_order_relaxed) }, { "authoredLightRecords", metadata.size() }, { "authoredLightRejected", metadataRejected },
-		{ "particleSnapshotFrame", currentPluginFrame }, { "particleEmitters", current.size() },
-		{ "preparedInputs", preparedInputCount.load(std::memory_order_relaxed) }, { "directInputs", directInputCount.load(std::memory_order_relaxed) },
-		{ "spotInputs", spotInputCount.load(std::memory_order_relaxed) }, { "particleInputs", particleInputCount.load(std::memory_order_relaxed) },
-		{ "compatibilityMetadataInputs", compatibilityMetadataCount.load(std::memory_order_relaxed) },
-		{ "shadowInputs", shadowInputCount.load(std::memory_order_relaxed) }, { "nonShadowInputs", nonShadowInputCount.load(std::memory_order_relaxed) },
-		{ "directInputCacheHits", directInputCacheHits.load(std::memory_order_relaxed) } };
 }
 
 void NativeLLF::Producer::PostPostLoad()
@@ -283,7 +230,7 @@ void NativeLLF::Producer::Reset()
 
 void NativeLLF::Producer::ResetParticleInput()
 {
-	directInputPublication.store(nullptr, std::memory_order_release);
+	InvalidateInventory();
 	std::scoped_lock observationLock(observationMutex);
 	pending.clear();
 	current.clear();
@@ -379,139 +326,532 @@ void NativeLLF::Producer::CaptureEmitter(const LightLimitFix::ParticleLightInfo&
 	}
 }
 
-std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady, ID3D12Device* clusterDevice)
+namespace NativeLLF
 {
-	if (!loaded || !globals::features::dx12Control.WantsMaterialPreparation() || !globals::state || !scope)
-		return {};
-	const auto pluginFrame = globals::state->frameCount;
-	if (const auto cached = directInputPublication.load(std::memory_order_acquire);
-		cached && cached->frame == frame && cached->scope == scope &&
-		cached->pluginFrame == pluginFrame && cached->geometryRevision == geometryRevision) {
-		directInputCacheHits.fetch_add(1, std::memory_order_relaxed);
-		return cached;
-	}
-	// Native particles are published by the frame reset, independently of
-	// raster LLF prepass timing. Opaque-ready remains part of the caller contract.
-	bool particleSnapshotReady = false;
-	{
-		std::scoped_lock observationLock(observationMutex);
-		particleSnapshotReady = currentPluginFrame == globals::state->frameCount;
-	}
-	if (particleSettings.EnableParticleLights && !particleSnapshotReady && !opaqueReady)
-		return {};
-	BeginMetadataFrame();
-	const auto cachedPrepared = GetPreparedCache(std::move(grid));
-	const auto& prepared = cachedPrepared->lights;
-	preparedInputCount.store(uint32_t(prepared.size()),std::memory_order_relaxed);
-	DirectInputFrame result;
-	result.frame = frame;
-	result.pluginFrame = pluginFrame;
-	result.scope = scope;
-	result.geometryRevision = geometryRevision;
-	auto& directLights = result.points;
-	directLights.reserve(std::min(prepared.size(), size_t(DX12::kMaxPreparedLights)));
-	const auto toLinear = [](float value, bool linear = false) { return DX12Native::LightMath::ToLinear(value, linear); };
-	uint32_t compatibilityInputs = 0;
-	for (size_t preparedIndex = 0; preparedIndex < prepared.size(); ++preparedIndex) {
-		const auto& light = prepared[preparedIndex];
-		if (directLights.size() >= DX12::kMaxPreparedLights)
-			break;
-		const bool linear = (light.flags & static_cast<uint32_t>(LLFCommon::TES_LIGHT_FLAGS_EXT::kLinear)) != 0;
-		directLights.push_back({ light.position,
-			{ toLinear(light.color.x, linear) * light.fade, toLinear(light.color.y, linear) * light.fade, toLinear(light.color.z, linear) * light.fade },
-			light.radius, light.emitterRadius, 0.0f, false });
-		constexpr uint32_t shadowTypes = static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kSpotShadow) |
-			static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kHemiShadow) | static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kOmniShadow);
-		directLights.back().castsShadow = (light.flags & shadowTypes) != 0;
-		// A prepared spotlight without a current projection is not an omni light.
-		if (light.flags & (static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kSpotlight) | static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kSpotShadow)))
-			directLights.back().radius = 0.0f;
-		else if (light.flags & static_cast<uint32_t>(LLFCommon::TES_LIGHT_FLAGS_EXT::kInverseSquare)) {
-			const auto& authored = cachedPrepared->authored[preparedIndex];
-			if (authored && authored->inverseSquare)
-				ApplyInverseSquare(directLights.back(), light.fade, directLights.back().castsShadow, authored->cutoff, authored->size);
-			else
-				directLights.back().radius = 0.0f; // Never silently reinterpret an unresolved ISL source.
-		}
-	}
+    namespace
+    {
+        using Light=DX12Native::DirectPointLight;
+        bool Finite(float3 v) { return std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z); }
+        bool SameLight(const Light& a,const Light& b)
+        {
+            return a.position==b.position&&a.radiance==b.radiance&&a.radius==b.radius&&a.sourceRadius==b.sourceRadius&&
+                a.fadeZone==b.fadeZone&&a.inverseSquare==b.inverseSquare&&a.spot==b.spot&&
+                a.worldToSpot==b.worldToSpot&&a.castsShadow==b.castsShadow;
+        }
+    }
 
-	const size_t preparedSlots = directLights.size();
-	struct SupplementalIdentity { uint32_t owner; uint64_t identity; float3 rest; };
-	std::vector<SupplementalIdentity> supplemental;
-	// Full Native samples live values without changing LLF, SCM, or their cached
-	// shadow selections. Never call ProcessLight(), which mutates engine data.
-	const auto node = globals::game::smState ? globals::game::smState->shadowSceneNode[0] : nullptr;
-	bool runtimeAvailable = node != nullptr;
-	if (node) {
-		std::unordered_set<const RE::NiLight*> visited;
-		std::vector<bool> matched(directLights.size(), false);
-		const size_t preparedCount = directLights.size();
-		const auto& preparedByReference = cachedPrepared->byReference;
-		const auto collect = [&](RE::BSLight* light) {
-			if (!light || !light->pointLight || !light->light)
-				return;
-			auto* ni = light->light.get();
-			if (!visited.insert(ni).second)
-				return;
-			uint32_t owner = 0, placed = 0;
-			DX12Native::ReadFullLightOwner(ni, owner, placed);
-			const auto& position = ni->world.translate;
-			float3 rest{ position.x, position.y, position.z };
-			const auto authored = FindMetadata(ni, placed);
-			DX12Native::ReadFullLightRestPosition(ni, placed, rest, authored ? authored->formID : 0);
-			if (authored && authored->flickers && ni->parent) {
-				const auto& local = ni->local.translate;
-				if (ShadowCasterManager::WithinFlickerReach(local.x, local.y, local.z, authored->movementAmplitude)) {
-					const auto& parent = ni->parent->world.translate;
-					if (std::isfinite(parent.x) && std::isfinite(parent.y) && std::isfinite(parent.z))
-						rest = { parent.x, parent.y, parent.z };
-				}
-			}
-			size_t best = preparedCount;
-			float bestDistance = std::numeric_limits<float>::infinity();
-			bool ambiguous = false;
-			const auto consider = [&](size_t i) {
-				if (i >= preparedCount) return;
-				const auto& candidate = prepared[i];
-				const float dx = rest.x - candidate.position.x, dy = rest.y - candidate.position.y, dz = rest.z - candidate.position.z;
-				const float d2 = dx * dx + dy * dy + dz * dz;
-				if (!DX12Native::LightMath::SameEmitterCandidate(candidate.referenceID, placed, d2, candidate.radius))
-					return;
-				if (d2 < bestDistance) {
-					best = i;
-					bestDistance = d2;
-					ambiguous = false;
-				} else if (d2 == bestDistance) {
-					ambiguous = true;
-				}
-			};
-			if (placed) {
-				// A known reference cannot match a different known reference.
-				for (const auto key : { placed, 0u })
-					if (auto bucket = preparedByReference.find(key); bucket != preparedByReference.end())
-						for (const auto i : bucket->second) consider(i);
-			} else {
-				// SameEmitterCandidate's largest possible tolerance is 32 world units.
-				// Binary-search the immutable prepared position index instead of a full scan.
-				const auto& byX = cachedPrepared->byX;
-				if (std::isfinite(rest.x)) {
-					auto it = std::ranges::lower_bound(byX, rest.x - 32.0f, {},
-						[&](size_t i) { return prepared[i].position.x; });
-					for (; it != byX.end() && prepared[*it].position.x <= rest.x + 32.0f; ++it)
-						consider(*it);
-				}
-			}
-			// A hidden, disabled, or invalid live source must not leave its prepared
-			// proxy emitting stale radiance. Never erase a previously admitted live match.
-			const auto reject = [&] {
-				if (best != preparedCount && !ambiguous && !matched[best])
-					directLights[best].radius = 0.0f;
-			};
+    struct Producer::Observation
+    {
+        struct Live
+        {
+            uint64_t identity=0;
+            uint32_t owner=0,placed=0;
+            float3 rest{};
+            Light value;
+            float fade=1,lod=1,cutoff=1,size=1;
+            bool valid=false,linear=false,inverse=false,flickers=false,carried=false;
+            bool Same(const Live& b) const
+            {
+                return identity==b.identity&&owner==b.owner&&placed==b.placed&&rest==b.rest&&SameLight(value,b.value)&&
+                    fade==b.fade&&lod==b.lod&&cutoff==b.cutoff&&size==b.size&&valid==b.valid&&linear==b.linear&&
+                    inverse==b.inverse&&flickers==b.flickers&&carried==b.carried;
+            }
+        };
+        uint32_t frame=0,pluginFrame=0,scope=0,cell=0,interval=1,compatibility=0;
+        uintptr_t scene=0;
+        uint64_t contextEpoch=0;
+        std::vector<uint8_t> disabledPrepared;
+        DX12Native::NativeLightSettings settings;
+        std::shared_ptr<const PreparedCache> prepared;
+        std::vector<Live> live;
+        std::shared_ptr<const std::vector<ParticleEmitter>> particles;
+        float3 eye{};
+        float fadeStart=0,fadeEnd=0,maxDistance=0;
+        winrt::com_ptr<ID3D12Device> device;
+    };
+
+    struct Producer::Inventory
+    {
+        uint32_t frame=0,pluginFrame=0,scope=0,cell=0,preparedCount=0,particleCount=0,rejected=0;
+        uint32_t inputCount=0,groupedCount=0,reused=0,changed=0,compatibility=0;
+        uintptr_t scene=0;
+        uint64_t contextEpoch=0;
+        DX12Native::NativeLightSettings settings;
+        std::shared_ptr<const PreparedCache> prepared;
+        std::vector<Light> points;
+        std::vector<DX12Native::DirectLightRecord> packed;
+        std::shared_ptr<const DX12Native::WorldLightClusterFrame> clusters;
+    };
+
+    struct Producer::AsyncState : std::enable_shared_from_this<AsyncState>
+    {
+        struct Cached { Observation::Live raw; Light value; bool valid=false; uint32_t seen=0; };
+        struct Held { Light value; uint32_t seen=0; };
+        struct GroupHold { std::vector<uint64_t> members; Light value; };
+        explicit AsyncState(std::shared_ptr<DX12::TaskScheduler> pool,uint32_t s,uintptr_t n):
+            scheduler(std::move(pool)),scope(s),scene(n){}
+        std::shared_ptr<DX12::TaskScheduler> scheduler;
+        const uint32_t scope;
+        const uintptr_t scene;
+        std::atomic<uint32_t> currentCell{0};
+        std::atomic<uint64_t> contextEpoch{1};
+        uint64_t processedEpoch=0;
+        std::mutex mutex;
+        bool scheduled=false;
+        std::atomic<bool> closing{false};
+        std::shared_ptr<Observation> pending;
+        std::atomic<std::shared_ptr<const Inventory>> ready;
+        std::unordered_map<uint64_t,Cached> evaluated;
+        std::unordered_map<uint64_t,Held> held;
+        std::unordered_map<uint64_t,GroupHold> stationary;
+        std::shared_ptr<const PreparedCache> indexedPrepared;
+        std::unordered_map<uint32_t,std::vector<size_t>> byReference;
+        std::vector<size_t> byX;
+        std::vector<Light> preparedAnchors;
+        std::shared_ptr<const SpatialPolicy::Publication> spatial;
+        DX12Native::WorldLightClusterWorker clusterWorker;
+        void TrySchedule();
+        void Complete(std::shared_ptr<Inventory> result)
+        {
+            {
+                std::scoped_lock lock(mutex);
+                if(result&&!closing.load(std::memory_order_acquire)&&result->contextEpoch==contextEpoch.load(std::memory_order_acquire)){
+                    ready.store(std::move(result),std::memory_order_release);
+                    scheduler->RecordPublication(DX12::TaskLane::LightCollection);
+                }
+                scheduled=false;
+            }
+            TrySchedule();
+        }
+        void Close()
+        {
+            std::scoped_lock lock(mutex);
+            closing.store(true,std::memory_order_release);
+            pending.reset();ready.store(nullptr,std::memory_order_release);
+        }
+    };
+
+    struct Producer::Work : std::enable_shared_from_this<Work>
+    {
+        using Lane=DX12::TaskLane;
+        struct Value { Light light; bool valid=false,reused=false; };
+        struct Member { Light light; SpatialPolicy::Source source; bool flickers=false; };
+        std::shared_ptr<AsyncState> owner;
+        std::shared_ptr<Observation> observation;
+        std::shared_ptr<Inventory> result=std::make_shared<Inventory>();
+        std::vector<Value> evaluated;
+        std::vector<Member> prepared,runtime;
+        std::unique_ptr<SpatialPolicy::ParallelGrouping> grouping;
+        std::vector<std::optional<std::pair<uint64_t,AsyncState::GroupHold>>> groupHolds;
+        std::vector<Light> reducedPrepared,reducedRuntime;
+        std::atomic<size_t> remaining{0};
+        std::atomic<bool> failed{false};
+        Work(std::shared_ptr<AsyncState> s,std::shared_ptr<Observation> o):owner(std::move(s)),observation(std::move(o)){}
+        bool Canceled() const { return owner->closing.load(std::memory_order_acquire)||owner->contextEpoch.load(std::memory_order_acquire)!=observation->contextEpoch; }
+        void Cancel() { owner->scheduler->RecordCancellation(Lane::LightCollection); owner->Complete(nullptr); }
+        template<class Fn> bool Schedule(Lane lane,Fn fn)
+        {
+            try { return owner->scheduler->TrySubmit(lane,[self=shared_from_this(),fn]{
+                if(self->Canceled()){self->Cancel();return;}
+                try {fn(*self);} catch(...) {self->Cancel();}
+            }); } catch(...) { return false; }
+        }
+        // Upstream fan-out/continuation contract: no worker waits for child tasks.
+        template<class Fn,class Next> void Parallel(Lane lane,size_t count,size_t grain,Fn fn,Next next)
+        {
+            if(!count){if(!Schedule(lane,next))Cancel();return;}
+            const size_t jobs=std::max<size_t>(1,std::min<size_t>(owner->scheduler->Capacity(),(count+grain-1)/grain));
+            remaining.store(jobs+1,std::memory_order_relaxed);failed.store(false,std::memory_order_relaxed);
+            const auto self=shared_from_this();
+            const auto done=[self,lane,next]{
+                if(self->remaining.fetch_sub(1,std::memory_order_acq_rel)!=1)return;
+                if(self->Canceled()||self->failed.load(std::memory_order_relaxed)||!self->Schedule(lane,next))self->Cancel();
+            };
+            for(size_t j=0;j<jobs;++j){
+                const size_t first=count*j/jobs,end=count*(j+1)/jobs;
+                const auto task=[self,first,end,fn,done]{
+                    try {if(!self->Canceled())fn(*self,first,end);} catch(...) {self->failed.store(true,std::memory_order_relaxed);}
+                    done();
+                };
+                bool queued=false;
+                try {queued=owner->scheduler->TrySubmit(lane,task);}catch(...){}
+                if(!queued)task();
+            }
+            done();
+        }
+        void Begin()
+        {
+            ZoneScopedN("NativeLLF::Collection");
+            auto& o=*observation;
+            if(owner->processedEpoch!=o.contextEpoch){
+                owner->held.clear();owner->stationary.clear();owner->spatial.reset();owner->processedEpoch=o.contextEpoch;
+            }
+            if(owner->spatial&&owner->spatial->signature.settings!=o.settings)owner->stationary.clear();
+            result->frame=o.frame;result->pluginFrame=o.pluginFrame;result->scope=o.scope;
+            result->cell=o.cell;result->scene=o.scene;result->contextEpoch=o.contextEpoch;
+            result->settings=o.settings;result->prepared=o.prepared;
+            result->compatibility=o.compatibility;
+            std::ranges::sort(o.live,{},&Observation::Live::identity);
+            evaluated.resize(o.live.size());
+            Parallel(Lane::LightCollection,o.live.size(),64,
+                [](Work& w,size_t a,size_t b){w.Evaluate(a,b);},
+                [](Work& w){w.CommitCollection();});
+        }
+        void Evaluate(size_t first,size_t end)
+        {
+            ZoneScopedN("NativeLLF::EvaluateInputs");
+            for(size_t i=first;i<end;++i){
+                const auto& raw=observation->live[i];
+                auto& out=evaluated[i];
+                if(const auto prior=std::as_const(owner->evaluated).find(raw.identity);
+                    prior!=owner->evaluated.end()&&prior->second.raw.Same(raw)){
+                    out={prior->second.value,prior->second.valid,true};continue;
+                }
+                if(!raw.valid)continue;
+                auto value=raw.value;
+                using DX12Native::LightMath::ToLinear;
+                value.radiance={ToLinear(value.radiance.x,raw.linear)*raw.fade,
+                    ToLinear(value.radiance.y,raw.linear)*raw.fade,ToLinear(value.radiance.z,raw.linear)*raw.fade};
+                if(raw.inverse)ApplyInverseSquare(value,raw.fade,value.castsShadow,raw.cutoff,raw.size);
+                out={value,DX12Native::ValidDirectLight(value),false};
+            }
+        }
+        static SpatialPolicy::Source Key(float3 position,uint32_t reference,uint64_t identity,bool spot=false,bool carried=false)
+        {
+            return {{position.x,position.y,position.z},reference,identity,spot,carried};
+        }
+        void CommitCollection()
+        {
+            ZoneScopedN("NativeLLF::InventoryCommit");
+            const auto& o=*observation;
+            const auto& cache=*o.prepared;
+            using DX12Native::LightMath::ToLinear;
+            if(owner->indexedPrepared!=o.prepared){
+                owner->preparedAnchors.assign(cache.lights.size(),{});owner->byReference.clear();owner->byX.clear();
+                for(size_t i=0;i<cache.lights.size();++i){
+                const auto& l=cache.lights[i];
+                const bool linear=(l.flags&static_cast<uint32_t>(LLFCommon::TES_LIGHT_FLAGS_EXT::kLinear))!=0;
+                Light value{l.position,{ToLinear(l.color.x,linear)*l.fade,ToLinear(l.color.y,linear)*l.fade,ToLinear(l.color.z,linear)*l.fade},l.radius,l.emitterRadius,0.0f,false};
+                constexpr uint32_t shadowTypes=static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kSpotShadow)|
+                    static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kHemiShadow)|static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kOmniShadow);
+                value.castsShadow=(l.flags&shadowTypes)!=0;
+                if(l.flags&(static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kSpotlight)|static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kSpotShadow)))value.radius=0;
+                else if(l.flags&static_cast<uint32_t>(LLFCommon::TES_LIGHT_FLAGS_EXT::kInverseSquare)){
+                    if(cache.authored[i]&&cache.authored[i]->inverseSquare)ApplyInverseSquare(value,l.fade,value.castsShadow,cache.authored[i]->cutoff,cache.authored[i]->size);
+                    else value.radius=0;
+                }
+                    owner->preparedAnchors[i]=value;
+                    owner->byReference[l.referenceID].push_back(i);
+                    if(std::isfinite(l.position.x))owner->byX.push_back(i);
+                }
+                std::ranges::sort(owner->byX,{},[&](size_t i){return cache.lights[i].position.x;});
+                owner->indexedPrepared=o.prepared;
+            }
+            auto anchors=owner->preparedAnchors;
+            std::vector<bool> matched(anchors.size(),false),anchorFlickers(anchors.size(),false),anchorCarried(anchors.size(),false);
+            for(size_t i=0;i<anchors.size();++i){
+                if(i<o.disabledPrepared.size()&&o.disabledPrepared[i])anchors[i].radius=0;
+                anchorFlickers[i]=cache.authored[i]&&cache.authored[i]->flickers;
+            }
+            owner->evaluated.reserve(o.live.size());
+            for(size_t i=0;i<o.live.size();++i){
+                const auto& raw=o.live[i];auto& evaluatedValue=evaluated[i];
+                if(evaluatedValue.reused){++result->reused;owner->evaluated.at(raw.identity).seen=o.frame;}
+                else {++result->changed;owner->evaluated.insert_or_assign(raw.identity,AsyncState::Cached{raw,evaluatedValue.light,evaluatedValue.valid,o.frame});}
+                size_t best=cache.lights.size();float distance=std::numeric_limits<float>::infinity();bool ambiguous=false;
+                const auto consider=[&](size_t j){
+                    const auto& l=cache.lights[j];
+                    const float3 d=raw.rest-l.position;const float d2=d.Dot(d);
+                    if(!DX12Native::LightMath::SameEmitterCandidate(l.referenceID,raw.placed,d2,l.radius))return;
+                    if(d2<distance){best=j;distance=d2;ambiguous=false;}
+                    else if(d2==distance)ambiguous=true;
+                };
+                if(raw.placed){
+                    for(auto key:{raw.placed,0u})if(auto found=owner->byReference.find(key);found!=owner->byReference.end())
+                        for(auto j:found->second)consider(j);
+                }else if(std::isfinite(raw.rest.x)){
+                    auto it=std::ranges::lower_bound(owner->byX,raw.rest.x-32.0f,{},[&](size_t j){return cache.lights[j].position.x;});
+                    for(;it!=owner->byX.end()&&cache.lights[*it].position.x<=raw.rest.x+32.0f;++it)consider(*it);
+                }
+                if(!evaluatedValue.valid){
+                    if(best<anchors.size()&&!ambiguous&&!matched[best])anchors[best].radius=0;
+                    ++result->rejected;continue;
+                }
+                auto value=evaluatedValue.light;
+                if(raw.flickers){
+                    if(!value.spot&&Finite(raw.rest))value.position=raw.rest;
+                    auto [it,inserted]=owner->held.try_emplace(raw.identity,AsyncState::Held{value,o.frame});
+                    auto& held=it->second;
+                    if(!inserted&&held.value.inverseSquare==value.inverseSquare&&held.value.spot==value.spot){
+                        value.radiance=held.value.radiance;value.radius=held.value.radius;
+                        value.sourceRadius=held.value.sourceRadius;value.fadeZone=held.value.fadeZone;
+                    }else held.value=value;
+                    held.seen=o.frame;
+                }
+                value.radiance*=std::max(raw.lod,0.0f);
+                if(best<anchors.size()){
+                    if(!ambiguous&&!matched[best]){anchors[best]=value;matched[best]=true;anchorFlickers[best]=raw.flickers;anchorCarried[best]=raw.carried;}
+                    continue;
+                }
+                if(runtime.size()<size_t(DX12::kMaxPreparedLights)*2u)
+                    runtime.push_back({value,Key(raw.flickers&&Finite(raw.rest)?raw.rest:value.position,raw.owner,raw.identity,value.spot,raw.carried),raw.flickers});
+            }
+            std::erase_if(owner->evaluated,[&](const auto& pair){return pair.second.seen!=o.frame;});
+            std::erase_if(owner->held,[&](const auto& pair){return pair.second.seen!=o.frame;});
+            for(size_t i=0;i<anchors.size();++i)if(DX12Native::ValidDirectLight(anchors[i]))
+                prepared.push_back({anchors[i],Key(cache.lights[i].position,cache.lights[i].referenceID,i,anchors[i].spot,anchorCarried[i]),anchorFlickers[i]});
+            if(o.particles)for(const auto& particle:*o.particles){
+                if(runtime.size()>=size_t(DX12::kMaxPreparedLights)*3u)break;
+                const float3 offset=particle.position-o.eye;const float d2=offset.Dot(offset);
+                if(o.maxDistance>0&&d2>o.maxDistance*o.maxDistance)continue;
+                float fade=1.0f;const float d=d2-particle.radius*particle.radius;
+                if(o.fadeEnd>o.fadeStart&&o.fadeEnd!=0&&d>=o.fadeStart)
+                    fade=std::clamp(1.0f-(d-o.fadeStart)/(o.fadeEnd-o.fadeStart),0.0f,1.0f);
+                if(!std::isfinite(fade)||fade<=0)continue;
+                Light value{particle.position,{ToLinear(particle.color.x,false)*fade,ToLinear(particle.color.y,false)*fade,ToLinear(particle.color.z,false)*fade},particle.radius,0,0,false};
+                value.castsShadow=false;
+                if(DX12Native::ValidDirectLight(value)){runtime.push_back({value,Key(value.position,0,0),false});++result->particleCount;}
+            }
+            result->inputCount=uint32_t(prepared.size()+runtime.size());
+            if(!Schedule(Lane::Grouping,[](Work& w){w.BeginGrouping();}))Cancel();
+        }
+        void BeginGrouping()
+        {
+            ZoneScopedN("NativeLLF::BuildGrouping");
+            SpatialPolicy::Signature signature;
+            signature.scope=observation->scope;signature.revision=observation->scope;signature.frame=observation->frame;
+            signature.settings=observation->settings;
+            signature.prepared.reserve(prepared.size());signature.runtime.reserve(runtime.size());
+            for(const auto& p:prepared)signature.prepared.push_back(p.source);
+            for(const auto& p:runtime)signature.runtime.push_back(p.source);
+            if(owner->spatial&&SpatialPolicy::CanReuseGrouping(owner->spatial->signature,signature,observation->interval)){
+                ReduceGroups();return;
+            }
+            grouping=std::make_unique<SpatialPolicy::ParallelGrouping>(std::move(signature),
+                std::min<size_t>(owner->scheduler->Capacity(),std::max<size_t>(1,(runtime.size()+63)/64)));
+            Parallel(Lane::Grouping,2,1,[](Work& w,size_t a,size_t b){for(size_t i=a;i<b;++i)w.grouping->BuildIndex(i);},
+                [](Work& w){w.FindAnchors();});
+        }
+        void FindAnchors()
+        {
+            Parallel(Lane::Grouping,runtime.size(),64,[](Work& w,size_t a,size_t b){w.grouping->FindAnchors(a,b);},
+                [](Work& w){w.Discover();});
+        }
+        void Discover()
+        {
+            Parallel(Lane::Grouping,grouping->forests.size(),1,[](Work& w,size_t a,size_t b){for(size_t i=a;i<b;++i)w.grouping->Discover(i);},
+                [](Work& w){w.grouping->Finish();w.owner->spatial=std::move(w.grouping->publication);w.grouping.reset();w.ReduceGroups();});
+        }
+        Light Merge(const Member* anchor,const std::vector<size_t>& indices,bool moveOrigin,size_t output)
+        {
+            const Member* winner=anchor;
+            double sum=0,x=0,y=0,z=0;
+            float radius=0,sourceRadius=0;bool shadow=false,stationary=false;
+            uint64_t key=anchor&&anchor->source.referenceID?((1ull<<63)|anchor->source.referenceID):0;
+            std::vector<uint64_t> membership;
+            if(key)membership.push_back(key);
+            auto add=[&](const Member& member){
+                const auto& l=member.light;const double weight=.2126*std::max(0.0f,l.radiance.x)+.7152*std::max(0.0f,l.radiance.y)+.0722*std::max(0.0f,l.radiance.z);
+                const auto& position=member.source.position;
+                sum+=weight;x+=weight*position.x;y+=weight*position.y;z+=weight*position.z;
+                radius=std::max(radius,l.radius);sourceRadius=std::max(sourceRadius,l.sourceRadius);shadow|=l.castsShadow;
+                stationary|=member.flickers;
+                if(&member!=anchor&&member.source.runtimeIdentity){
+                    const auto id=member.source.runtimeIdentity;membership.push_back(id);
+                    if(!anchor&&(!key||id<key))key=id;
+                }
+            };
+            // Use the entire winning attenuation model and RGB, not summed intensity.
+            double strongest=-1.0;
+            auto consider=[&](const Member& member){
+                const auto& l=member.light;
+                const double strength=.2126*std::max(0.0f,l.radiance.x)+.7152*std::max(0.0f,l.radiance.y)+.0722*std::max(0.0f,l.radiance.z);
+                if(strength>strongest){strongest=strength;winner=&member;}
+                add(member);
+            };
+            if(anchor)consider(*anchor);
+            for(auto index:indices)consider(runtime[index]);
+            if(!winner)return {};
+            Light merged=winner->light;merged.castsShadow=shadow;
+            if(moveOrigin){
+                if(sum>0)merged.position={float(x/sum),float(y/sum),float(z/sum)};
+                merged.radius=radius;
+                if(!merged.inverseSquare)merged.sourceRadius=sourceRadius;
+                if(merged.inverseSquare)merged.fadeZone=1.0f/std::min(merged.radius,ISLMath::FadeZoneBase);
+            }else if(!merged.spot)merged.position={winner->source.position.x,winner->source.position.y,winner->source.position.z};
+            if(stationary&&key){
+                std::ranges::sort(membership);
+                const auto& held=std::as_const(owner->stationary);
+                if(auto found=held.find(key);found!=held.end()&&found->second.members==membership){
+                    merged=found->second.value;merged.castsShadow=shadow;
+                }
+                groupHolds[output]=std::pair{key,AsyncState::GroupHold{std::move(membership),merged}};
+            }
+            return merged;
+        }
+        void ReduceGroups()
+        {
+            const auto& plan=owner->spatial->grouping;
+            reducedPrepared.resize(prepared.size());reducedRuntime.resize(plan.runtimeGroups.size());
+            groupHolds.resize(prepared.size()+plan.runtimeGroups.size());
+            Parallel(Lane::Grouping,prepared.size()+plan.runtimeGroups.size(),16,
+                [](Work& w,size_t a,size_t b){
+                    const auto& g=w.owner->spatial->grouping;
+                    for(size_t i=a;i<b;++i){
+                        if(i<w.prepared.size())w.reducedPrepared[i]=g.preparedRuntime[i].empty()?w.prepared[i].light:w.Merge(&w.prepared[i],g.preparedRuntime[i],false,i);
+                        else {const size_t j=i-w.prepared.size();const auto& members=g.runtimeGroups[j];
+                            if(!members.empty())w.reducedRuntime[j]=members.size()==1?w.runtime[members.front()].light:w.Merge(nullptr,members,true,i);}
+                    }
+                },[](Work& w){w.Publish();});
+        }
+        void Publish()
+        {
+            ZoneScopedN("NativeLLF::PackPublication");
+            owner->stationary.clear();
+            for(auto& hold:groupHolds)if(hold)owner->stationary.insert_or_assign(hold->first,std::move(hold->second));
+            const size_t limit=DX12::kMaxPreparedLights;
+            auto& points=result->points;points.reserve(std::min<size_t>(limit,reducedPrepared.size()+reducedRuntime.size()));
+            auto append=[&](const auto& source){for(const auto& light:source){if(points.size()>=limit)break;
+                if(DX12Native::ValidDirectLight(light))points.push_back(light);else ++result->rejected;}};
+            append(reducedPrepared);result->preparedCount=uint32_t(points.size());append(reducedRuntime);
+            result->groupedCount=uint32_t(points.size());
+            std::vector<DX12Native::WorldClusters::Sphere> spheres;spheres.reserve(points.size());
+            result->packed.reserve(points.size()*DX12Native::kDirectLightRecordVectors);
+            for(const auto& light:points){
+                DX12Native::AppendDirectLightRecords(result->packed,light);
+                spheres.push_back({{light.position.x,light.position.y,light.position.z},light.radius});
+            }
+            if(observation->device&&!spheres.empty())result->clusters=owner->clusterWorker.Update(observation->device.get(),result->scope,std::move(spheres),result->preparedCount);
+            owner->Complete(std::move(result));
+        }
+    };
+
+    void Producer::AsyncState::TrySchedule()
+    {
+        std::scoped_lock lock(mutex);
+        if(scheduled||!pending||closing.load(std::memory_order_acquire))return;
+        scheduled=true;bool accepted=false;
+        try { accepted=scheduler->TrySubmit(DX12::TaskLane::LightCollection,[self=shared_from_this()]{
+            std::shared_ptr<Observation> input;
+            {std::scoped_lock guard(self->mutex);input=std::exchange(self->pending,nullptr);}
+            if(!input||self->closing.load(std::memory_order_acquire)){self->Complete(nullptr);return;}
+            try {auto job=std::make_shared<Work>(self,std::move(input));if(job->Canceled())job->Cancel();else job->Begin();}
+            catch(...){self->Complete(nullptr);}
+        }); } catch(...) {}
+        if(!accepted)scheduled=false;
+    }
+
+    json Producer::GetDiagnostics()
+{
+    std::scoped_lock lock(metadataMutex,observationMutex);
+    const auto state=inventoryState.load(std::memory_order_acquire);
+    const auto ready=state?state->ready.load(std::memory_order_acquire):nullptr;
+    return {{"inventoryObservedFrame",ready?ready->frame:UINT32_MAX},{"inventoryContextEpoch",ready?ready->contextEpoch:0ull},
+        {"inventoryReusedInputs",ready?ready->reused:0u},{"inventoryChangedInputs",ready?ready->changed:0u},
+        {"inventoryPreparedCount",ready?ready->preparedCount:0u},{"inventoryClustersReady",ready&&bool(ready->clusters)},
+        {"authoredLightRecords",metadata.size()},{"authoredLightRejected",metadataRejected},
+        {"particleSnapshotFrame",currentPluginFrame},{"particleEmitters",current.size()},
+        {"preparedInputs",preparedInputCount.load()},{"directInputs",directInputCount.load()},
+        {"spotInputs",spotInputCount.load()},{"particleInputs",particleInputCount.load()},
+        {"shadowInputs",shadowInputCount.load()},{"nonShadowInputs",nonShadowInputCount.load()},
+        {"compatibilityMetadataInputs",compatibilityMetadataCount.load()},
+        {"spatialInputs",spatialInputCount.load()},{"spatialOutputs",spatialOutputCount.load()},
+        {"spatialPlanApplied",spatialPlanApplied.load()},{"directInputCacheHits",directInputCacheHits.load()}};
+}
+
+    void Producer::InvalidateInventory()
+    {
+        if(auto old=inventoryState.exchange(nullptr,std::memory_order_acq_rel))old->Close();
+        selectedInventory.reset();selectedInventoryFrame=selectedInventoryPluginFrame=observedFrame=UINT32_MAX;
+        liveIdentities.clear();
+        directInputPublication.store(nullptr,std::memory_order_release);
+    }
+
+    void Producer::ObserveFrame(std::shared_ptr<const DX12::Grid> grid,uint32_t scope,uint32_t frame,ID3D12Device* clusterDevice)
+    {
+        if(!loaded||!globals::features::dx12Control.WantsMaterialPreparation()||!globals::state||!scope||
+            globals::state->isMapMenuOpen||globals::features::dx12Resources.IsLoading())return;
+        const auto scheduler=DX12::GetTaskScheduler();
+        const auto node=globals::game::smState?globals::game::smState->shadowSceneNode[0]:nullptr;
+        const auto location=Util::GetPlayerSpatialLocation();
+        const auto* cell=location?location->cell:nullptr;
+        if(!scheduler||!node||!cell||(cell->IsExteriorCell()&&!location->worldspace)){InvalidateInventory();return;}
+        const uint32_t cellID=cell->GetFormID();const uintptr_t scene=reinterpret_cast<uintptr_t>(node);
+        const uint32_t actualScope=location->worldspace?location->worldspace->GetFormID():cellID;
+        if(actualScope!=scope){InvalidateInventory();return;}
+        if(!grid||grid->requested.front().scope!=scope){grid=globals::features::dx12Resources.GetGrid();if(grid&&grid->requested.front().scope!=scope)grid.reset();}
+        auto state=inventoryState.load(std::memory_order_acquire);
+        if(!state||state->scope!=scope||state->scene!=scene){
+            InvalidateInventory();state=std::make_shared<AsyncState>(scheduler,scope,scene);
+            inventoryState.store(state,std::memory_order_release);
+        }
+        {
+            std::scoped_lock lock(state->mutex);
+            if(state->currentCell.exchange(cellID,std::memory_order_acq_rel)!=cellID){
+                state->contextEpoch.fetch_add(1,std::memory_order_acq_rel);
+                state->ready.store(nullptr,std::memory_order_release);state->pending.reset();
+                selectedInventory.reset();selectedInventoryFrame=selectedInventoryPluginFrame=observedFrame=UINT32_MAX;
+                directInputPublication.store(nullptr,std::memory_order_release);
+            }
+        }
+        if(observedFrame==frame){state->TrySchedule();return;}
+        ZoneScopedN("NativeLLF::EngineObservation");
+        try {
+            BeginMetadataFrame();
+            auto observation=std::make_shared<Observation>();
+            observation->frame=frame;observation->pluginFrame=globals::state->frameCount;
+            observation->scope=scope;observation->cell=cellID;observation->scene=scene;
+            observation->contextEpoch=state->contextEpoch.load(std::memory_order_acquire);
+            observation->interval=globals::features::dx12NativeScene.GetLightObservationFrames();
+            observation->settings=globals::features::dx12NativeScene.GetFullNativeLightSettings();
+            observation->prepared=GetPreparedCache(std::move(grid));
+            observation->disabledPrepared.resize(observation->prepared->lights.size());
+            if(clusterDevice)observation->device.copy_from(clusterDevice);
+            const auto eye=Util::GetEyePosition(0);
+            observation->eye={eye.x,eye.y,eye.z};
+            observation->fadeStart=RE::Sky::GetLightLODStartFadeSquared();observation->fadeEnd=RE::Sky::GetLightLODEndFadeSquared();
+            observation->maxDistance=particleSettings.MaxParticleDistance;
+            {
+                std::scoped_lock lock(observationMutex);
+                if(currentPluginFrame==observation->pluginFrame){
+                    const auto clustered=particlePreparation?particlePreparation->completed.load(std::memory_order_acquire):nullptr;
+                    observation->particles=clustered?clustered:std::make_shared<const std::vector<ParticleEmitter>>(current);
+                }
+            }
+            std::unordered_set<const RE::NiLight*> visited;
+            std::unordered_set<uint32_t> livePlaced;
+            uint32_t compatibilityInputs=0;
+            const auto collect=[&](RE::BSLight* light){
+                if(!light||!light->pointLight||!light->light)return;
+                auto* ni=light->light.get();
+                if(!visited.insert(ni).second||observation->live.size()>=size_t(DX12::kMaxPreparedLights)*2u)return;
+                Observation::Live input;
+                auto [identity,inserted]=liveIdentities.try_emplace(ni);
+                if(inserted){identity->second.retained=RE::NiPointer<RE::NiLight>(ni);identity->second.serial=++nextLightIdentity;}
+                identity->second.seen=frame;input.identity=identity->second.serial;
+                uint32_t owner=0,placed=0;
+                DX12Native::ReadFullLightOwner(ni,owner,placed);
+                input.owner=owner;input.placed=placed;
+                if(placed)livePlaced.insert(placed);
+                if(const auto* ref=owner?RE::TESForm::LookupByID<RE::TESObjectREFR>(owner):nullptr)input.carried=ref->IsActor();
+                const auto& position=ni->world.translate;
+                float3 rest{position.x,position.y,position.z};
+                const auto authored=FindMetadata(ni,placed);
+                DX12Native::ReadFullLightRestPosition(ni,placed,rest,authored?authored->formID:0);
+                input.flickers=authored&&authored->flickers;
+                if(input.flickers&&ni->parent){
+                    const auto& local=ni->local.translate;
+                    if(ShadowCasterManager::WithinFlickerReach(local.x,local.y,local.z,authored->movementAmplitude)){
+                        const auto& p=ni->parent->world.translate;
+                        if(Finite({p.x,p.y,p.z}))rest={p.x,p.y,p.z};
+                    }
+                }
+                input.rest=rest;
 			using F = PointLightFlags::Flags;
 			const auto runtimeFlags = globals::features::lightLimitFix.loaded ? PointLightFlags::GetRuntimeLightFlags(ni) : 0u;
 			if (ni->GetFlags().any(RE::NiAVObject::Flag::kHidden) || (runtimeFlags & PointLightFlags::ToMask(F::Disabled))) {
-				reject();
-				return;
+				input.valid=false;
+				observation->live.push_back(std::move(input)); return;
 			}
 			const auto& rt = ni->GetLightRuntimeData();
 			// Raw engine values and native authored metadata own the evaluation.
@@ -548,11 +888,11 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 				!std::isfinite(snapshot.fade) || snapshot.fade <= 0.0f ||
 				!std::isfinite(snapshot.diffuse.red) || !std::isfinite(snapshot.diffuse.green) || !std::isfinite(snapshot.diffuse.blue) ||
 				!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) {
-				reject();
-				return;
+				input.valid=false;
+				observation->live.push_back(std::move(input)); return;
 			}
 			DX12Native::DirectPointLight value{ { position.x, position.y, position.z },
-				{ toLinear(snapshot.diffuse.red, linear) * snapshot.fade, toLinear(snapshot.diffuse.green, linear) * snapshot.fade, toLinear(snapshot.diffuse.blue, linear) * snapshot.fade },
+				{ snapshot.diffuse.red, snapshot.diffuse.green, snapshot.diffuse.blue },
 				snapshot.radius, 0.0f, 0.0f, false };
 			// Frustum wrappers also represent authored non-shadow spotlights.
 			// Prefer authored type over the intrinsic wrapper when available.
@@ -565,197 +905,99 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 				if (!spot || !spot->GetIsFrustumLight() ||
 					!ShadowCasterManager::GetLightProjection(spot, value.worldToSpot.data(), inverse.data()) ||
 					!std::ranges::all_of(value.worldToSpot, [](float v) { return std::isfinite(v); })) {
-					reject();
-					return;
+					input.valid=false;
+					observation->live.push_back(std::move(input)); return;
 				}
 				value.spot = true;
 			}
 			if (inverseSquare) {
 				if (!std::isfinite(snapshot.size) || snapshot.size <= 0.0f || !std::isfinite(snapshot.cutoffOverride) || snapshot.cutoffOverride <= 0.0f) {
-					reject();
-					return;
+					input.valid=false;
+					observation->live.push_back(std::move(input)); return;
 				}
-				ApplyInverseSquare(value, snapshot.fade, ShadowCasterManager::IsShadowLightType(light), snapshot.cutoffOverride, snapshot.size);
+				input.inverse=true; input.cutoff=snapshot.cutoffOverride; input.size=snapshot.size;
 			}
-			// Hold the authored flicker/pulse emission per retained light identity.
-			// Position still follows the rest transform of a moving owner; spot
-			// projection stays consistent with its live transform.
-			if (authored && authored->flickers) {
-				if (!value.spot && std::isfinite(rest.x) && std::isfinite(rest.y) && std::isfinite(rest.z))
-					value.position = rest;
-				std::scoped_lock lock(metadataMutex);
-				if (auto it = metadata.find(ni); it != metadata.end()) {
-					auto& held = it->second;
-					if (!held.heldEmission || held.heldScope != scope || held.heldEmission->inverseSquare != value.inverseSquare ||
-						held.heldEmission->spot != value.spot) {
-						held.heldEmission = value;
-						held.heldScope = scope;
-					} else {
-						value.radiance = held.heldEmission->radiance;
-						value.radius = held.heldEmission->radius;
-						value.sourceRadius = held.heldEmission->sourceRadius;
-						value.fadeZone = held.heldEmission->fadeZone;
-					}
-				}
-			}
-			// The engine LOD dimmer changes emitted radiance, not the authored radius.
-			if (!std::isfinite(light->lodDimmer)) { reject(); return; }
-			value.radiance *= std::max(0.0f, light->lodDimmer);
-			if (best != preparedCount) {
-				if (!ambiguous && !matched[best]) {
-					directLights[best] = value;
-					matched[best] = true;
-				}
-				return; // Never add a second representation of a prepared emitter.
-			}
-			// Keep the pre-consolidation inventory bounded, but permit supplemental
-			// emitters to be absorbed even when all prepared slots are occupied.
-			if (directLights.size() < size_t(DX12::kMaxPreparedLights) * 2u) {
-				directLights.push_back(value);
-				supplemental.push_back({ owner, reinterpret_cast<uintptr_t>(ni), rest });
-			}
-		};
-		const auto& lights = node->GetRuntimeData();
-		for (const auto& light : lights.activeShadowLights)
-			collect(light.get());
-		for (const auto& light : lights.activeLights)
-			collect(light.get());
-	}
-	// The worker receives only stable numeric source identities and rest positions.
-	// Reapply its grouping to this frame's radiance, radii and live positions.
-	SpatialPolicy::Signature signature;
-	signature.scope = scope;
-	signature.frame = frame;
-	signature.revision = geometryRevision;
-	signature.settings = globals::features::dx12NativeScene.GetFullNativeLightSettings();
-	std::vector<DX12Native::DirectPointLight> spatialPrepared, spatialRuntime, preparedExact, runtimeExact;
-	const auto key = [](const float3& position, uint32_t owner, uint64_t identity) {
-		return SpatialPolicy::Source{ { position.x, position.y, position.z }, owner, identity };
-	};
-	for (size_t i = 0; i < preparedSlots; ++i) {
-		const auto& light = directLights[i];
-		if (light.radius <= 0.0f) continue;
-		if (light.spot || light.inverseSquare || light.castsShadow) preparedExact.push_back(light);
-		else {
-			signature.prepared.push_back(key(prepared[i].position, prepared[i].referenceID, i));
-			spatialPrepared.push_back(light);
-		}
-	}
-	std::vector<size_t> ordered(supplemental.size());
-	for (size_t i = 0; i < ordered.size(); ++i) ordered[i] = i;
-	std::ranges::sort(ordered, {}, [&](size_t i) { return supplemental[i].identity; });
-	for (auto i : ordered) {
-		const auto& light = directLights[preparedSlots + i];
-		if (light.radius <= 0.0f) continue;
-		if (light.spot || light.inverseSquare || light.castsShadow) runtimeExact.push_back(light);
-		else {
-			const auto& source = supplemental[i];
-			// Non-finite rest positions cannot establish a safe spatial grouping.
-			if (!std::isfinite(source.rest.x) || !std::isfinite(source.rest.y) || !std::isfinite(source.rest.z)) {
-				runtimeExact.push_back(light);
-				continue;
-			}
-			signature.runtime.push_back(key(source.rest, source.owner, source.identity));
-			spatialRuntime.push_back(light);
-		}
-	}
-	const auto ordinaryCount = spatialPrepared.size() + spatialRuntime.size();
-	spatialInputCount.store(uint32_t(ordinaryCount), std::memory_order_relaxed);
-	const auto publication = UpdateSpatialInput(std::move(signature));
-	spatialPlanApplied.store(bool(publication), std::memory_order_relaxed);
-	const size_t preparedPrefix = preparedExact.size()+spatialPrepared.size();
-	directLights = std::move(preparedExact);
-	if (publication) {
-		auto merged = SpatialPolicy::ApplyGrouping<DX12Native::DirectPointLight>(publication->grouping, spatialPrepared, spatialRuntime);
-		spatialOutputCount.store(uint32_t(merged.size()), std::memory_order_relaxed);
-		const auto runtimeBegin = merged.begin() + spatialPrepared.size();
-		directLights.insert(directLights.end(), merged.begin(), runtimeBegin);
-		directLights.insert(directLights.end(), runtimeExact.begin(), runtimeExact.end());
-		directLights.insert(directLights.end(), runtimeBegin, merged.end());
-	} else {
-		// Cold, dirty, or saturated task gate: use current unmerged inputs, never
-		// wait or reuse a plan for changed membership/scene/settings.
-		spatialOutputCount.store(uint32_t(ordinaryCount), std::memory_order_relaxed);
-		directLights.insert(directLights.end(), spatialPrepared.begin(), spatialPrepared.end());
-		directLights.insert(directLights.end(), runtimeExact.begin(), runtimeExact.end());
-		directLights.insert(directLights.end(), spatialRuntime.begin(), spatialRuntime.end());
-	}
-	directLights.resize(std::min(directLights.size(), size_t(DX12::kMaxPreparedLights)));
-	std::vector<DX12Native::DirectPointLight> particleLights;
-	constexpr size_t particleReserve = DX12::kMaxPreparedLights / 8u;
-	{
-		std::scoped_lock observationLock(observationMutex);
-		if (particleSnapshotReady && currentPluginFrame == globals::state->frameCount) {
-			const auto eye = Util::GetEyePosition(0);
-			const float fadeStart = RE::Sky::GetLightLODStartFadeSquared();
-			const float fadeEnd = RE::Sky::GetLightLODEndFadeSquared();
-			const auto clustered = particlePreparation ? particlePreparation->completed.load(std::memory_order_acquire) : nullptr;
-			// Late or rejected jobs never block this frame or reuse stale particles.
-			for (const auto& particle : clustered ? *clustered : current) {
-				if (particleLights.size() >= particleReserve)
-					break;
-				const float3 offset{ particle.position.x - eye.x, particle.position.y - eye.y, particle.position.z - eye.z };
-				const float distanceSq = offset.Dot(offset);
-				const float maxDistance = particleSettings.MaxParticleDistance;
-				if (maxDistance > 0.0f && distanceSq > maxDistance * maxDistance)
-					continue;
-				const float distance = distanceSq - particle.radius * particle.radius;
-				float fade = 1.0f;
-				if (fadeEnd > fadeStart && fadeEnd != 0.0f && distance >= fadeStart)
-					fade = std::clamp(1.0f - (distance - fadeStart) / (fadeEnd - fadeStart), 0.0f, 1.0f);
-				if (!std::isfinite(fade) || fade <= 0.0f)
-					continue;
-				particleLights.push_back({ particle.position,
-					{ toLinear(particle.color.x) * fade, toLinear(particle.color.y) * fade,
-						toLinear(particle.color.z) * fade }, particle.radius, 0.0f, 0.0f, false });
-				particleLights.back().castsShadow = false; // Baseline particle emitters have no authored shadow type.
-			}
-		}
-	}
-	// Reserve capacity only for actual admitted particles; preserve prepared/live ordering otherwise.
-	directLights.resize(std::min(directLights.size(), size_t(DX12::kMaxPreparedLights) - particleLights.size()));
-	const auto nonParticleCount = directLights.size();
-	directLights.insert(directLights.end(), particleLights.begin(), particleLights.end());
-	auto& directional = result.directional;
-	// Use the same directional values published by the existing raster
-	// constant-buffer producer. Missing/late snapshots never fabricate light.
-	float4 sunDirection{}, sunColor{};
-	if (globals::state->GetNativeDirectionalLight(frame, globals::state->frameCount, sunDirection, sunColor) &&
-		std::isfinite(sunDirection.x) && std::isfinite(sunDirection.y) && std::isfinite(sunDirection.z) &&
-		std::isfinite(sunColor.x) && std::isfinite(sunColor.y) && std::isfinite(sunColor.z)) {
-		const float lengthSquared = sunDirection.x * sunDirection.x + sunDirection.y * sunDirection.y + sunDirection.z * sunDirection.z;
-		if (lengthSquared > 1e-8f && std::isfinite(lengthSquared)) {
-			const float inverseLength = 1.0f / std::sqrt(lengthSquared);
-			directional.direction = { sunDirection.x * inverseLength, sunDirection.y * inverseLength, sunDirection.z * inverseLength, 1.0f };
-			directional.radiance = { toLinear(sunColor.x), toLinear(sunColor.y), toLinear(sunColor.z), globals::state->HasDirectionalShadows() ? 0.0f : 1.0f };
-		}
-	}
-	compatibilityMetadataCount.store(compatibilityInputs, std::memory_order_relaxed);
-	directInputCount.store(uint32_t(directLights.size()),std::memory_order_relaxed);
-	particleInputCount.store(uint32_t(directLights.size()-nonParticleCount),std::memory_order_relaxed);
-	spotInputCount.store(uint32_t(std::ranges::count_if(directLights,[](const auto& light){return light.spot;})),std::memory_order_relaxed);
-	const auto shadows = uint32_t(std::ranges::count_if(directLights, [](const auto& light) { return light.castsShadow; }));
-	shadowInputCount.store(shadows, std::memory_order_relaxed);
-	nonShadowInputCount.store(uint32_t(directLights.size()) - shadows, std::memory_order_relaxed);
-	// Validate once before publishing indices. Invalid prepared spot placeholders
-	// cannot disable the world-cluster publication for otherwise valid lights.
-	const auto prefix=std::min(preparedPrefix,nonParticleCount);
-	result.preparedCount=uint32_t(std::count_if(directLights.begin(),directLights.begin()+prefix,DX12Native::ValidDirectLight));
-	result.rejectedPoints = uint32_t(std::erase_if(directLights, [](const auto& light) { return !DX12Native::ValidDirectLight(light); }));
-	result.packedPoints.reserve(directLights.size() * DX12Native::kDirectLightRecordVectors);
-	for (const auto& light : directLights)
-		DX12Native::AppendDirectLightRecords(result.packedPoints, light);
-	result.available = runtimeAvailable || !directLights.empty() || directional.direction.w != 0.0f;
-	if (clusterDevice && !directLights.empty()) {
-		std::vector<DX12Native::WorldClusters::Sphere> spheres;
-		spheres.reserve(directLights.size());
-		for (const auto& light : directLights)
-			spheres.push_back({ { light.position.x, light.position.y, light.position.z }, light.radius });
-		result.clusters = clusterWorker.Update(clusterDevice, scope, std::move(spheres), result.preparedCount);
-	}
-	// Do not retain an unavailable attempt: later hooks may provide light inputs.
-	if (!result.available) return {};
-	auto published = std::make_shared<const DirectInputFrame>(std::move(result));
-	directInputPublication.store(published, std::memory_order_release);
-	return published;
+            input.value=value;
+            input.linear=linear;
+            input.fade=snapshot.fade;
+            input.lod=light->lodDimmer;
+            input.valid=std::isfinite(input.lod);
+            observation->live.push_back(std::move(input));
+
+            };
+            const auto& lights=node->GetRuntimeData();
+            for(const auto& light:lights.activeShadowLights)collect(light.get());
+            for(const auto& light:lights.activeLights)collect(light.get());
+            std::erase_if(liveIdentities,[&](const auto& pair){return pair.second.seen!=frame;});
+            for(size_t i=0;i<observation->prepared->lights.size();++i){
+                const auto id=observation->prepared->lights[i].referenceID;
+                if(id&&!livePlaced.contains(id))if(const auto* ref=RE::TESForm::LookupByID<RE::TESObjectREFR>(id))
+                    observation->disabledPrepared[i]=ref->IsDisabled()||ref->IsDeleted();
+            }
+            observation->compatibility=compatibilityInputs;
+            {
+                std::scoped_lock lock(state->mutex);
+                if(state->closing.load(std::memory_order_acquire))return;
+                if(state->pending)scheduler->RecordCancellation(DX12::TaskLane::LightCollection);
+                state->pending=std::move(observation);
+            }
+            observedFrame=frame;state->TrySchedule();
+        }catch(...){logger::warn("[NativeLLF] Engine observation failed");}
+    }
+
+    std::shared_ptr<const DirectInputFrame> Producer::CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid,uint32_t scope,
+        uint64_t geometryRevision,uint32_t frame,bool opaqueReady,ID3D12Device* clusterDevice)
+    {
+        if(!loaded||!globals::features::dx12Control.WantsMaterialPreparation()||!globals::state||!scope||
+            globals::state->isMapMenuOpen||globals::features::dx12Resources.IsLoading())return {};
+        const auto pluginFrame=globals::state->frameCount;
+        ObserveFrame(grid,scope,frame,clusterDevice);
+        const auto cached=directInputPublication.load(std::memory_order_acquire);
+        if(cached&&cached->frame==frame&&cached->pluginFrame==pluginFrame&&cached->scope==scope&&cached->geometryRevision==geometryRevision&&
+            (!opaqueReady||cached->directional.direction.w!=0)){
+            directInputCacheHits.fetch_add(1,std::memory_order_relaxed);return cached;
+        }
+        auto state=inventoryState.load(std::memory_order_acquire);
+        if(!state||state->scope!=scope)return {};
+        if(selectedInventoryFrame!=frame||selectedInventoryPluginFrame!=pluginFrame){
+            selectedInventory.reset();selectedInventoryFrame=frame;selectedInventoryPluginFrame=pluginFrame;
+            // Every consumer in the render frame sees the same local publication, including a cold empty selection.
+            auto candidate=state->ready.load(std::memory_order_acquire);
+            if(candidate&&candidate->scope==scope&&candidate->cell==state->currentCell.load(std::memory_order_acquire)&&candidate->scene==state->scene&&
+                candidate->contextEpoch==state->contextEpoch.load(std::memory_order_acquire)&&
+                candidate->settings==globals::features::dx12NativeScene.GetFullNativeLightSettings())selectedInventory=std::move(candidate);
+        }
+        DirectInputFrame result;
+        result.frame=frame;result.pluginFrame=pluginFrame;result.scope=scope;result.geometryRevision=geometryRevision;
+        if(selectedInventory){
+            const auto& source=*selectedInventory;
+            result.observedFrame=source.frame;result.inventoryLease=selectedInventory;
+            result.points=source.points;result.packedPoints=source.packed;
+            result.preparedCount=source.preparedCount;result.rejectedPoints=source.rejected;result.clusters=source.clusters;
+            result.available=true;
+            preparedInputCount=uint32_t(source.prepared->lights.size());directInputCount=uint32_t(result.points.size());
+            particleInputCount=source.particleCount;compatibilityMetadataCount=source.compatibility;
+            spatialInputCount=source.inputCount;spatialOutputCount=source.groupedCount;spatialPlanApplied=true;
+            spotInputCount=uint32_t(std::ranges::count_if(result.points,[](const auto& l){return l.spot;}));
+            const uint32_t shadows=uint32_t(std::ranges::count_if(result.points,[](const auto& l){return l.castsShadow;}));
+            shadowInputCount=shadows;nonShadowInputCount=uint32_t(result.points.size())-shadows;
+        }
+        float4 sunDirection{},sunColor{};
+        if(globals::state->GetNativeDirectionalLight(frame,pluginFrame,sunDirection,sunColor)&&
+            Finite({sunDirection.x,sunDirection.y,sunDirection.z})&&Finite({sunColor.x,sunColor.y,sunColor.z})){
+            const float lengthSquared=sunDirection.x*sunDirection.x+sunDirection.y*sunDirection.y+sunDirection.z*sunDirection.z;
+            if(lengthSquared>1e-8f&&std::isfinite(lengthSquared)){
+                const float inv=1.0f/std::sqrt(lengthSquared);
+                result.directional.direction={sunDirection.x*inv,sunDirection.y*inv,sunDirection.z*inv,1};
+                using DX12Native::LightMath::ToLinear;
+                result.directional.radiance={ToLinear(sunColor.x,false),ToLinear(sunColor.y,false),ToLinear(sunColor.z,false),globals::state->HasDirectionalShadows()?0.0f:1.0f};
+                result.available=true;
+            }
+        }
+        // A valid scene can publish zero direct radiance while its first local inventory is being built.
+        result.available=true;
+        auto published=std::make_shared<const DirectInputFrame>(std::move(result));
+        directInputPublication.store(published,std::memory_order_release);
+        return published;
+    }
 }

@@ -511,6 +511,7 @@ void DX12NativeScene::PreShadowMaps()
 			backend = GraphicsBackend::Create(globals::d3d::device, globals::d3d::context, reason);
 		}
 		if (backend) {
+			globals::features::nativeLLF.ObserveFrame(grid,grid->requested.front().scope,frame,backend->d3d12Device.get());
 			NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
 			nativeWater.Update(*grid,globals::d3d::device,globals::d3d::context,frame);
 			if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
@@ -841,7 +842,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	fullNativeDirect->Dispatch(*backend, material, lights->points, lights->available,
 		lights->directional, uint32_t(viewport.x), uint32_t(viewport.y),
 		globals::features::foliageLighting.loaded && globals::features::foliageLighting.GetCommonBufferData().EnableFoliageScattering != 0,
-		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters);
+		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters, lights->packedPoints);
 }
 
 void DX12NativeScene::ResetFullNativeEnvironment()

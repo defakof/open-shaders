@@ -13,6 +13,7 @@
 #include <unordered_set>
 
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace NativeLLF
@@ -20,10 +21,11 @@ namespace NativeLLF
 	/** @brief Frame-local direct inputs, using an asynchronously computed spatial grouping. */
 	struct DirectInputFrame
 	{
-		uint32_t frame = 0, scope = 0, pluginFrame = 0;
+		uint32_t frame = 0, scope = 0, pluginFrame = 0, observedFrame = UINT32_MAX;
 		uint64_t geometryRevision = 0;
-		std::vector<DX12Native::DirectPointLight> points;
-		std::vector<DX12Native::DirectLightRecord> packedPoints;
+		std::shared_ptr<const void> inventoryLease; // Retains the immutable worker publication behind both spans.
+		std::span<const DX12Native::DirectPointLight> points;
+		std::span<const DX12Native::DirectLightRecord> packedPoints;
 		uint32_t rejectedPoints = 0, preparedCount = 0;
 		DX12Native::DirectDirectionalLight directional;
 		std::shared_ptr<const DX12Native::WorldLightClusterFrame> clusters;
@@ -43,24 +45,26 @@ namespace NativeLLF
 		json GetDiagnostics() override;
 		void OnSceneTransitionReset(bool opening) override { if (opening) { ResetParticleInput(); ResetSpatialInput(); } }
 		std::optional<ParticleInput::Observation> ObserveParticlePass(RE::BSRenderPass* pass);
+		void ObserveFrame(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint32_t frame, ID3D12Device* clusterDevice);
 		std::shared_ptr<const DirectInputFrame> CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady, ID3D12Device* clusterDevice = nullptr);
 
 	private:
-		struct SpatialWorkerState
-		{
-			std::atomic<std::shared_ptr<const SpatialPolicy::Publication>> latest;
-			std::atomic<bool> busy{false};
-			std::atomic<uint64_t> tasks{0}, publications{0}, deferred{0};
-		};
-		std::atomic<std::shared_ptr<SpatialWorkerState>> spatialWorker;
-		DX12Native::WorldLightClusterWorker clusterWorker;
+		struct Observation;
+		struct Inventory;
+		struct AsyncState;
+		struct Work;
+		std::atomic<std::shared_ptr<AsyncState>> inventoryState;
+		std::shared_ptr<const Inventory> selectedInventory;
+		uint32_t selectedInventoryFrame=UINT32_MAX, selectedInventoryPluginFrame=UINT32_MAX, observedFrame=UINT32_MAX;
+		void InvalidateInventory();
+		struct LiveIdentity { RE::NiPointer<RE::NiLight> retained; uint64_t serial=0; uint32_t seen=0; };
+		std::unordered_map<const RE::NiLight*,LiveIdentity> liveIdentities;
+		uint64_t nextLightIdentity=0;
 		struct PreparedCache
 		{
 			std::shared_ptr<const DX12::Grid> grid;
 			std::vector<DX12::PreparedLight> lights;
 			std::vector<std::optional<Policy::AuthoredLight>> authored;
-			std::unordered_map<uint32_t, std::vector<size_t>> byReference;
-			std::vector<size_t> byX;
 		};
 		std::atomic<std::shared_ptr<const PreparedCache>> preparedCache;
 		// Immutable per-frame acquisition; retries must not rewalk engine light arrays.
@@ -70,15 +74,12 @@ namespace NativeLLF
 		std::atomic<uint32_t> spatialInputCount{0}, spatialOutputCount{0};
 		std::atomic<bool> spatialPlanApplied{false};
 		void ResetSpatialInput();
-		std::shared_ptr<const SpatialPolicy::Publication> UpdateSpatialInput(SpatialPolicy::Signature signature);
 		struct MetadataEntry
 		{
 			// Retain identity until bounded retirement; a recycled address cannot alias a live entry.
 			RE::NiPointer<RE::NiLight> identity;
 			Policy::AuthoredLight authored;
 			uint32_t lastSeen = 0;
-			std::optional<DX12Native::DirectPointLight> heldEmission;
-			uint32_t heldScope = 0;
 		};
 		std::mutex metadataMutex;
 		std::unordered_map<const RE::NiLight*, MetadataEntry> metadata;

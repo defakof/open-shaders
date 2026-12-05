@@ -1231,3 +1231,31 @@ TEST_CASE("World water coarse rectangles exclude attached cells without gaps or 
             CHECK(count==((x==y && (x==-1 || x==0))?0u:1u));
         }
 }
+
+#include "Features/NativeLLF/NativeLightSpatialPolicy.h"
+
+TEST_CASE("NativeLLF parallel grouping agrees with serial discovery and isolates carried and spot sources","[dx12][nativellf]")
+{
+    using namespace NativeLLF::SpatialPolicy;
+    Signature signature;
+    signature.scope=1;signature.frame=10;signature.settings.unify=10;signature.settings.exclude=5;
+    signature.prepared={{{0,0,0},1,1,false,false}};
+    signature.runtime={{{3,0,0},2,2,false,false},{{30,0,0},3,3,false,false},
+        {{39,0,0},4,4,false,false},{{48,0,0},5,5,false,false},
+        {{31,0,0},6,6,true,false},{{32,0,0},7,7,false,true}};
+    Publication serial;serial.signature=signature;BuildGrouping(serial);
+    ParallelGrouping parallel(signature,3);
+    parallel.BuildIndex(0);parallel.BuildIndex(1);
+    parallel.FindAnchors(0,3);parallel.FindAnchors(3,signature.runtime.size());
+    for(size_t i=0;i<parallel.forests.size();++i)parallel.Discover(i);
+    parallel.Finish();
+    const auto& grouping=parallel.publication->grouping;
+    CHECK(grouping.preparedRuntime==serial.grouping.preparedRuntime);
+    CHECK(grouping.runtimeGroups==serial.grouping.runtimeGroups);
+    REQUIRE(grouping.preparedRuntime.size()==1);
+    CHECK((grouping.preparedRuntime[0]==std::vector<size_t>{0}));
+    REQUIRE(grouping.runtimeGroups.size()==3);
+    CHECK((grouping.runtimeGroups[0]==std::vector<size_t>{1,2,3}));
+    CHECK((grouping.runtimeGroups[1]==std::vector<size_t>{4}));
+    CHECK((grouping.runtimeGroups[2]==std::vector<size_t>{5}));
+}

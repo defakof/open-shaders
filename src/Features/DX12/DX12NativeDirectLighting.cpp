@@ -160,7 +160,7 @@ namespace DX12Native
 		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 		std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 		uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled, std::shared_ptr<const CharacterCasterFrame> characters, uint32_t quality,
-		std::shared_ptr<const WorldLightClusterFrame> clusters)
+		std::shared_ptr<const WorldLightClusterFrame> clusters,std::span<const DirectLightRecord> prepacked)
 	{
 		CS_GPU_PASS("NativeLighting::Direct");
 		if (!material || (current && current->material == material)) return;
@@ -252,7 +252,9 @@ namespace DX12Native
 				if (records.size() / kLightRecordVectors >= DX12::kMaxPreparedLights) { ++rejectedCount; continue; }
 				if (!ValidDirectLight(light)) { ++rejectedCount; continue; }
 				shadowCount += light.castsShadow ? 1u : 0u;
-				AppendDirectLightRecords(records, light);
+				if(prepacked.size()!=lights.size()*kLightRecordVectors)AppendDirectLightRecords(records, light);
+				else {const auto offset=size_t(&light-lights.data())*kLightRecordVectors;
+					records.insert(records.end(),prepacked.begin()+offset,prepacked.begin()+offset+kLightRecordVectors);}
 			}
 			const uint32_t lightCount = uint32_t(records.size() / kLightRecordVectors);
 			// Clusters index exactly the admitted record order. If validation

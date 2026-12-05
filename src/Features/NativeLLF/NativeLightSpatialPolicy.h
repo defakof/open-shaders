@@ -1,17 +1,26 @@
 #pragma once
 
 #include "Features/DX12/NativeLightPublication.h"
+#include <memory>
 
 namespace NativeLLF::SpatialPolicy
 {
-	struct Position { float x = 0, y = 0, z = 0; bool operator==(const Position&) const = default; };
+	struct Position
+	{
+		float x = 0, y = 0, z = 0;
+		bool operator==(const Position&) const = default;
+	};
+
+	// Spatial grouping knows only position, identity and whether an emitter is directional or carried. No LLF/SCM metadata can veto point-light grouping.
 	struct Source
 	{
 		Position position;
 		uint32_t referenceID = 0;
 		uint64_t runtimeIdentity = 0;
+		bool spot = false, carried = false;
 		bool operator==(const Source&) const = default;
 	};
+
 	struct Signature
 	{
 		uint32_t scope = 0, frame = 0;
@@ -19,97 +28,233 @@ namespace NativeLLF::SpatialPolicy
 		DX12Native::NativeLightSettings settings;
 		std::vector<Source> prepared, runtime;
 	};
+
 	inline bool SameSignature(const Signature& a, const Signature& b)
 	{
 		return a.scope == b.scope && a.revision == b.revision && a.settings == b.settings &&
-			a.prepared == b.prepared && a.runtime == b.runtime;
+		       a.prepared == b.prepared && a.runtime == b.runtime;
 	}
+
 	inline bool SameMembership(const Signature& a, const Signature& b)
 	{
 		const auto sameSource = [](const Source& x, const Source& y) {
-			return x.referenceID == y.referenceID && x.runtimeIdentity == y.runtimeIdentity;
+			return x.referenceID == y.referenceID && x.runtimeIdentity == y.runtimeIdentity &&
+			       x.spot == y.spot && x.carried == y.carried &&
+			       // Anonymous particle records have no persistent emitter identity.
+			       (x.runtimeIdentity || x.position == y.position);
 		};
 		return a.scope == b.scope && a.revision == b.revision && a.settings == b.settings &&
-			a.prepared == b.prepared && std::ranges::equal(a.runtime, b.runtime, sameSource);
+		       a.prepared == b.prepared && std::ranges::equal(a.runtime, b.runtime, sameSource);
 	}
 
-	// Match the RT Shadows observation cadence, while keeping source membership
-	// exact and always applying fresh lighting values. A changing geometry or
-	// settings generation may never consume an older spatial grouping.
 	inline bool CanReuseGrouping(const Signature& ready, const Signature& current, uint32_t interval)
 	{
 		return SameSignature(ready, current) ||
-			(SameMembership(ready, current) && !DX12Native::NativeLightObservationDue(current.frame, ready.frame, interval));
+		       (SameMembership(ready, current) && !DX12Native::NativeLightObservationDue(current.frame, ready.frame, interval));
 	}
+
 	struct Publication
 	{
 		Signature signature;
 		DX12Native::FullShadowGrouping grouping;
 	};
+
+	inline bool Compatible(const Source& a, const Source& b)
+	{
+		return !a.spot && !b.spot && !a.carried && !b.carried;
+	}
+
+	// Staged parallel discovery, followed by deterministic union. Each shard owns its forest; memory is O(shards * emitters), not O(neighbor pairs).
+	struct ParallelGrouping
+	{
+		using Index = DX12Native::FullShadowDetail::SpatialIndex<Source>;
+		std::shared_ptr<Publication> publication;
+		Index preparedIndex, runtimeIndex;
+		std::vector<size_t> nearest;
+		std::vector<std::vector<size_t>> forests;
+
+		ParallelGrouping(Signature signature, size_t shards) :
+			publication(std::make_shared<Publication>()),
+			preparedIndex(signature.settings.exclude), runtimeIndex(signature.settings.unify),
+			nearest(signature.runtime.size(), SIZE_MAX),
+			forests(std::max<size_t>(1, shards))
+		{
+			publication->signature = std::move(signature);
+		}
+
+		void BuildIndex(size_t which)
+		{
+			using namespace DX12Native::FullShadowDetail;
+			const auto& s = publication->signature;
+			const auto& sources = which == 0 ? s.prepared : s.runtime;
+			auto& index = which == 0 ? preparedIndex : runtimeIndex;
+			if (!(which == 0 ? s.settings.exclude : s.settings.unify))
+				return;
+			for (size_t i = 0; i < sources.size(); ++i)
+				if (!sources[i].spot && FinitePosition(sources[i]))
+					index.Add(sources[i], i);
+		}
+
+		void FindAnchors(size_t first, size_t end)
+		{
+			using namespace DX12Native::FullShadowDetail;
+			const auto& s = publication->signature;
+			if (!s.settings.exclude)
+				return;
+			for (size_t i = first; i < end; ++i) {
+				const auto& light = s.runtime[i];
+				if (light.spot || !FinitePosition(light))
+					continue;
+				double distance = double(s.settings.exclude) * s.settings.exclude;
+				size_t best = s.prepared.size();
+				preparedIndex.Visit(light, [&](size_t j) {
+					if (Compatible(light, s.prepared[j])) {
+						const double d = DistanceSquared(light.position, s.prepared[j].position);
+						if (d < distance || (d == distance && j < best)) {
+							distance = d;
+							best = j;
+						}
+					}
+					return false;
+				});
+				if (best != s.prepared.size())
+					nearest[i] = best;
+			}
+		}
+
+		static size_t Root(std::vector<size_t>& parent, size_t i)
+		{
+			while (parent[i] != i) {
+				parent[i] = parent[parent[i]];
+				i = parent[i];
+			}
+			return i;
+		}
+
+		static void Join(std::vector<size_t>& parent, size_t a, size_t b)
+		{
+			a = Root(parent, a);
+			b = Root(parent, b);
+			if (a != b)
+				parent[std::max(a, b)] = std::min(a, b);
+		}
+
+		void Discover(size_t shard)
+		{
+			using namespace DX12Native::FullShadowDetail;
+			const auto& s = publication->signature;
+			if (!s.settings.unify)
+				return;
+			auto& parent = forests[shard];
+			const size_t count = s.runtime.size();
+			parent.resize(count);
+			for (size_t i = 0; i < count; ++i)
+				parent[i] = i;
+			const size_t first = count * shard / forests.size();
+			const size_t end = count * (shard + 1) / forests.size();
+			for (size_t i = first; i < end; ++i) {
+				const auto& light = s.runtime[i];
+				if (nearest[i] != SIZE_MAX || light.spot || light.carried || !FinitePosition(light))
+					continue;
+				runtimeIndex.Visit(light, [&](size_t j) {
+					if (j > i && nearest[j] == SIZE_MAX && Compatible(light, s.runtime[j]) &&
+						Within(light.position, s.runtime[j].position, s.settings.unify))
+						Join(parent, i, j);
+					return false;
+				});
+			}
+		}
+
+		void Finish()
+		{
+			const auto& s = publication->signature;
+			auto& result = publication->grouping;
+			result.preparedRuntime.assign(s.prepared.size(), {});
+			result.runtimeGroups.clear();
+			std::vector<size_t> parent(s.runtime.size()), group(s.runtime.size(), SIZE_MAX);
+			for (size_t i = 0; i < parent.size(); ++i)
+				parent[i] = i;
+			for (const auto& forest : forests)
+				for (size_t i = 0; i < forest.size(); ++i)
+					if (forest[i] != i)
+						Join(parent, i, forest[i]);
+			// Lowest original ordinal is the anchor; both group and member ordering match the previous serial breadth-first construction.
+			for (size_t i = 0; i < parent.size(); ++i) {
+				if (nearest[i] != SIZE_MAX) {
+					result.preparedRuntime[nearest[i]].push_back(i);
+					continue;
+				}
+				const auto root = Root(parent, i);
+				if (group[root] == SIZE_MAX) {
+					group[root] = result.runtimeGroups.size();
+					result.runtimeGroups.emplace_back();
+				}
+				result.runtimeGroups[group[root]].push_back(i);
+			}
+		}
+	};
+
+	// Prepared anchors win; retain excluded ordinals for peak emission and anchor runtime groups spatially.
 	inline void BuildGrouping(Publication& publication)
 	{
-		// The shared baseline algorithm needs an emission record; only its
-		// membership result is retained. Radiance is evaluated on the render frame.
-		struct Record : Source
-		{
-			Position color{};
-			float radius = 0, emitterRadius = 0, fade = 1;
-			uint32_t unifiedCount = 1;
-		};
-		const auto convert = [](const auto& sources) {
-			std::vector<Record> result;
-			result.reserve(sources.size());
-			for (const auto& source : sources) { Record record; static_cast<Source&>(record) = source; result.push_back(record); }
-			return result;
-		};
+		using namespace DX12Native::FullShadowDetail;
 		const auto& s = publication.signature;
-		const auto prepared = convert(s.prepared), runtime = convert(s.runtime);
-		(void)DX12Native::ConsolidateFullShadowLights<Record>(prepared, runtime, s.settings.unify, s.settings.exclude,
-			s.settings.additive, &publication.grouping);
-	}
-	// Ordinary linear point lights only. Special attenuation models, spots and
-	// particles bypass this policy and remain frame-local.
-	template <class Light>
-	std::vector<Light> ApplyGrouping(const DX12Native::FullShadowGrouping& grouping,
-		std::span<const Light> prepared, std::span<const Light> runtime)
-	{
-		using DX12Native::FullShadowDetail::PeakEmission;
-		const auto apply = [](auto& light, const PeakEmission& peak) {
-			light.radiance = { float(peak.rgb[0]), float(peak.rgb[1]), float(peak.rgb[2]) };
-		};
-		std::vector<Light> result(prepared.begin(), prepared.end());
-		result.reserve(prepared.size() + grouping.runtimeGroups.size());
-		for (size_t i = 0; i < grouping.preparedRuntime.size(); ++i) {
-			const auto& group = grouping.preparedRuntime[i];
-			if (group.empty()) continue;
-			auto& anchor = result[i];
-			PeakEmission peak;
-			peak.Consider(anchor.radiance, 1.0f);
-			for (auto index : group)
-				peak.Consider(runtime[index].radiance, 1.0f, index);
-			apply(anchor, peak);
-		}
-		for (const auto& group : grouping.runtimeGroups) {
-			if (group.empty()) continue;
-			auto merged = runtime[group.front()];
-			if (group.size() > 1) {
-				PeakEmission peak;
-				double weightSum = 0, x = 0, y = 0, z = 0, px = 0, py = 0, pz = 0;
-				for (auto index : group) {
-					const auto& light = runtime[index];
-					const double weight = peak.Consider(light.radiance, 1.0f, index);
-					weightSum += weight;
-					x += weight * light.position.x; y += weight * light.position.y; z += weight * light.position.z;
-					px += light.position.x; py += light.position.y; pz += light.position.z;
-					merged.radius = std::max(merged.radius, light.radius);
-					merged.sourceRadius = std::max(merged.sourceRadius, light.sourceRadius);
-				}
-				const double n = double(group.size());
-				apply(merged, peak);
-				merged.position = { float(weightSum > 0 ? x / weightSum : px / n), float(weightSum > 0 ? y / weightSum : py / n), float(weightSum > 0 ? z / weightSum : pz / n) };
+		auto& result = publication.grouping;
+		result.preparedRuntime.assign(s.prepared.size(), {});
+		result.runtimeGroups.clear();
+		SpatialIndex<Source> preparedIndex(s.settings.exclude);
+		SpatialIndex<Source> runtimeIndex(s.settings.unify);
+		if (s.settings.exclude)
+			for (size_t i = 0; i < s.prepared.size(); ++i)
+				if (!s.prepared[i].spot && FinitePosition(s.prepared[i]))
+					preparedIndex.Add(s.prepared[i], i);
+
+		std::vector<bool> consumed(s.runtime.size(), false);
+		for (size_t i = 0; i < s.runtime.size(); ++i) {
+			const auto& light = s.runtime[i];
+			if (light.spot || !FinitePosition(light))
+				continue;
+			size_t nearest = s.prepared.size();
+			double nearestDistance = double(s.settings.exclude) * s.settings.exclude;
+			if (s.settings.exclude)
+				preparedIndex.Visit(light, [&](size_t j) {
+					if (!Compatible(light, s.prepared[j]))
+						return false;
+					const double distance = DistanceSquared(light.position, s.prepared[j].position);
+					if (distance < nearestDistance || (distance == nearestDistance && j < nearest)) {
+						nearest = j;
+						nearestDistance = distance;
+					}
+					return false;
+				});
+			if (nearest != s.prepared.size()) {
+				result.preparedRuntime[nearest].push_back(i);
+				consumed[i] = true;
+			} else if (s.settings.unify) {
+				runtimeIndex.Add(light, i);
 			}
-			result.push_back(merged);
 		}
-		return result;
+
+		for (size_t i = 0; i < s.runtime.size(); ++i) {
+			if (consumed[i])
+				continue;
+			consumed[i] = true;
+			auto& group = result.runtimeGroups.emplace_back();
+			group.push_back(i);
+			const auto& anchor = s.runtime[i];
+			if (s.settings.unify && !anchor.spot && FinitePosition(anchor))
+				for (size_t member = 0; member < group.size(); ++member) {
+					const auto& neighbor = s.runtime[group[member]];
+					runtimeIndex.Visit(neighbor, [&](size_t j) {
+						if (!consumed[j] && Compatible(neighbor, s.runtime[j]) &&
+							Within(neighbor.position, s.runtime[j].position, s.settings.unify)) {
+							consumed[j] = true;
+							group.push_back(j);
+						}
+						return false;
+					});
+				}
+			std::ranges::sort(group);
+		}
 	}
 }
