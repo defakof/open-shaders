@@ -3,8 +3,6 @@
 #include "Common/ColorSpaces.hlsli"
 #include "NativeWaterMaterial.hlsli"
 #include "NativeWaterRay.hlsli"
-Texture2D<float> Raw : register(t0);
-Texture2D<float> Coverage : register(t1);
 TextureCube<float4> Sky : register(t2);
 Texture2D<float> OpaqueDepth : register(t3);
 Texture2D<float4> OpaqueColor : register(t4);
@@ -17,13 +15,10 @@ RaytracingAccelerationStructure Scene : register(t5);
 #include "NativeMaterialAlpha.hlsli"
 RaytracingAccelerationStructure CharacterScene : register(t521);
 RaytracingAccelerationStructure WaterScene : register(t0,space3);
-Texture2D<float> PreviousRaw : register(t525);
-Texture2D<float> PreviousMask : register(t526);
-Texture2D<float4> PreviousResult : register(t527);
 ByteAddressBuffer SecondaryLights : register(t528);
 RWTexture2D<float4> Result : register(u0);
-RWTexture2D<float4> Sparse : register(u1);
-RWTexture2D<float4> Refracted : register(u2);
+RWTexture2D<float4> Refracted : register(u1);
+RWTexture2D<float> HitDistance : register(u2);
 cbuffer Constants : register(b0)
 {
     row_major float4x4 Projection;
@@ -42,11 +37,9 @@ cbuffer Constants : register(b0)
     uint HasOpaqueColor;
     uint WaterSceneFlags;
     float EmitterRadius;
-    uint HasHistory;
     uint StaticEnabled;
-    uint HistoryChanged;
-    row_major float4x4 PreviousViewProjection;
-    float4 PreviousPositionAdjust;
+    uint TraceReflections;
+    uint Padding;
     float4 SecondarySunDirection,SecondarySunRadiance;
     uint SecondaryLightCount,SecondaryFoliage;
     uint SecondaryMaterialControls,SecondaryProjectionRows;
@@ -86,17 +79,7 @@ bool Receiver(uint2 pixel,out float3 world,out float3 direction)
             }
         }
     }
-    if((WaterSceneFlags&2u)==0u||!(Coverage.Load(int3(p,0))>0))return false;
-    float depth=Raw.Load(int3(p,0));
-    if(!isfinite(depth)||depth<=0||depth>=1)return false;
-    float4 position=mul(InverseProjection,float4(uv*float2(2,-2)+float2(-1,1),depth,1));
-    if(!all(isfinite(position))||abs(position.w)<1e-8)return false;
-    float3 v=position.xyz/position.w;
-    float4 absolute=mul(InverseView,float4(v,1));
-    if(!all(isfinite(absolute))||abs(absolute.w)<1e-8)return false;
-    world=absolute.xyz/absolute.w+PositionAdjust.xyz;
-    direction=normalize(mul((float3x3)InverseView,v));
-    return all(isfinite(world))&&all(isfinite(direction));
+    return false;
 }
 float3 EncodeRadiance(float3 c)
 {
@@ -215,69 +198,17 @@ float4 TraceTransmission(uint2 receiver,float3 world,float3 incident)
     const float3 color=NativeWaterTransmission(bottom,opticalPath);
     return all(isfinite(color))?float4(clamp(EncodeRadiance(color),0,65504),1):0;
 }
-float4 Accumulate(float4 current,float3 world,float3 lo,float3 hi)
-{
-    // The water receiver can be stationary while the reflected actor moves.
-    // Preserve the dynamic-hit tag internally; never reuse that history.
-    if(HasHistory==0u||(current.a!=1.0&&current.a!=3.0))return current;
-    float4 clip=mul(PreviousViewProjection,float4(world-PreviousPositionAdjust.xyz,1));
-    if(!all(isfinite(clip))||abs(clip.w)<1e-5)return current;
-    float2 uv=clip.xy/clip.w*float2(0.5,-0.5)+0.5;
-    float depth=clip.z/clip.w;
-    if(any(uv<0)||any(uv>=1)||depth<=0||depth>=1)return current;
-    uint2 p=Pixel(uv);
-    if(PreviousMask.Load(int3(p,0))<=0.0)return current;
-    float oldDepth=PreviousRaw.Load(int3(p,0));
-    if(!isfinite(oldDepth)||abs(oldDepth-depth)>0.0005)return current;
-    float4 prior=PreviousResult.Load(int3(min(uint2(uv*float2(OutputSize)),OutputSize-1u),0));
-    if(!all(isfinite(prior))||prior.a!=current.a)return current;
-    // Changed source publications require current local radiance agreement.
-    float3 bound=max(abs(current.rgb)*0.25,0.002);
-    if((HistoryChanged!=0u||!ShadowClampHistory(Quality))&&any(abs(prior.rgb-current.rgb)>bound))return current;
-    if(ShadowClampHistory(Quality))prior.rgb=clamp(prior.rgb,lo,hi);
-    return lerp(prior,current,1.0/float(ShadowTemporalFrames(Quality)));
-}
 [numthreads(8,8,1)]
 void main(uint3 id:SV_DispatchThreadID)
 {
-    if(Phase==0u){
-        uint2 p=NativeSamplePixel(id.xy,OutputSize,Quality,Frame);
-        if(any(p>=OutputSize))return;
-        float3 world,direction;
-        Sparse[p]=Receiver(p,world,direction)?Trace(p,world,direction):float4(0,0,0,0);
-        return;
-    }
     if(any(id.xy>=OutputSize))return;
     uint2 p=id.xy;
     Result[p]=0;
     Refracted[p]=0;
+    HitDistance[p]=0;
     float3 world,direction;
     if(!Receiver(p,world,direction))return;
+    HitDistance[p]=length(world-PositionAdjust.xyz);
+    if(TraceReflections!=0u)Result[p]=Trace(p,world,direction);
     Refracted[p]=TraceTransmission(p,world,direction);
-    if (!NativeSpatialEnabled(Quality)) {
-        float4 current=Sparse[p];
-        Result[p]=NativeTemporalEnabled(Quality)?Accumulate(current,world,current.rgb,current.rgb):current;
-        return;
-    }
-    bool direct=NativeIsSampled(p,OutputSize,Quality,Frame)&&!ShadowFilterDirectSamples(Quality);
-    int radius=int(ShadowReconstructionRadius(Quality));
-    float4 sum=0;float total=0;float sourceTag=0.0;bool mixedSources=false;
-    float3 lo=65504.0,hi=0.0;
-    [loop]for(int y=-radius;y<=radius;++y)[loop]for(int x=-radius;x<=radius;++x){
-        int2 q=int2(p)+int2(x,y);
-        if(any(q<0)||any(q>=int2(OutputSize))||!NativeIsSampled(uint2(q),OutputSize,Quality,Frame))continue;
-        float3 other,otherDirection;
-        if(!Receiver(uint2(q),other,otherDirection)||abs(other.z-world.z)>max(1.0,length(world-PositionAdjust.xyz)*0.001))continue;
-        float w=1.0/(1.0+float(x*x+y*y));
-        float4 sample=Sparse[q];
-        if(!all(isfinite(sample))||sample.a<=0.0)continue;
-        if(sourceTag==0.0)sourceTag=sample.a;
-        else if(sourceTag!=sample.a)mixedSources=true;
-        sum+=float4(sample.rgb,1.0)*w;total+=w;lo=min(lo,sample.rgb);hi=max(hi,sample.rgb);
-    }
-    float4 current=direct?Sparse[p]:(total>0?sum/total:Fallback(reflect(direction,float3(0,0,1))));
-    // Mixed and dynamic sources are displayable but never temporal evidence.
-    if(!direct&&total>0.0)current.a=mixedSources?4.0:sourceTag;
-    if(total<=0){lo=current.rgb;hi=current.rgb;}
-    Result[p]=Accumulate(current,world,lo,hi);
 }

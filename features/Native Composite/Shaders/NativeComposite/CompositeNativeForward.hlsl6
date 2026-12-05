@@ -11,6 +11,7 @@ TextureCube<float4> WaterEnvironment : register(t6);
 RaytracingAccelerationStructure WaterScene : register(t7);
 ByteAddressBuffer WaterLights : register(t8);
 Texture2D<float4> WaterRefracted : register(t9);
+Texture2D<float> WaterHitDistance : register(t10);
 SamplerState WaterSampler : register(s0);
 RWTexture2D<float4> Scene : register(u0);
 
@@ -67,7 +68,10 @@ bool WorldWaterReceiver(uint2 pixel,float opaqueDepth,out float3 receiver)
     RayDesc ray;
     if(!NativeWaterCameraRay(PositionAdjust.xyz,samplePosition,nearPosition,farPosition,hasFar,opaquePosition,hasOpaque,ray))return false;
     float distance;
-    if(!TraceNativeWater(WaterScene,ray,distance))return false;
+    if((WaterSceneFlags&4u)!=0u){
+        distance=WaterHitDistance.Load(int3(pixel,0));
+        if(!isfinite(distance)||distance<ray.TMin||distance>ray.TMax)return false;
+    }else if(!TraceNativeWater(WaterScene,ray,distance))return false;
     receiver=ray.Direction*distance;
     return all(isfinite(receiver));
 }

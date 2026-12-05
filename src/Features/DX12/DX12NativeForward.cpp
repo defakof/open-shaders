@@ -100,7 +100,7 @@ namespace DX12Native
             throw std::runtime_error("Native forward HDR UAV format unsupported");
         CD3DX12_DESCRIPTOR_RANGE ranges[3];
         ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0);
-        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 9);
+        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 9);
         ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
         CD3DX12_ROOT_PARAMETER params[3];
         params[0].InitAsDescriptorTable(3, ranges);
@@ -561,7 +561,7 @@ namespace DX12Native
             const D3D12_RANGE written{0,16};
             slot.emptyWaterLights->Unmap(0,&written);
         }
-        constexpr UINT descriptorsPerPass = 10;
+        constexpr UINT descriptorsPerPass = 11;
         const size_t passes = slot.usedGroups + 3;
         if (passes > UINT_MAX / descriptorsPerPass)
             throw std::runtime_error("Native forward descriptor count overflow");
@@ -591,7 +591,7 @@ namespace DX12Native
         cmd->ResourceBarrier(1, &outputBarrier);
         cmd->SetComputeRootShaderResourceView(2,slot.waterLights?slot.waterLights->lights->GetGPUVirtualAddress():slot.emptyWaterLights->GetGPUVirtualAddress());
         auto dispatch = [&](uint32_t mode, bool linear, const std::array<ID3D12Resource*, 7>& inputs) {
-            std::array<D3D12_RESOURCE_BARRIER, 8> barriers{};
+            std::array<D3D12_RESOURCE_BARRIER, 9> barriers{};
             UINT num = 0;
             for (UINT i = 0; i < inputs.size(); ++i) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -617,10 +617,14 @@ namespace DX12Native
             refractedView.Texture2D.MipLevels=1;
             device->CreateShaderResourceView(refracted,&refractedView,{cpu.ptr+8ull*step});
             if(refracted)barriers[num++]=CD3DX12_RESOURCE_BARRIER::Transition(refracted,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            auto* distance=mode==3u && slot.waterReflection?slot.waterReflection->distance.get():nullptr;
+            auto distanceView=refractedView;distanceView.Format=DXGI_FORMAT_R32_FLOAT;
+            device->CreateShaderResourceView(distance,&distanceView,{cpu.ptr+9ull*step});
+            if(distance)barriers[num++]=CD3DX12_RESOURCE_BARRIER::Transition(distance,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
             uav.Format = kFormat;
             uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            device->CreateUnorderedAccessView(slot.output.get(), nullptr, &uav, { cpu.ptr + 9ull * step });
+            device->CreateUnorderedAccessView(slot.output.get(), nullptr, &uav, { cpu.ptr + 10ull * step });
             if (num) cmd->ResourceBarrier(num, barriers.data());
             struct Constants{
                 uint32_t base[8],water[4];
@@ -633,7 +637,7 @@ namespace DX12Native
                 {slot.waterLights?slot.waterLights->lightCount:0u,
                     slot.waterReflection?uint32_t(slot.waterReflection->encoding)+1u:0u,
                     slot.waterCube?uint32_t(slot.waterEnvironment->stamp.encoding)+1u:0u,
-                    slot.waterScene?(1u|(slot.waterScene->inputs->residency->wholeCell?2u:0u)):0u},
+                    slot.waterScene?(1u|(slot.waterScene->inputs->residency->wholeCell?2u:0u)|(slot.waterReflection&&slot.waterReflection->distance?4u:0u)):0u},
                 slot.raster->camera.CameraViewProjInverse,slot.raster->camera.CameraPosAdjust,
                 slot.waterLights?slot.waterLights->directional.direction:float4{},
                 slot.waterLights?slot.waterLights->directional.radiance:float4{}};
