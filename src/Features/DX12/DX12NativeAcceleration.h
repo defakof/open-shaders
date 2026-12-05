@@ -95,7 +95,7 @@ namespace DX12Native
 			winrt::com_ptr<ID3D12Resource> scratch;
 			std::vector<NativeMaterialEvaluation::Upload> materialUploads;
 			winrt::com_ptr<ID3D12Resource> shadingUpload;
-			std::shared_ptr<BottomLevel> bottom;
+			std::vector<std::shared_ptr<BottomLevel>> bottomLevels;
 			std::shared_ptr<TopLevel> top;
 			uint64_t fence = 0, generation = 0;
 		};
@@ -104,7 +104,7 @@ namespace DX12Native
 		void Begin(Build& a_build);
 		void Submit(Build& a_build);
 		void Retire();
-		bool BuildBottom(Build& a_build, const std::shared_ptr<const DX12::Shape>& a_shape);
+		bool BuildBottoms(Build& a_build, const std::vector<std::shared_ptr<const DX12::Shape>>& a_shapes);
 		bool BuildTop(Build& a_build);
 		bool BuildMaterialUpdate(Build& a_build);
 		void PrepareShadingGeometry(Build& a_build, TopLevel& top);

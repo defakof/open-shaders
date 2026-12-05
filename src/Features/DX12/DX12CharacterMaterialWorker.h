@@ -9,7 +9,7 @@
 #include "GraphicsBackend.h"
 #include "Utils/TracyZones.h"
 #include "Globals.h"
-#include "ShaderCache.h"
+#include "DX12TaskScheduler.h"
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSTextureSet.h"
 
@@ -262,10 +262,10 @@ namespace DX12Native
             }
             const bool retry = state->retryFrame && int32_t(frame - state->retryFrame) >= 0;
             const bool uploadPending = state->last && state->last->generation == state->generation && !state->last->Ready();
-            if (!state->scheduled && !uploadPending && (state->attempted != state->generation || retry) && globals::shaderCache) {
-                if (const auto gate = globals::shaderCache->GetRuntimeTaskGate()) {
+            if (!state->scheduled && !uploadPending && (state->attempted != state->generation || retry)) {
+                if (const auto gate = DX12::GetTaskScheduler()) {
                     state->scheduled = true;
-                    if (!gate->TrySubmit(Util::RuntimePreparationLane::Material, [retained = state, frame] { Run(retained, frame); }))
+                    if (!gate->TrySubmit(DX12::TaskLane::ScenePrepare, [retained = state, frame] { Run(retained, frame); }))
                         state->scheduled = false;
                 }
             }

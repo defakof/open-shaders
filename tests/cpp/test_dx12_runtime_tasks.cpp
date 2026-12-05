@@ -9,6 +9,7 @@
 #include "Features/DX12/TilePreparationPolicy.h"
 #include "Utils/RuntimeTaskGate.h"
 #include "Features/DX12/CharacterPreparationPolicy.h"
+#include "Features/DX12/AccelerationBatchPolicy.h"
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -983,4 +984,18 @@ TEST_CASE("Actor refits require stable geometry and periodically rebuild", "[dx1
     CHECK_FALSE(ActorRefitAllowed(kMaxActorRefits, true, true));
     CHECK_FALSE(ActorRefitAllowed(0, false, true));
     CHECK_FALSE(ActorRefitAllowed(0, true, false));
+}
+
+TEST_CASE("Static BLAS batch uses aligned disjoint upload and scratch slices", "[dx12][acceleration]")
+{
+    using namespace DX12Native;
+    BottomBatch batch;
+    const auto allocation = [](uint64_t bytes, bool) { return bytes; };
+    CHECK(batch.Add({ 100, 300, 512 }, 256, 4096, allocation));
+    CHECK(batch.Add({ 100, 300, 512 }, 256, 4096, allocation));
+    REQUIRE(batch.slices.size() == 2);
+    CHECK(batch.slices[1].source == 256);
+    CHECK(batch.slices[1].scratch == 512);
+    CHECK_FALSE(batch.Add({ 4096, 4096, 4096 }, 256, 4096, allocation));
+    CHECK(batch.overBudget);
 }

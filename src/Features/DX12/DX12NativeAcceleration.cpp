@@ -1,4 +1,5 @@
 #include "DX12NativeAcceleration.h"
+#include "AccelerationBatchPolicy.h"
 #include "DX12GpuRetirement.h"
 #include "Utils/TracyZones.h"
 #include "VideoMemoryBudget.h"
@@ -141,58 +142,100 @@ namespace DX12Native
 		nextFence = signalValue;
 	}
 
-	bool AccelerationScene::BuildBottom(Build& a_build, const std::shared_ptr<const DX12::Shape>& a_shape)
+	bool AccelerationScene::BuildBottoms(Build& a_build, const std::vector<std::shared_ptr<const DX12::Shape>>& a_shapes)
 	{
 		ZoneScopedN("DX12::Acceleration::BuildBLAS");
-		if (!a_shape || !a_shape->identity || a_shape->positions.empty() ||
-			a_shape->indices.empty() || a_shape->indices.size() % 3u ||
-			a_shape->positions.size() > UINT32_MAX || a_shape->indices.size() > UINT32_MAX)
+		const auto allocation = [&](uint64_t a_bytes, bool a_unorderedAccess) {
+			const auto desc = CD3DX12_RESOURCE_DESC::Buffer(a_bytes, a_unorderedAccess ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+			const uint64_t bytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+			if (!bytes || bytes == UINT64_MAX)
+				throw std::runtime_error("Invalid native acceleration allocation");
+			return bytes;
+		};
+		struct Planned
+		{
+			std::shared_ptr<const DX12::Shape> shape;
+			D3D12_RAYTRACING_GEOMETRY_DESC triangle{};
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+			D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+			uint64_t vertexBytes = 0;
+		};
+		std::vector<Planned> planned;
+		planned.reserve(a_shapes.size());
+		BottomBatch batch;
+		const uint64_t transientLimit = kBottomBatchTransientBytes;
+		const uint64_t allowance = videoBudget.Query(device.get(), 0).effectiveBytes;
+		for (const auto& shape : a_shapes) {
+			if (!shape || !shape->identity || shape->positions.empty() ||
+				shape->indices.empty() || shape->indices.size() % 3u ||
+				shape->positions.size() > UINT32_MAX || shape->indices.size() > UINT32_MAX)
+				break;
+			auto& next = planned.emplace_back();
+			next.shape = shape;
+			next.vertexBytes = uint64_t(shape->positions.size()) * sizeof(float3);
+			next.triangle.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+			next.triangle.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+			next.triangle.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+			next.triangle.Triangles.VertexCount = UINT(shape->positions.size());
+			next.triangle.Triangles.VertexBuffer.StrideInBytes = sizeof(float3);
+			next.triangle.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+			next.triangle.Triangles.IndexCount = UINT(shape->indices.size());
+			next.inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+			next.inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+			next.inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+			next.inputs.NumDescs = 1;
+			next.inputs.pGeometryDescs = &next.triangle;
+			device->GetRaytracingAccelerationStructurePrebuildInfo(&next.inputs, &next.info);
+			if (!next.info.ResultDataMaxSizeInBytes || !next.info.ScratchDataSizeInBytes ||
+				!batch.Add({ next.vertexBytes + uint64_t(shape->indices.size()) * sizeof(uint32_t), next.info.ScratchDataSizeInBytes,
+							   allocation(next.info.ResultDataMaxSizeInBytes, true) },
+					D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT, allowance, allocation, transientLimit)) {
+				planned.pop_back();
+				break;
+			}
+		}
+		if (batch.slices.empty()) {
+			if (batch.overBudget)
+				throw AllocationDeferred{};
 			return false;
-		const uint64_t vertexBytes = uint64_t(a_shape->positions.size()) * sizeof(float3);
-		const uint64_t indexBytes = uint64_t(a_shape->indices.size()) * sizeof(uint32_t);
-		a_build.sourceUpload = Buffer(vertexBytes + indexBytes, D3D12_HEAP_TYPE_UPLOAD,
+		}
+
+		a_build.sourceUpload = Buffer(batch.sourceBytes, D3D12_HEAP_TYPE_UPLOAD,
 			D3D12_RESOURCE_STATE_GENERIC_READ, L"DX12NativeScene::RigidGeometryUpload");
 		void* mapped = nullptr;
 		const D3D12_RANGE noRead{ 0, 0 };
 		DX::ThrowIfFailed(a_build.sourceUpload->Map(0, &noRead, &mapped));
-		std::memcpy(mapped, a_shape->positions.data(), size_t(vertexBytes));
-		std::memcpy(static_cast<uint8_t*>(mapped) + vertexBytes, a_shape->indices.data(), size_t(indexBytes));
+		const D3D12_GPU_VIRTUAL_ADDRESS sourceAddress = a_build.sourceUpload->GetGPUVirtualAddress();
+		for (size_t i = 0; i < planned.size(); ++i) {
+			auto& entry = planned[i];
+			const uint64_t source = batch.slices[i].source;
+			auto* destination = static_cast<uint8_t*>(mapped) + source;
+			std::memcpy(destination, entry.shape->positions.data(), size_t(entry.vertexBytes));
+			std::memcpy(destination + entry.vertexBytes, entry.shape->indices.data(), entry.shape->indices.size() * sizeof(uint32_t));
+			entry.triangle.Triangles.VertexBuffer.StartAddress = sourceAddress + source;
+			entry.triangle.Triangles.IndexBuffer = sourceAddress + source + entry.vertexBytes;
+		}
 		a_build.sourceUpload->Unmap(0, nullptr);
 
-		D3D12_RAYTRACING_GEOMETRY_DESC triangle{};
-		triangle.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-		triangle.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
-		triangle.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-		triangle.Triangles.VertexCount = UINT(a_shape->positions.size());
-		triangle.Triangles.VertexBuffer = { a_build.sourceUpload->GetGPUVirtualAddress(), sizeof(float3) };
-		triangle.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
-		triangle.Triangles.IndexCount = UINT(a_shape->indices.size());
-		triangle.Triangles.IndexBuffer = a_build.sourceUpload->GetGPUVirtualAddress() + vertexBytes;
-
-		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
-		inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-		inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-		inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-		inputs.NumDescs = 1;
-		inputs.pGeometryDescs = &triangle;
-		D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
-		device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
-		if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes)
-			return false;
-
-		a_build.bottom = std::make_shared<BottomLevel>();
-		a_build.bottom->shape = a_shape;
-		a_build.bottom->acceleration = Buffer(info.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
-			D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::BLAS");
-		a_build.scratch = Buffer(info.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+		a_build.scratch = Buffer(batch.scratchBytes, D3D12_HEAP_TYPE_DEFAULT,
 			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"DX12NativeScene::BLASScratch");
+		a_build.bottomLevels.reserve(planned.size());
+		for (const auto& entry : planned) {
+			auto bottom = std::make_shared<BottomLevel>();
+			bottom->shape = entry.shape;
+			bottom->acceleration = Buffer(entry.info.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT,
+				D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"DX12NativeScene::BLAS");
+			a_build.bottomLevels.push_back(std::move(bottom));
+		}
 		Begin(a_build);
-		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
-		build.Inputs = inputs;
-		build.DestAccelerationStructureData = a_build.bottom->acceleration->GetGPUVirtualAddress();
-		build.ScratchAccelerationStructureData = a_build.scratch->GetGPUVirtualAddress();
-		a_build.commands->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-		const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(a_build.bottom->acceleration.get());
+		for (size_t i = 0; i < planned.size(); ++i) {
+			D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+			build.Inputs = planned[i].inputs;
+			build.DestAccelerationStructureData = a_build.bottomLevels[i]->acceleration->GetGPUVirtualAddress();
+			build.ScratchAccelerationStructureData = a_build.scratch->GetGPUVirtualAddress() + batch.slices[i].scratch;
+			a_build.commands->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+		}
+		const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
 		a_build.commands->ResourceBarrier(1, &barrier);
 		Submit(a_build);
 		return true;
@@ -433,8 +476,9 @@ namespace DX12Native
 	bool AccelerationScene::HasPendingBottom(uint64_t a_identity, const DX12::Shape* a_shape) const
 	{
 		return std::ranges::any_of(builds, [&](const auto& build) {
-			return build.generation == generation && build.bottom &&
-			       build.bottom->shape->identity == a_identity && build.bottom->shape.get() == a_shape;
+			return build.generation == generation && std::ranges::any_of(build.bottomLevels, [&](const auto& bottom) {
+				return bottom->shape->identity == a_identity && bottom->shape.get() == a_shape;
+			});
 		});
 	}
 
@@ -450,8 +494,8 @@ namespace DX12Native
 			if (!build.fence || build.fence > done)
 				continue;
 			if (build.generation == generation) {
-				if (build.bottom)
-					bottoms[build.bottom->shape->identity] = build.bottom;
+				for (const auto& bottom : build.bottomLevels)
+					bottoms[bottom->shape->identity] = bottom;
 				if (build.top) {
 					materialResidency.PublishCompleted(build.top->materialEvaluation);
 					published = build.top;
@@ -518,18 +562,27 @@ namespace DX12Native
 		if (!available)
 			return;
 		try {
+			std::vector<std::shared_ptr<const DX12::Shape>> missing;
+			bool pendingBottom = false;
 			for (const auto& input : target->geometry) {
 				if (!input)
 					continue;
 				const auto found = bottoms.find(input->identity);
 				if (found != bottoms.end() && found->second->shape.get() == input.get())
 					continue;
-				if (HasPendingBottom(input->identity, input.get()))
-					return;
-				if (!BuildBottom(*available, input))
+				if (HasPendingBottom(input->identity, input.get())) {
+					pendingBottom = true;
+					continue;
+				}
+				missing.push_back(input);
+			}
+			if (!missing.empty()) {
+				if (!BuildBottoms(*available, missing))
 					*available = {};
 				return;
 			}
+			if (pendingBottom)
+				return;
 			if (!std::ranges::any_of(builds, [&](const auto& build) {
 					return build.generation == generation && build.top != nullptr;
 				})) {

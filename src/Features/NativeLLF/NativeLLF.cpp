@@ -15,6 +15,7 @@
 #include "RE/T/TESObjectREFR.h"
 #include "State.h"
 #include "ShaderCache.h"
+#include "Features/DX12/DX12TaskScheduler.h"
 #include "Util.h"
 #include "Utils/PointLightFlags.h"
 
@@ -130,11 +131,11 @@ std::shared_ptr<const NativeLLF::SpatialPolicy::Publication> NativeLLF::Producer
 	auto latest = worker->latest.load(std::memory_order_acquire);
 	if (latest && SpatialPolicy::CanReuseGrouping(latest->signature, signature, globals::features::dx12NativeScene.GetLightObservationFrames()))
 		return latest;
-	const auto gate = globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr;
+	const auto gate = DX12::GetTaskScheduler();
 	if (!gate || worker->busy.exchange(true, std::memory_order_acq_rel))
 		return {};
 	try {
-		const bool accepted = gate->TrySubmit(Util::RuntimePreparationLane::Light, [worker, signature = std::move(signature)]() mutable {
+		const bool accepted = gate->TrySubmit(DX12::TaskLane::Grouping, [worker, signature = std::move(signature)]() mutable {
 			worker->tasks.fetch_add(1, std::memory_order_relaxed);
 			try {
 				auto publication = std::make_shared<SpatialPolicy::Publication>();
@@ -228,12 +229,12 @@ void NativeLLF::Producer::Reset()
 	// Copy engine-owned particle values on the observation thread, then cluster
 	// only immutable numeric values on Worker 04's bounded light lane.
 	if (!current.empty() && particleSettings.EnableParticleLightsOptimization) {
-		const auto gate = globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr;
+		const auto gate = DX12::GetTaskScheduler();
 		if (gate) {
 			auto job = std::make_shared<ParticlePreparation>();
 			const float threshold = particleSettings.ParticleClusterThreshold;
 			try {
-				if (gate->TrySubmit(Util::RuntimePreparationLane::Light, [job, input = current, threshold]() {
+				if (gate->TrySubmit(DX12::TaskLane::LightCollection, [job, input = current, threshold]() {
 					auto output = std::make_shared<std::vector<ParticleEmitter>>();
 					output->reserve(input.size());
 					ParticleEmitter cluster{};
