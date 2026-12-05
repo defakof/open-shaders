@@ -45,14 +45,6 @@ namespace
 	constexpr DXGI_FORMAT kStandardDepthTypeless = DXGI_FORMAT_R24G8_TYPELESS;
 	constexpr DXGI_FORMAT kFloatDepthTypeless = DXGI_FORMAT_R32G8X24_TYPELESS;
 
-	// Flat layout of the entry BSGraphics::State::BuildCameraStateData fills. ViewData is
-	// alignas(16), so it lands at +0x10 after the NiCamera pointer, not at +0x08.
-	struct CameraStateEntry
-	{
-		RE::NiCamera* referenceCamera;
-		RE::BSGraphics::ViewData viewData;
-	};
-
 	// VR layout of the same entry: one ViewData per eye, which a universal CommonLib build compiles out.
 	struct CameraStateEntryVR
 	{
@@ -655,7 +647,7 @@ void ReverseZ::ApplyReverseProjection(void* a_cameraStateEntry, const RE::NiCame
 		auto& vrEyes = static_cast<CameraStateEntryVR*>(a_cameraStateEntry)->viewData;
 		eyes = { vrEyes.data(), vrEyes.size() };
 	} else {
-		eyes = { &static_cast<CameraStateEntry*>(a_cameraStateEntry)->viewData, 1 };
+		eyes = { &static_cast<Util::CameraStateEntry*>(a_cameraStateEntry)->viewData, 1 };
 	}
 
 	for (auto& viewData : eyes) {
@@ -784,6 +776,9 @@ namespace
 			func(a_state, a_entry, a_camera, a_jitter);
 			if (globals::features::reverseZ.IsActive())
 				globals::features::reverseZ.ApplyReverseProjection(a_entry, a_camera);
+			if (!globals::game::isVR && globals::features::dx12Control.WantsMaterialPreparation() &&
+				a_state == globals::game::graphicsState && a_camera && a_camera == RE::Main::WorldRootCamera() && a_entry)
+				globals::features::dx12NativeScene.OnWorldCameraBuilt(*static_cast<const Util::CameraStateEntry*>(a_entry), a_jitter != 0);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};

@@ -312,6 +312,29 @@ void DX12NativeScene::OnFrameJitterReady()
 	PrepareFullNativeDirect(globals::game::graphicsState->GetFrameCount());
 }
 
+void DX12NativeScene::OnWorldCameraBuilt(const Util::CameraStateEntry& entry, bool jittered)
+{
+	if (!globals::features::dx12Control.WantsMaterialPreparation() || !globals::game::graphicsState ||
+		!globals::state || globals::state->isMapMenuOpen || globals::state->nativeFirstPersonDepth ||
+		(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) ||
+		globals::features::dx12Resources.IsLoading() ||
+		renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() || !nativeSessionStarted ||
+		entry.referenceCamera != RE::Main::WorldRootCamera())
+		return;
+	const auto& graphics = *globals::game::graphicsState;
+	const auto engine = graphics.GetFrameCount();
+	const auto plugin = globals::state->frameCount;
+	if (!jittered && builtCamera.engineFrame == engine && builtCamera.pluginFrame == plugin && builtCamera.jittered)
+		return;
+	builtCamera = { engine, plugin, entry.viewData.viewProjMat.Transpose(),
+		float3{ entry.posAdjust.x, entry.posAdjust.y, entry.posAdjust.z },
+		graphics.projectionPosScaleX, graphics.projectionPosScaleY, jittered };
+	if (jittered || (builtCamera.jitterX == 0.0f && builtCamera.jitterY == 0.0f))
+		PrepareFullNativeDirect(engine);
+	if (const auto world = GetWorldFrame(engine, plugin))
+		CheckEarlyCamera(engine, plugin, world->camera);
+}
+
 void DX12NativeScene::OnWorldCameraPublished()
 {
 	if (!globals::features::dx12Control.WantsMaterialPreparation() || !globals::game::graphicsState ||
@@ -333,22 +356,26 @@ void DX12NativeScene::OnWorldCameraPublished()
 
 void DX12NativeScene::CheckEarlyCamera(uint32_t engineFrame, uint32_t pluginFrame, const globals::FrameBuffer& camera)
 {
-	if (renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() ||
-		earlyCamera.engineFrame != engineFrame || earlyCamera.pluginFrame != pluginFrame ||
-		earlyCameraMatchFrame == engineFrame || !globals::game::graphicsState)
+	if (renderOwnerThread.load(std::memory_order_acquire) != GetCurrentThreadId() || !globals::game::graphicsState)
 		return;
 	const auto& graphics = *globals::game::graphicsState;
-	if (earlyCamera.jitterX != graphics.projectionPosScaleX || earlyCamera.jitterY != graphics.projectionPosScaleY)
-		return;
-	earlyCameraMatchFrame = engineFrame;
-	bool matches = earlyCamera.position.x == camera.CameraPosAdjust.x && earlyCamera.position.y == camera.CameraPosAdjust.y &&
-		earlyCamera.position.z == camera.CameraPosAdjust.z;
-	for (uint32_t row = 0; row < 4; ++row)
-		for (uint32_t col = 0; col < 4; ++col)
-			matches = matches && std::isfinite(earlyCamera.viewProj.m[row][col]) &&
-				earlyCamera.viewProj.m[row][col] == camera.CameraViewProj.m[row][col];
-	if (matches) ++earlyCameraMatches;
-	else ++earlyCameraMismatches;
+	const auto check = [&](const EarlyCameraObservation& observation, uint32_t& comparedFrame, uint64_t& matches, uint64_t& mismatches, bool requireJitter) {
+		if (observation.engineFrame != engineFrame || observation.pluginFrame != pluginFrame || comparedFrame == engineFrame ||
+			observation.jitterX != graphics.projectionPosScaleX || observation.jitterY != graphics.projectionPosScaleY ||
+			(requireJitter && !observation.jittered && (observation.jitterX != 0.0f || observation.jitterY != 0.0f)))
+			return;
+		comparedFrame = engineFrame;
+		bool same = observation.position.x == camera.CameraPosAdjust.x && observation.position.y == camera.CameraPosAdjust.y &&
+			observation.position.z == camera.CameraPosAdjust.z;
+		for (uint32_t row = 0; row < 4; ++row)
+			for (uint32_t col = 0; col < 4; ++col)
+				same = same && std::isfinite(observation.viewProj.m[row][col]) &&
+					observation.viewProj.m[row][col] == camera.CameraViewProj.m[row][col];
+		if (same) ++matches;
+		else ++mismatches;
+	};
+	check(builtCamera, builtCameraMatchFrame, builtCameraMatches, builtCameraMismatches, true);
+	check(earlyCamera, earlyCameraMatchFrame, earlyCameraMatches, earlyCameraMismatches, false);
 }
 
 void DX12NativeScene::ObserveWorldCamera(const globals::FrameBuffer& camera)
@@ -511,8 +538,8 @@ void DX12NativeScene::ResetFullNativeEnvironment()
 	if (globals::features::nativePBR.HasEvaluator())
 		globals::features::upscaling.nativeComposite.ResetFullNative();
 	worldFrame.store(nullptr, std::memory_order_release);
-	earlyCamera = {};
-	earlyCameraMatchFrame = UINT32_MAX;
+	earlyCamera = {}; builtCamera = {};
+	earlyCameraMatchFrame = builtCameraMatchFrame = UINT32_MAX;
 	globals::features::nativeIBL.InvalidateGeneration();
 	globals::features::nativeCubemaps.InvalidateGeneration();
 }
@@ -2452,8 +2479,8 @@ void DX12NativeScene::OnRuntimeDisabled()
 	characterCasters.reset();
 	loadingResetPending.store(false, std::memory_order_release);
 	renderOwnerThread.store(0, std::memory_order_release);
-	earlyCamera = {};
-	earlyCameraMatchFrame = UINT32_MAX;
+	earlyCamera = {}; builtCamera = {};
+	earlyCameraMatchFrame = builtCameraMatchFrame = UINT32_MAX;
 	if (!nativeSessionStarted) {
 		if (globals::features::dx12Control.UsesExclusiveMaterials()) {
 			globals::features::nativeLLF.OnRuntimeDisabled();
@@ -2515,7 +2542,8 @@ json DX12NativeScene::GetStatus() const
 			{ "width", world ? world->width : 0u }, { "height", world ? world->height : 0u },
 			{ "jitterX", world ? world->jitter.x : 0.0f }, { "jitterY", world ? world->jitter.y : 0.0f },
 			{ "rejectedUploads", rejectedWorldCameraUploads }, { "earlyMatches", earlyCameraMatches },
-			{ "earlyMismatches", earlyCameraMismatches }, { "earlyEngineFrame", earlyCamera.engineFrame } };
+			{ "earlyMismatches", earlyCameraMismatches }, { "earlyEngineFrame", earlyCamera.engineFrame },
+			{ "builtMatches", builtCameraMatches }, { "builtMismatches", builtCameraMismatches }, { "builtEngineFrame", builtCamera.engineFrame } };
 	}
 	if (const auto grid = globals::features::dx12Resources.GetGrid(); grid && !grid->requested.empty()) {
 		json active = json::array();

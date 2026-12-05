@@ -223,6 +223,24 @@ namespace Util
 	RE::NiPoint3 GetEyePosition(int eyeIndex);
 	RE::BSGraphics::ViewData GetCameraData(int eyeIndex);
 
+	/** @brief Flat (SE/AE) layout of a BSGraphics::State::cameraDataCacheA entry; the universal CommonLib build compiles these fields out. */
+	struct CameraStateEntry
+	{
+		RE::NiCamera* referenceCamera;
+		std::uint64_t pad08;
+		RE::BSGraphics::ViewData viewData;
+		RE::NiPoint3 posAdjust;
+		RE::NiPoint3 currentPosAdjust;
+		RE::NiPoint3 previousPosAdjust;
+		bool useJitter;
+		std::uint32_t numData;
+		std::uint32_t pad28C;
+	};
+	static_assert(offsetof(CameraStateEntry, viewData) == 0x10);
+	static_assert(offsetof(CameraStateEntry, posAdjust) == 0x260);
+	static_assert(offsetof(CameraStateEntry, previousPosAdjust) == 0x278);
+	static_assert(sizeof(CameraStateEntry) == 0x290);
+
 	/** @brief Whether the engine is accumulating the first-person view. */
 	bool IsFirstPersonPass();
 	/** @brief Distance from the first eye to the near side of the geometry's bound; 0 in the first-person view. */

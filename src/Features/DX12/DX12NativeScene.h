@@ -27,6 +27,7 @@
 #include <vector>
 
 namespace NativePBR { struct MaterialCatalogSnapshot; }
+namespace Util { struct CameraStateEntry; }
 
 /** @brief Independent early opaque raster capture for native DX12. */
 struct DX12NativeScene final : OverlayFeature
@@ -107,6 +108,7 @@ struct DX12NativeScene final : OverlayFeature
 	void OnOpaqueRasterReady() override;
 	void PostPostLoad() override;
 	void OnFrameJitterReady();
+	void OnWorldCameraBuilt(const Util::CameraStateEntry& entry, bool jittered);
 	void OnWorldCameraPublished();
 	void ObserveWorldCamera(const globals::FrameBuffer& camera);
 	const GraphicsBackend* GetNativeBackend() const { return backend ? &*backend : nullptr; }
@@ -173,10 +175,12 @@ private:
 		Matrix viewProj{};
 		float3 position{};
 		float jitterX = 0, jitterY = 0;
+		bool jittered = false;
 	};
-	EarlyCameraObservation earlyCamera;
-	uint32_t earlyCameraMatchFrame = UINT32_MAX;
+	EarlyCameraObservation earlyCamera, builtCamera;
+	uint32_t earlyCameraMatchFrame = UINT32_MAX, builtCameraMatchFrame = UINT32_MAX;
 	uint64_t earlyCameraMatches = 0, earlyCameraMismatches = 0;
+	uint64_t builtCameraMatches = 0, builtCameraMismatches = 0;
 	void CheckEarlyCamera(uint32_t engineFrame, uint32_t pluginFrame, const globals::FrameBuffer& camera);
 	void PrepareFullNativeDirect(uint32_t frame);
 	void DispatchFullNativeMaterial(bool opaqueReady = false);
