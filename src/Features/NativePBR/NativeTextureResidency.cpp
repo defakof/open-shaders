@@ -28,11 +28,13 @@ namespace DX12Native
         };
         struct Registry
         {
-            std::mutex mutex;
+            std::mutex mutex, allocationGate;
             winrt::com_ptr<ID3D12Device> device;
             winrt::com_ptr<ID3D12CommandQueue> queue;
             std::unordered_map<std::string, std::shared_ptr<Entry>> entries;
             uint32_t inflight = 0;
+            uint64_t admitted=0, completed=0, failures=0, readyHits=0, pendingHits=0, deferred=0, evictions=0;
+            Clock::time_point lastTrim{};
             bool closing = false;
         };
         struct Service
@@ -59,6 +61,8 @@ namespace DX12Native
             entry->pending = false;
             --registry->inflight;
             if (registry->closing) return;
+            if (texture) ++registry->completed;
+            else ++registry->failures;
             entry->ready = std::move(texture);
             entry->failure = std::move(failure);
             entry->touched = Clock::now();
@@ -84,7 +88,7 @@ namespace DX12Native
                 std::string reason;
                 // Always load the physical format once; individual material
                 // roles decide whether a BC4/sRGB interpretation is valid.
-                auto upload = Eval::LoadTexture(d,path,remaining,reason,true,incompatible,cube,true);
+                auto upload = Eval::LoadTexture(d,path,remaining,reason,true,incompatible,cube,true,&registry->allocationGate);
                 if (!upload) { Finish(registry,entry,generation,{},std::move(reason)); return; }
                 batch=std::make_shared<CopyBatch>();
                 batch->uploads.push_back(std::move(*upload));
@@ -154,6 +158,33 @@ namespace DX12Native
         return Residency().generation->load(std::memory_order_acquire)*1'000'000ull + uint64_t(ticks/2);
     }
 
+    json NativeMaterialEvaluation::SharedTextureStatus()
+    {
+        auto& service=Residency();
+        std::shared_ptr<Registry> registry;
+        {
+            std::scoped_lock lock(service.mutex);
+            registry=service.registry;
+        }
+        if (!registry) return {{"active",false}};
+        std::scoped_lock lock(registry->mutex);
+        uint64_t uniqueBytes=0, registryOnlyBytes=0, ready=0;
+        for (const auto& [_,entry]:registry->entries) {
+            if (!entry->ready) continue;
+            ++ready;
+            uniqueBytes+=entry->ready->bytes;
+            if (entry->ready.use_count()==1) registryOnlyBytes+=entry->ready->bytes;
+        }
+        return {{"active",!registry->closing},{"trackedUniqueTextureBytes",uniqueBytes},
+            {"registryOnlyTextureBytes",registryOnlyBytes},{"residentAssets",ready},
+            {"inFlight",registry->inflight},{"trackedEntries",registry->entries.size()},
+            {"admitted",registry->admitted},{"completed",registry->completed},
+            {"failed",registry->failures},{"readyCacheHits",registry->readyHits},
+            {"deduplicatedPending",registry->pendingHits},{"admissionDeferred",registry->deferred},
+            {"evictedEntries",registry->evictions},
+            {"dx11DummySubstitutionActive",false}};
+    }
+
     void NativeMaterialEvaluation::ResetSharedTextures()
     {
         auto& service=Residency();
@@ -202,34 +233,43 @@ namespace DX12Native
             if (const auto found=registry->entries.find(key);found!=registry->entries.end()) {
                 entry=found->second;
                 entry->touched=now;
-                if (entry->pending) {reason="native texture pending";return {};}
+                if (entry->pending) {++registry->pendingHits;reason="native texture pending";return {};}
                 ready=entry->ready;
                 if (!ready && now<entry->retry) {reason=entry->failure;return {};}
             }
         }
         // Never hold the registry lock across filesystem access.
-        if (ready && Current(*ready,path)) return ready;
+        if (ready && Current(*ready,path)) {
+            std::scoped_lock lock(registry->mutex);
+            ++registry->readyHits;
+            return ready;
+        }
         if (!request) return {};
         auto scheduler=DX12::GetTaskScheduler();
         if (!scheduler) {reason="native texture admission deferred";return {};}
         {
             std::scoped_lock lock(registry->mutex);
             if (registry->closing) return {};
-            std::erase_if(registry->entries,[&](const auto& pair) {
-                const auto& value=pair.second;
-                return pair.first!=key && !value->pending && now-value->touched>kUnusedLifetime &&
-                    (!value->ready || value->ready.use_count()==1);
-            });
+            // Keep pruning off the render thread and amortize the scan.
+            if (now-registry->lastTrim>=std::chrono::seconds(1)) {
+                registry->lastTrim=now;
+                registry->evictions+=std::erase_if(registry->entries,[&](const auto& pair) {
+                    const auto& value=pair.second;
+                    return pair.first!=key && !value->pending && now-value->touched>kUnusedLifetime &&
+                        (!value->ready || value->ready.use_count()==1);
+                });
+            }
             auto& current=registry->entries[key];
             if (!current) current=std::make_shared<Entry>();
-            if (current->pending) {reason="native texture pending";return {};}
+            if (current->pending) {++registry->pendingHits;reason="native texture pending";return {};}
             if (current->ready && current->ready!=ready) return current->ready;
-            if (registry->inflight>=kMaxInflight) {reason="native texture admission deferred";return {};}
+            if (registry->inflight>=kMaxInflight) {++registry->deferred;reason="native texture admission deferred";return {};}
             current->ready.reset();
             current->failure.clear();
             current->touched=now;
             current->pending=true;
             ++registry->inflight;
+            ++registry->admitted;
             entry=current;
         }
         try {
@@ -243,7 +283,7 @@ namespace DX12Native
         } catch (...) {}
         {
             std::scoped_lock lock(registry->mutex);
-            if (entry->pending) {entry->pending=false;--registry->inflight;}
+            if (entry->pending) {entry->pending=false;--registry->inflight;++registry->deferred;}
         }
         reason="native texture admission deferred";
         return {};

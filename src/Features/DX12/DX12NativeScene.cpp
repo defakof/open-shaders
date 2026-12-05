@@ -2959,7 +2959,6 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::OnRuntimeDisabled()
 {
-	DX12Native::NativeMaterialEvaluation::ResetSharedTextures();
 	nativeFog.Reset();
 	acquisition->Reset();
 	terrainSnapshotScope = 0;
@@ -2981,6 +2980,7 @@ void DX12NativeScene::OnRuntimeDisabled()
 			globals::features::nativeIBL.OnRuntimeDisabled();
 			globals::features::nativeCubemaps.OnRuntimeDisabled();
 			globals::features::nativePBR.OnRuntimeDisabled();
+			DX12Native::NativeMaterialEvaluation::ResetSharedTextures();
 		}
 		return;
 	}
@@ -3008,6 +3008,8 @@ void DX12NativeScene::OnRuntimeDisabled()
 	raster.Reset();
 	shadows.Reset();
 	acceleration.Stop();
+	if (globals::features::dx12Control.UsesExclusiveMaterials())
+		DX12Native::NativeMaterialEvaluation::ResetSharedTextures();
 	geometryCapture.Reset();
 }
 
@@ -3055,6 +3057,7 @@ json DX12NativeScene::GetStatus() const
 		{ "frameNativeMode", magic_enum::enum_name(GetFrameNativeMode()) },
 		{ "perLightVisibility", false } };
 	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
+		status["nativeTextureResidency"] = DX12Native::NativeMaterialEvaluation::SharedTextureStatus();
 		const auto provenance = NativePBR::GetTextureProvenanceUsage();
 		status["textureProvenance"] = {{"retainedReferences", provenance.retainedReferences},
 			{"accountedBytes", provenance.accountedBytes}, {"retired", provenance.retired}};

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <span>
 
 namespace DX12Native
@@ -44,6 +45,7 @@ namespace DX12Native
 		static std::shared_ptr<const Texture> AcquireSharedTexture(ID3D12Device* device, const std::string& path, bool cube, bool request, std::string& reason);
 		static uint64_t TexturePublicationGeneration();
 		static void ResetSharedTextures();
+		static json SharedTextureStatus();
 		uint64_t texturePublicationGeneration = 0;
 		bool textureRequestsPending = false;
 
@@ -149,7 +151,7 @@ namespace DX12Native
 		}
 
 		static std::optional<Upload> LoadTexture(ID3D12Device* device, const std::string& canonical,
-			uint64_t& remaining, std::string& reason, bool allowBc4, bool& incompatibleBc4, bool cube = false, bool copyQueue = false)
+			uint64_t& remaining, std::string& reason, bool allowBc4, bool& incompatibleBc4, bool cube = false, bool copyQueue = false, std::mutex* allocationGate = nullptr)
 		{
 			const auto reject = [&](std::string why) -> std::optional<Upload> { reason = std::move(why); return {}; };
 			if (canonical.empty() || !canonical.starts_with("textures/")) return reject("invalid canonical path");
@@ -233,6 +235,17 @@ namespace DX12Native
 				if (!sub || sub->rowPitch < rowBytes[index] || sub->slicePitch < sub->rowPitch * rows[index])
 					return reject("invalid DDS row layout");
 			}
+			// Parallel source reads/decodes can observe the same initial DXGI
+			// headroom. Serialize only final texture/staging allocation and
+			// recheck budget; copying decoded rows does not hold this gate.
+			std::unique_lock<std::mutex> allocationLock;
+			if (allocationGate) {
+				allocationLock = std::unique_lock<std::mutex>(*allocationGate);
+				VideoMemoryBudget freshBudget;
+				remaining = std::min(remaining, freshBudget.Query(device, 0).effectiveBytes);
+				if (allocation > remaining || stagingAllocation > remaining - allocation)
+					return reject("DXGI upload budget");
+			}
 			auto texture = std::make_shared<Texture>();
 			texture->format = format;
 			texture->mips = uint32_t(meta.mipLevels);
@@ -245,6 +258,7 @@ namespace DX12Native
 			Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, copyQueue ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
 				nullptr, IID_PPV_ARGS(texture->resource.put())));
 			upload.staging = Buffer(device, stagingBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+			if (allocationLock.owns_lock()) allocationLock.unlock();
 			void* mapped = nullptr;
 			const D3D12_RANGE noRead{};
 			Check(upload.staging->Map(0, &noRead, &mapped));
