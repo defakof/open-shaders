@@ -2,7 +2,7 @@
 
 #include "DX12GpuRetirement.h"
 #include "Globals.h"
-#include "ShaderCache.h"
+#include "DX12TaskScheduler.h"
 #include "Utils/TracyZones.h"
 #include "VideoMemoryBudget.h"
 
@@ -99,10 +99,10 @@ namespace DX12Native
 		std::shared_ptr<const std::vector<NativeRuntimeEmitter>> runtime, NativeLightSettings settings, uint32_t cell)
 	{
 		if (!grid || !runtime || !cell || !grid->requested.front().scope ||
-			!backend.d3d12Device || !backend.commandQueue || !globals::shaderCache)
+			!backend.d3d12Device || !backend.commandQueue || GraphicsBackend::NativeDeviceLost())
 			return false;
-		const auto gate = globals::shaderCache->GetRuntimeTaskGate();
-		if (!gate)
+		const auto scheduler = DX12::GetTaskScheduler();
+		if (!scheduler)
 			return false;
 		if (!state)
 			state = std::make_shared<State>();
@@ -113,10 +113,15 @@ namespace DX12Native
 		if (latest && latest->fence && !GpuFenceRetired(latest->fence.get(), latest->fenceValue))
 			return false;
 		current->busy.store(true, std::memory_order_release);
-		const bool accepted = gate->TrySubmit(Util::RuntimePreparationLane::Light, [current, grid = std::move(grid), runtime = std::move(runtime),
+		const bool accepted = scheduler->TrySubmit(DX12::TaskLane::LightCollection, [current, scheduler, grid = std::move(grid), runtime = std::move(runtime),
 												  settings, cell, device = backend.d3d12Device, queue = backend.commandQueue] {
 			ZoneScopedN("DX12::Lights::Task");
 			current->tasks.fetch_add(1, std::memory_order_relaxed);
+			if (GraphicsBackend::NativeDeviceLost() || globals::game::quitGame) {
+				scheduler->RecordCancellation(DX12::TaskLane::LightCollection);
+				current->busy.store(false, std::memory_order_release);
+				return;
+			}
 			try {
 				if (!current->preparedInitialized || current->preparedResident != grid->resident ||
 					current->preparedPredictive != grid->predictiveResident) {
@@ -142,6 +147,7 @@ namespace DX12Native
 					UploadLights(device.get(), queue.get(), *publication, current->budget);
 					current->latest.store(std::move(publication), std::memory_order_release);
 					current->publications.fetch_add(1, std::memory_order_relaxed);
+					scheduler->RecordPublication(DX12::TaskLane::LightCollection);
 				}
 				current->retry.store(false, std::memory_order_release);
 				current->failureLogged = false;

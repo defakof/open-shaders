@@ -10,6 +10,7 @@
 #include "Features/CloudShadows.h"
 #include "Features/DX12/DX12Control.h"
 #include "Features/DX12/DX12NativeScene.h"
+#include "Features/DX12/DX12TaskScheduler.h"
 #include "Features/DX12/DX12TextureRevision.h"
 #include <d3d11_1.h>
 #include "Features/NativeLLF/NativeLLF.h"
@@ -331,6 +332,7 @@ namespace globals
 		game::quitGame = true;
 		if (shaderCache)
 			shaderCache->StopCompilation();
+		DX12::ShutdownTaskScheduler();
 	}
 
 	namespace
