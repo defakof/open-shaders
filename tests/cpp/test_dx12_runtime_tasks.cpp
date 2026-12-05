@@ -1179,6 +1179,9 @@ TEST_CASE("Full Native dummy substitution preserves protected texture paths and 
     CHECK(Select(Use::Lighting,Canonical(Asset(Kind::White)),0,false)==Kind::None);
     CHECK(RequestOriginal(Use::Lighting,Kind::Normal));
     CHECK_FALSE(RequestOriginal(Use::Water,Kind::Normal));
+    CHECK(ProtectedModelPath("Meshes\\Effects\\MagicExplosion.nif"));
+    CHECK(ProtectedModelPath("meshes/interface/menu.nif"));
+    CHECK_FALSE(ProtectedModelPath("meshes/architecture/whiterun/wall.nif"));
     CHECK(IsDummy("Data\\Textures\\CommunityShaders\\NativePBR\\Dummy_White.dds"));
     CHECK(IsDummy("communityshaders/nativepbr/dummy_normal.dds"));
     CHECK(Select(Use::Water,"textures/effects/water_foam.dds",kNoSlot,false)==Kind::Normal);

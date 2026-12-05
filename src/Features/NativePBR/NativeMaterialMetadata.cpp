@@ -100,7 +100,15 @@ namespace NativePBR
 		{
 			static void thunk(RE::BSLightingShaderProperty* property, RE::NiStream& stream)
 			{
+				const bool protect=NativePBR::DummyTextures::ProtectedModelPath(stream.inputFilePath) ||
+					(property && NativePBR::IsProtectedTextureProperty(*property));
+				NativePBR::ProtectedTextureLoadScope scope(protect);
 				func(property, stream);
+				if(property && (protect || NativePBR::IsProtectedTextureProperty(*property))) {
+					try {NativePBR::MarkProtectedTextureProperty(*property);}
+					catch (...) {logger::warn("[NativePBR] Could not mark protected NIF texture consumer");}
+					return;
+				}
 				using enum RE::BSShaderProperty::EShaderPropertyFlag;
 				if (!property || !property->flags.any(kMenuScreen) ||
 					property->flags.any(kLODLandscape, kMultiTextureLandscape, kRefraction, kTempRefraction, kGrayscaleToPaletteAlpha) ||

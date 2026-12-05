@@ -56,6 +56,18 @@ namespace NativePBR::DummyTextures
         return false;
     }
 
+    inline bool ProtectedModelPath(std::string_view source)
+    {
+        std::string path(source);
+        for(char& c:path) {
+            if(c=='\\') c='/';
+            else if(c>='A'&&c<='Z') c=char(c-'A'+'a');
+        }
+        for(auto part:{"effects/","particles/","magic/","decals/","interface/","menus/","sky/","worldmap","mapmenu"})
+            if(path.find(part)!=std::string::npos) return true;
+        return false;
+    }
+
     inline Kind Select(Use use,std::string_view canonical,uint32_t slot,bool cube,bool heightMap=false)
     {
         if(use==Use::Protected || canonical.empty() || canonical.starts_with(kPrefix) ||

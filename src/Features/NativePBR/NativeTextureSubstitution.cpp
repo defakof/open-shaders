@@ -8,6 +8,10 @@
 #include "Utils/D3D.h"
 
 #include "RE/B/BSShaderManager.h"
+#include "RE/B/BSLightingShaderProperty.h"
+#include "RE/B/BSGrassShaderProperty.h"
+#include "RE/N/NiIntegersExtraData.h"
+#include "RE/N/NiStream.h"
 #include "RE/B/BSTextureSet.h"
 #include "RE/B/BSShaderTextureSet.h"
 #include "RE/B/BGSTextureSet.h"
@@ -56,6 +60,7 @@ namespace NativePBR
             RE::BSTSmartPointer<RE::BSShaderMaterial> owner;
             std::unordered_map<uintptr_t,Alias> fields;
             Clock::time_point touched=Clock::now();
+            bool protectedConsumer=false;
         };
         struct PendingAsset { std::string path; bool cube=false; };
         struct Registry {
@@ -67,11 +72,14 @@ namespace NativePBR
             Clock::time_point lastTrim{};
             std::atomic<bool> pumpScheduled{false};
             std::atomic<uint64_t> preLoad{0},lateSwap{0},water{0},protectedRequests{0},dummyFailures{0},
-                unresolved{0},queued{0},deferred{0},nativeAdmitted{0};
+                unresolved{0},queued{0},deferred{0},nativeAdmitted{0},protectedMaterials{0},protectedRestored{0},protectedRestoreFailures{0};
         };
         // Engine-owned smart pointers must not be destroyed by DLL static
         // teardown after the game memory manager has stopped.
         Registry& State() { static auto* registry=new Registry; return *registry; }
+
+        thread_local uint32_t protectedLoadDepth=0;
+        constexpr const char* kProtectedProperty="OS.NativePBR.ProtectedTextureConsumer.v1";
 
         bool Active()
         {
@@ -158,6 +166,34 @@ namespace NativePBR
             return reinterpret_cast<uintptr_t>(field)-reinterpret_cast<uintptr_t>(&material);
         }
 
+        bool IsProtectedMaterial(const Material& material)
+        {
+            auto& registry=State();
+            std::scoped_lock lock(registry.mutex);
+            const auto found=registry.aliases.find(&material);
+            return found!=registry.aliases.end() && found->second.protectedConsumer;
+        }
+
+        bool MarkMaterialProtected(Material& material,bool allowUnattached=false)
+        {
+            if(!allowUnattached && !material.GetRefCount()) return false;
+            auto& registry=State();
+            std::scoped_lock lock(registry.mutex);
+            auto it=registry.aliases.find(&material);
+            if(it==registry.aliases.end()) {
+                if(registry.aliases.size()>=kMaxAliasMaterials) return false;
+                MaterialAliases item;
+                item.owner=RE::BSTSmartPointer<RE::BSShaderMaterial>(&material);
+                it=registry.aliases.emplace(&material,std::move(item)).first;
+            }
+            if(!it->second.protectedConsumer) {
+                it->second.protectedConsumer=true;
+                ++registry.protectedMaterials;
+            }
+            it->second.touched=Clock::now();
+            return true;
+        }
+
         bool RememberAlias(Material& material,const void* field,std::string_view path,
             const RE::NiSourceTexture* dummy,bool allowUnattached=false)
         {
@@ -211,16 +247,20 @@ namespace NativePBR
         {
             if(&destination==&source || destination.GetFeature()!=source.GetFeature()) return;
             std::unordered_map<uintptr_t,Alias> copied;
+            bool protectedSource=false;
             {
                 auto& registry=State();
                 std::scoped_lock lock(registry.mutex);
-                if(auto found=registry.aliases.find(&source);found!=registry.aliases.end())
+                if(auto found=registry.aliases.find(&source);found!=registry.aliases.end()) {
                     copied=found->second.fields;
+                    protectedSource=found->second.protectedConsumer;
+                }
                 if(auto old=registry.aliases.find(&destination);old!=registry.aliases.end()) {
                     old->second.fields.clear();
                     old->second.touched=Clock::now();
                 }
             }
+            if(protectedSource) (void)MarkMaterialProtected(destination,true);
             VisitFields(destination,[&](auto& field,uint32_t,bool) {
                 const auto found=copied.find(FieldOffset(destination,&field));
                 if(found!=copied.end() && field.get()==found->second.dummy)
@@ -327,7 +367,7 @@ namespace NativePBR
             {
                 try {
                     const auto* context=currentContext;
-                    if(Active() && context && context->use==Use::Lighting &&
+                    if(Active() && !protectedLoadDepth && context && context->use==Use::Lighting &&
                         (set==context->set || (context->material && set==context->material->textureSet.get())) &&
                         ReplaceTextureSet(set,uint32_t(slot),out,context->material)) return;
                 } catch (...) {++State().dummyFailures;}
@@ -340,7 +380,7 @@ namespace NativePBR
         {
             try {
                 const auto* context=currentContext;
-                if(Active() && context && context->use!=Use::Protected && path) {
+                if(Active() && !protectedLoadDepth && context && context->use!=Use::Protected && path) {
                     const auto canonical=Canonical(path);
                     uint32_t slot=kNoSlot;
                     bool allowed=context->use==Use::Water;
@@ -384,6 +424,11 @@ namespace NativePBR
             static void thunk(Material* material,uint64_t arg,RE::BSTextureSet* set)
             {
                 if(!Active() || !material) {func(material,arg,set);return;}
+                if(protectedLoadDepth || IsProtectedMaterial(*material)) {
+                    ProtectedTextureLoadScope protect(true);
+                    func(material,arg,set);
+                    return;
+                }
                 auto* source=ValidSet(set)?set:material->textureSet.get();
                 Scope scope({Use::Lighting,material,source,nullptr});
                 func(material,arg,set);
@@ -408,6 +453,20 @@ namespace NativePBR
             stl::write_vfunc<0x08,LoadMaterial<T>>(T::VTABLE[0]);
             stl::write_vfunc<0x02,CopyMaterial<T>>(T::VTABLE[0]);
         }
+
+        // NIF paths are available before the lighting material has been
+        // assigned to a geometry. Guard binary/link phases as well as PostLink.
+        template<class Property,uint32_t Slot>
+        struct ProtectedNifPhase {
+            static void thunk(Property* property,RE::NiStream& stream)
+            {
+                const bool protect=Active() && (ProtectedModelPath(stream.inputFilePath) ||
+                    (property && Slot!=0x18 && IsProtectedTextureProperty(*property)));
+                ProtectedTextureLoadScope scope(protect);
+                func(property,stream);
+            }
+            static inline REL::Relocation<decltype(thunk)> func;
+        };
 
         struct LandInit {
             static void thunk(RE::TESLandTexture* land)
@@ -511,6 +570,39 @@ namespace NativePBR
         };
     }
 
+    ProtectedTextureLoadScope::ProtectedTextureLoadScope(bool protect) noexcept : enabled(protect)
+    {
+        if(enabled) ++protectedLoadDepth;
+    }
+
+    ProtectedTextureLoadScope::~ProtectedTextureLoadScope()
+    {
+        if(enabled) --protectedLoadDepth;
+    }
+
+    bool IsProtectedTextureProperty(RE::BSShaderProperty& property)
+    {
+        using Flag=RE::BSShaderProperty::EShaderPropertyFlag;
+        // The property type is valid before its material is linked.
+        const auto type=property.GetMaterialType();
+        if(type==RE::BSShaderMaterial::Type::kWater) return false;
+        return type==RE::BSShaderMaterial::Type::kEffect ||
+            property.flags.any(Flag::kDecal,Flag::kDynamicDecal,Flag::kRefraction,Flag::kTempRefraction,Flag::kGrayscaleToPaletteAlpha) ||
+            property.HasExtraData(kProtectedProperty);
+    }
+
+    void MarkProtectedTextureProperty(RE::BSShaderProperty& property)
+    {
+        if(!property.HasExtraData(kProtectedProperty)) {
+            const std::vector<int32_t> words{1};
+            RE::NiPointer<RE::NiIntegersExtraData> data{RE::NiIntegersExtraData::Create(kProtectedProperty,words)};
+            if(data) property.AddExtraData(data.get());
+        }
+        if(property.material && property.material->GetType()==RE::BSShaderMaterial::Type::kLighting)
+            try {(void)MarkMaterialProtected(*static_cast<Material*>(property.material));}
+            catch (...) {++State().protectedRestoreFailures;}
+    }
+
     void InstallNativeTextureSubstitution()
     {
         static std::once_flag once;
@@ -532,6 +624,10 @@ namespace NativePBR
             InstallMaterial<RE::BSLightingShaderMaterialLODLandscape>();
             InstallMaterial<RE::BSLightingShaderMaterialSnow>();
             InstallMaterial<RE::BSLightingShaderMaterialMultiLayerParallax>();
+            stl::write_vfunc<0x18,ProtectedNifPhase<RE::BSLightingShaderProperty,0x18>>(RE::BSLightingShaderProperty::VTABLE[0]);
+            stl::write_vfunc<0x19,ProtectedNifPhase<RE::BSLightingShaderProperty,0x19>>(RE::BSLightingShaderProperty::VTABLE[0]);
+            stl::write_vfunc<0x18,ProtectedNifPhase<RE::BSGrassShaderProperty,0x18>>(RE::BSGrassShaderProperty::VTABLE[0]);
+            stl::write_vfunc<0x19,ProtectedNifPhase<RE::BSGrassShaderProperty,0x19>>(RE::BSGrassShaderProperty::VTABLE[0]);
             stl::write_vfunc<0x13,LandInit>(RE::TESLandTexture::VTABLE[0]);
             stl::write_vfunc<0x13,WaterInit>(RE::TESWaterForm::VTABLE[0]);
             stl::write_vfunc<0x1E,WaterPostLink>(RE::BSWaterShaderProperty::VTABLE[0]);
@@ -564,6 +660,38 @@ namespace NativePBR
         catch (...) {++State().dummyFailures;return false;}
     }
 
+    void PreserveProtectedMaterialTextures(RE::BSShaderMaterial& material)
+    {
+        if(!Active() || material.GetType()!=RE::BSShaderMaterial::Type::kLighting) return;
+        try {
+            auto& lighting=static_cast<Material&>(material);
+            (void)MarkMaterialProtected(lighting);
+            auto* lock=reinterpret_cast<volatile long*>(&lighting.textureSetLock);
+            if(_InterlockedCompareExchange(lock,1,0)!=0) return;
+            const SKSE::stl::scope_exit unlock([&]() noexcept {_InterlockedExchange(lock,0);});
+            ProtectedTextureLoadScope protect(true);
+            // A protected property may share the same material object, not
+            // merely the same texture asset. Restore real references in that
+            // case and exclude this shared material from further substitution.
+            VisitFields(lighting,[&](auto& field,uint32_t slot,bool) {
+                if(!field || !field->name.c_str() || !IsDummy(field->name.c_str())) return;
+                auto original=OriginalMaterialTexturePath(lighting,field,slot);
+                if(original.empty()) {++State().protectedRestoreFailures;return;}
+                std::replace(original.begin(),original.end(),'/','\\');
+                RE::NiPointer<RE::NiTexture> restored;
+                TextureRequest::func(original.c_str(),true,restored,slot==4);
+                auto* source=restored?netimmerse_cast<RE::NiSourceTexture*>(restored.get()):nullptr;
+                if(!source || !source->name.c_str() || Canonical(source->name.c_str())!=Canonical(original)) {
+                    ++State().protectedRestoreFailures;
+                    return;
+                }
+                field=Pointer(source);
+                ForgetAlias(lighting,&field);
+                ++State().protectedRestored;
+            });
+        } catch (...) {++State().protectedRestoreFailures;}
+    }
+
     void SubstituteLoadedMaterial(RE::BSShaderMaterial& material)
     {
         if(!Active()) return;
@@ -573,6 +701,7 @@ namespace NativePBR
                 ReplaceWaterFlowMap<RE::BSShaderManager>();
             } else if(material.GetType()==RE::BSShaderMaterial::Type::kLighting) {
                 auto& lighting=static_cast<Material&>(material);
+                if(IsProtectedMaterial(lighting)) return;
                 // Do not race a loader modifying material slots.
                 auto* lock=reinterpret_cast<volatile long*>(&lighting.textureSetLock);
                 if(_InterlockedCompareExchange(lock,1,0)!=0) return;
@@ -647,6 +776,8 @@ namespace NativePBR
         std::scoped_lock lock(registry.mutex);
         return {{"active",Active()},{"preLoadSwaps",registry.preLoad.load()},{"loadedReferenceSwaps",registry.lateSwap.load()},
             {"proceduralWaterSwaps",registry.water.load()},{"protectedRequests",registry.protectedRequests.load()},
+            {"protectedMaterials",registry.protectedMaterials.load()},{"protectedRestored",registry.protectedRestored.load()},
+            {"protectedRestoreFailures",registry.protectedRestoreFailures.load()},
             {"dummyLoadFailures",registry.dummyFailures.load()},{"unresolvedIdentity",registry.unresolved.load()},
             {"retainedAliasMaterials",registry.aliases.size()},{"pendingOriginalAssets",registry.pending.size()},
             {"queuedOriginalAssets",registry.queued.load()},{"nativeRequestsAdmitted",registry.nativeAdmitted.load()},

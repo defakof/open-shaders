@@ -2821,8 +2821,11 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 			// Capture the original material identity first. The subsequent
 			// reference swap never edits TXST names or the engine texture cache.
 			const auto& runtime=pass->geometry->GetGeometryRuntimeData();
-			if (!globals::state->isMapMenuOpen && runtime.shaderProperty && runtime.shaderProperty->material)
-				NativePBR::SubstituteLoadedMaterial(*runtime.shaderProperty->material);
+			if (!globals::state->isMapMenuOpen && runtime.shaderProperty && runtime.shaderProperty->material) {
+				if (NativePBR::IsProtectedTextureProperty(*runtime.shaderProperty))
+					NativePBR::PreserveProtectedMaterialTextures(*runtime.shaderProperty->material);
+				else NativePBR::SubstituteLoadedMaterial(*runtime.shaderProperty->material);
+			}
 		}
 		return [this, oldBase, oldCount, oldMaterialIndex, oldGeometry, oldMaterial, oldSceneInstance, oldPrimitiveCount, oldProjection, oldStamp] {
 			fullNativeRasterDraws.activeProjectedInstance =
