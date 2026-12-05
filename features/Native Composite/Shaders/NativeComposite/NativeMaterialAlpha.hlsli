@@ -18,6 +18,9 @@ StructuredBuffer<MaterialRecord> CharacterMaterialRecords : register(t2, space1)
 StructuredBuffer<Binding> CharacterBindings : register(t3, space1);
 Texture2DArray<float4> CharacterTextures[512] : register(t4, space1);
 ByteAddressBuffer CharacterMoverGeometry : register(t516, space1);
+ByteAddressBuffer PlayerPositions : register(t517, space1);
+ByteAddressBuffer PlayerIndices : register(t518, space1);
+cbuffer PlayerGeometryInputs : register(b1,space1) { uint PlayerVertexCount; uint PlayerTriangleCount; uint PlayerPartCount; };
 static const uint NativeTextureIndexLimit = 1024u;
 #else
 static const uint NativeTextureIndexLimit = 512u;

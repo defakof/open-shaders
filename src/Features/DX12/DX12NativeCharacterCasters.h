@@ -80,7 +80,8 @@ namespace DX12Native
         uint64_t poseRevision = 0;
         int64_t capturedQpc = 0;
         static constexpr uint32_t kPosedVertexStride = MaterialFrameContract::kCharacterPosedVertexStride;
-        std::shared_ptr<const CharacterCasterFrame> actorSource;
+        std::shared_ptr<const CharacterCasterFrame> actorSource, playerSource;
+        bool combinedFrame = false;
         std::shared_ptr<const CharacterMaterialPublication> materials;
         std::shared_ptr<const std::vector<DX12::PreparedMaterialSource>> materialSources;
         winrt::com_ptr<ID3D12Resource> rigidShading;
@@ -97,6 +98,7 @@ namespace DX12Native
         struct ReflectionView
         {
             const CharacterCasterFrame* actor = nullptr;
+            const CharacterCasterFrame* player = nullptr;
             const NativeMaterialEvaluation* evaluation = nullptr;
             ID3D12Resource* movers = nullptr;
             uint32_t moverCount = 0;
@@ -105,24 +107,25 @@ namespace DX12Native
         ReflectionView Reflections() const
         {
             ReflectionView view;
-            const auto* actor = actorSource ? actorSource.get() : (rigidInstances ? nullptr : this);
-            const bool actorGeometry = actor && actor->scope == scope && actor->positions && actor->indices &&
-                MaterialFrameContract::ValidCharacterPrimitiveLayout(actor->vertices, actor->triangles, actor->parts,
-                    actor->positions->GetDesc().Width, actor->indices->GetDesc().Width);
-            const auto valid = [&](const auto& publication, uint32_t count) {
-                return publication && publication->scope == scope && publication->Ready() &&
-                    publication->evaluation->instanceCount == count &&
-                    publication->evaluation->revision == publication->generation;
+            const auto validGeometry = [&](const auto& actor) {
+                return actor && actor->scope == scope && actor->positions && actor->indices &&
+                    MaterialFrameContract::ValidCharacterPrimitiveLayout(actor->vertices, actor->triangles, actor->parts,
+                        actor->positions->GetDesc().Width, actor->indices->GetDesc().Width);
             };
-            if (rigidShading && rigidShadingCount && rigidShadingCount == rigidInstances &&
-                (!actor || actorGeometry) && valid(materials, parts + rigidShadingCount)) {
-                view.actor = actorGeometry ? actor : nullptr;
-                view.evaluation = materials->evaluation.get();
-                view.movers = rigidShading.get();
-                view.moverCount = rigidShadingCount;
-            } else if (actorGeometry && valid(actor->materials, actor->parts)) {
-                view.actor = actor;
-                view.evaluation = actor->materials->evaluation.get();
+            // All instance IDs address one material publication, in NPC,
+            // player, rigid order. Never bind a different-generation table.
+            if (combinedFrame && materials && materials->scope == scope && materials->Ready() &&
+                materials->evaluation->instanceCount == parts + rigidInstances &&
+                materials->evaluation->revision == materials->generation) {
+                if ((!actorSource || validGeometry(actorSource)) && (!playerSource || validGeometry(playerSource))) {
+                    view.actor = actorSource.get();
+                    view.player = playerSource.get();
+                    view.evaluation = materials->evaluation.get();
+                    if (rigidShading && rigidShadingCount == rigidInstances) {
+                        view.movers = rigidShading.get();
+                        view.moverCount = rigidShadingCount;
+                    }
+                }
             }
             return view;
         }
@@ -131,11 +134,17 @@ namespace DX12Native
         {
             return expectedFrame - frame <= allowedAge && scope == expectedScope && acceleration && readyFence &&
                 readyValue != 0 && readyValue != UINT64_MAX && readyFence->GetCompletedValue() != UINT64_MAX &&
-                (!actorSource || actorSource->Submitted(expectedFrame, expectedScope));
+                (!actorSource || actorSource->Submitted(expectedFrame, expectedScope)) &&
+                (!playerSource || playerSource->Submitted(expectedFrame, expectedScope));
         }
         const CharacterCasterFrame* Pose() const
         {
-            return actorSource ? actorSource.get() : (parts && !rigidInstances ? this : nullptr);
+            if (combinedFrame) {
+                if (!actorSource) return playerSource.get();
+                if (!playerSource) return actorSource.get();
+                return frame - actorSource->frame >= frame - playerSource->frame ? actorSource.get() : playerSource.get();
+            }
+            return parts ? this : nullptr;
         }
         bool ExactPose(uint32_t expectedFrame) const
         {
@@ -465,12 +474,12 @@ namespace DX12Native
             return true;
         }
 
-        static void Capture(ActorSourceSnapshot& result)
+        static void Capture(ActorSourceSnapshot& result, bool playerOnly)
         {
             ZoneScopedN("DX12::Characters::Capture");
             uint32_t actors = 0;
             Util::ForEachLoadedActor([&](RE::Actor* actor) {
-                if (!actor || !actor->Is3DLoaded() || actors >= kMaxActors || result.parts.size() >= kMaxParts) return;
+                if (!actor || (actor == RE::PlayerCharacter::GetSingleton()) != playerOnly || !actor->Is3DLoaded() || actors >= kMaxActors || result.parts.size() >= kMaxParts) return;
                 RE::NiPointer<RE::NiAVObject> root{ actor->Get3D(false) };
                 if (!root) return;
                 ++actors;
@@ -609,14 +618,15 @@ namespace DX12Native
         ~NativeCharacterCasters()
         {
             combined.reset();
-            current.reset();
+            for (auto& group : actorGroups) group.current.reset();
             for (auto& slot : moverSlots)
                 if (slot && !GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
                     const auto value = slot->readyValue;
                     RetireAfterFences(std::move(slot), owner.d3d12Device, { FencePoint(completion.get(), value) });
                 }
-            for (auto& slot : slots)
-                if (slot && !GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
+            for (auto& group : actorGroups)
+                for (auto& slot : group.slots)
+                    if (slot && !GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
                     const auto value = slot->readyValue;
                     RetireAfterFences(std::move(slot), owner.d3d12Device, { FencePoint(completion.get(), value) });
                 }
@@ -746,20 +756,22 @@ namespace DX12Native
 
         void Reset()
         {
-            combined.reset(); current.reset(); materialWorker.Reset(); moverMaterialWorker.Reset();
+            combined.reset(); moverMaterialWorker.Reset();
             moverShadingOrder.clear(); moverShadingCache = nullptr;
             attemptedFrame = UINT32_MAX; attemptedScope = 0;
             moverFrame = UINT32_MAX; moverScope = 0; moverGeometryRevision = 0;
             movers.clear(); seenMovers.clear(); moverMeshes.clear();
-            if (actorJob) ++cancelledActorRecords;
-            actorJob.reset();
-            captureFrame = UINT32_MAX; captureScope = 0;
-            lastActorCaptureFrame = UINT32_MAX; lastActorCaptureScope = 0;
+            for (auto& group : actorGroups) {
+                group.current.reset();
+                if (group.actorJob) ++cancelledActorRecords;
+                group.actorJob.reset();
+                group.captureFrame = UINT32_MAX; group.captureScope = 0;
+                group.lastActorCaptureFrame = UINT32_MAX; group.lastActorCaptureScope = 0;
+            }
         }
         std::shared_ptr<const CharacterCasterFrame> Get(uint32_t frame, uint32_t scope) const
         {
-            if (combined && combined->Submitted(frame, scope)) return combined;
-            return current && current->Submitted(frame, scope) ? current : nullptr;
+            return combined && combined->Submitted(frame, scope) ? combined : nullptr;
         }
         const std::string& Failure() const { return failure; }
         uint32_t RejectedParts() const { return rejectedParts; }
@@ -788,13 +800,18 @@ namespace DX12Native
             return bytes;
         }
         uint64_t PublishedActorRecords() const { return publishedActorRecords; }
-        uint64_t ActorSnapshotBytes() const { return actorJob ? actorJob->snapshotBytes : 0; }
+        uint64_t ActorSnapshotBytes() const {
+            uint64_t bytes = 0;
+            for (const auto& group : actorGroups) if (group.actorJob) bytes += group.actorJob->snapshotBytes;
+            return bytes;
+        }
         static uint64_t PendingActorBytes() { return actorPreparationBytes.load(std::memory_order_relaxed); }
         static uint64_t PendingRigidBytes() { return rigidPreparationBytes.load(std::memory_order_relaxed); }
         uint64_t ResidentActorBytes() const
         {
             uint64_t bytes = 0;
-            for (const auto& slot : slots) if (slot) bytes += slot->allocationBytes;
+            for (const auto& group : actorGroups)
+                for (const auto& slot : group.slots) if (slot) bytes += slot->allocationBytes;
             return bytes;
         }
         uint64_t ResidentRigidShadingBytes() const
@@ -805,7 +822,7 @@ namespace DX12Native
             return bytes;
         }
 
-        void Publish(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t interval, uint64_t geometryRevision)
+        void Publish(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval, uint64_t geometryRevision)
         {
             ZoneScopedN("DX12::Characters::Publish");
             if (!scope || (attemptedFrame == frame && attemptedScope == scope)) return;
@@ -817,16 +834,16 @@ namespace DX12Native
                     if (SUCCEEDED(backend.commandQueue->Signal(completion.get(), rescue))) slot->readyValue = rescue;
                 }
                 if (slot && slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue)) {
-                    slot->actorSource.reset(); slot->rigidResources.clear(); slot->rigidBuilds.clear();
+                    slot->actorSource.reset(); slot->playerSource.reset(); slot->rigidResources.clear(); slot->rigidBuilds.clear();
                     slot->materials.reset(); slot->rigidShading = nullptr;
                 }
             }
             // A missing early callback may still submit a snapshot here;
             // never wait for it or promote a stale recording.
-            PrepareActor(backend, frame, scope, interval);
-            CollectActor(backend, frame, scope, interval);
-            if (moverGeometryRevision == geometryRevision)
-                PublishMovers(backend, frame, scope);
+            PrepareActors(backend, frame, scope, npcInterval, playerInterval);
+            CollectActor(backend, frame, scope, npcInterval, actorGroups[0]);
+            CollectActor(backend, frame, scope, playerInterval, actorGroups[1]);
+            PublishMovers(backend, frame, scope, moverGeometryRevision == geometryRevision);
             std::erase_if(moverMeshes, [&](const auto& entry) { return frame - entry.second->lastFrame > kMoverRetentionFrames; });
         }
 
@@ -845,6 +862,15 @@ namespace DX12Native
             int64_t capturedQpc = 0;
             PreparationLease lease{ actorPreparationBytes };
             std::unique_ptr<ActorSourceSnapshot> snapshot;
+        };
+
+        struct ActorGroup
+        {
+            std::shared_ptr<ActorRecordJob> actorJob;
+            std::array<std::shared_ptr<CharacterCasterFrame>, 3> slots;
+            std::shared_ptr<CharacterCasterFrame> current;
+            uint32_t captureFrame = UINT32_MAX, captureScope = 0;
+            uint32_t lastActorCaptureFrame = UINT32_MAX, lastActorCaptureScope = 0;
         };
 
         // Only owned CPU arrays, a retired slot and D3D12 COM objects enter
@@ -1031,8 +1057,10 @@ namespace DX12Native
             return next;
         }
 
-        void PruneActor(uint32_t frame, uint32_t scope, uint32_t interval)
+        void PruneActor(uint32_t frame, uint32_t scope, uint32_t interval, ActorGroup& group)
         {
+            auto& current = group.current;
+            auto& actorJob = group.actorJob;
             if (current && (!current->Submitted(frame, scope) ||
                 !ActorRequestCompatible(current->scope, current->captureInterval, scope, interval)))
                 current.reset();
@@ -1044,9 +1072,12 @@ namespace DX12Native
             }
         }
 
-        void CollectActor(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t interval)
+        void CollectActor(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t interval, ActorGroup& group)
         {
-            PruneActor(frame, scope, interval);
+            auto& current = group.current;
+            auto& actorJob = group.actorJob;
+            auto& slots = group.slots;
+            PruneActor(frame, scope, interval, group);
             if (!actorJob || !actorJob->finished.load(std::memory_order_acquire)) return;
             auto job = std::move(actorJob);
             if (!ActorPoseAgeAllowed(frame, job->frame, interval)) {
@@ -1058,7 +1089,6 @@ namespace DX12Native
             auto next = std::move(job->result);
             if (GraphicsBackend::NativeDeviceLost() || owner.d3d12Device.get() != backend.d3d12Device.get()) return;
             try {
-                next->materials = materialWorker.Update(backend, frame, scope, next->materialSources);
                 // Worker 15 retains execution consolidation ownership. This
                 // boundary still executes the closed list in queue order.
                 next->poseRevision = job->poseRevision;
@@ -1086,17 +1116,32 @@ namespace DX12Native
     public:
         // Called before shadow rendering to overlap owned-pose preparation
         // with rasterization. Final admission still occurs at opaque ready.
-        void PrepareActor(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t interval)
+        void PrepareActors(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
+        {
+            // Prefer a fresh player pose when both groups request admission.
+            PrepareActor(backend, frame, scope, playerInterval, actorGroups[1], true);
+            PrepareActor(backend, frame, scope, npcInterval, actorGroups[0], false);
+        }
+
+    private:
+        void PrepareActor(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t interval, ActorGroup& group, bool playerOnly)
         {
             ZoneScopedN("DX12::Characters::SnapshotAcquisition");
+            auto& captureFrame = group.captureFrame;
+            auto& captureScope = group.captureScope;
+            auto& actorJob = group.actorJob;
+            auto& slots = group.slots;
+            auto& lastActorCaptureFrame = group.lastActorCaptureFrame;
+            auto& lastActorCaptureScope = group.lastActorCaptureScope;
             if (!scope || (captureFrame == frame && captureScope == scope)) return;
             captureFrame = frame; captureScope = scope;
-            PruneActor(frame, scope, interval);
+            PruneActor(frame, scope, interval, group);
             if (actorJob || !ActorCaptureDue(frame, lastActorCaptureFrame, interval,
                 lastActorCaptureScope == scope)) return;
-            // A cancelled running job retains its CPU lease. Do not acquire
-            // another expensive pose until that lease is released.
-            if (PendingActorBytes()) { ++deferredActorRecords; ++actorCaptureMemorySkips; return; }
+            // Both groups share the existing global snapshot memory lease.
+            // Admission checks remaining capacity rather than blocking a group
+            // merely because the other is preparing.
+            if (PendingActorBytes() >= kActorSnapshotBudget) { ++deferredActorRecords; ++actorCaptureMemorySkips; return; }
             const auto gate = DX12::GetTaskScheduler();
             if (!gate) { ++deferredActorRecords; return; }
             try {
@@ -1118,7 +1163,7 @@ namespace DX12Native
                 const SKSE::stl::scope_exit cancelReservation([&] { gate->CompleteReservation(reservation); });
                 auto snapshot = std::make_unique<ActorSourceSnapshot>();
                 const auto capturedQpc = Util::GetQpcTicks();
-                Capture(*snapshot);
+                Capture(*snapshot, playerOnly);
                 if (snapshot->parts.empty()) {
                     rejectedParts = snapshot->rejected; failure = "No admitted character parts"; return;
                 }
@@ -1165,10 +1210,11 @@ namespace DX12Native
 
     private:
 
-        void PublishMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope)
+        void PublishMovers(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, bool geometryMatches)
         {
             ZoneScopedN("DX12::RigidMover::Publish");
-            if (moverFrame != frame || moverScope != scope || movers.empty()) return;
+            const bool includeMovers = geometryMatches && moverFrame == frame && moverScope == scope && !movers.empty();
+            if (!includeMovers && !actorGroups[0].current && !actorGroups[1].current) return;
             try {
                 Initialize(backend);
                 auto device = backend.d3d12Device.try_as<ID3D12Device5>();
@@ -1180,12 +1226,18 @@ namespace DX12Native
                 auto next = *selected ? *selected : std::make_shared<CharacterCasterFrame>();
                 next->frame = frame; next->scope = scope; next->allowedAge = 0; next->submittedFrame = frame;
                 next->poseRevision = 0; next->capturedQpc = 0;
-                next->actorSource = current && current->Submitted(frame, scope) ? current : nullptr;
+                next->combinedFrame = true;
+                next->actorSource = actorGroups[0].current && actorGroups[0].current->Submitted(frame, scope) ? actorGroups[0].current : nullptr;
+                next->playerSource = actorGroups[1].current && actorGroups[1].current->Submitted(frame, scope) ? actorGroups[1].current : nullptr;
                 next->bounds = {};
-                if (next->actorSource) next->bounds.Include(next->actorSource->bounds);
-                next->parts = next->actorSource ? next->actorSource->parts : 0;
-                next->vertices = next->actorSource ? next->actorSource->vertices : 0;
-                next->triangles = next->actorSource ? next->actorSource->triangles : 0;
+                next->parts = next->vertices = next->triangles = 0;
+                for (const auto& actor : { next->actorSource, next->playerSource }) {
+                    if (!actor) continue;
+                    next->bounds.Include(actor->bounds);
+                    next->parts += actor->parts;
+                    next->vertices += actor->vertices;
+                    next->triangles += actor->triangles;
+                }
                 next->rigidResources.clear();
                 next->rigidBuilds.clear();
                 next->rigidInstances = 0; next->rigidShadingCount = 0;
@@ -1211,20 +1263,25 @@ namespace DX12Native
                 *selected = next;
                 auto* cmd = next->commands.get();
                 std::vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
-                instances.reserve(movers.size() + 1);
-                if (next->actorSource) {
+                instances.reserve((includeMovers ? movers.size() : 0) + 2);
+                const auto addActor = [&](const auto& actor, uint32_t id) {
+                    if (!actor) return;
                     D3D12_RAYTRACING_INSTANCE_DESC instance{};
                     instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
-                    instance.InstanceMask = 0xff;
-                    instance.AccelerationStructure = next->actorSource->bottom->GetGPUVirtualAddress();
+                    instance.InstanceID = id; instance.InstanceMask = 0xff;
+                    instance.AccelerationStructure = actor->bottom->GetGPUVirtualAddress();
                     instances.push_back(instance);
-                }
+                };
+                addActor(next->actorSource, 0u);
+                addActor(next->playerSource, 1u);
                 std::vector<std::shared_ptr<RigidMesh>> shadingOrder;
                 CharacterMaterialWorker::Sources materialSources;
                 if (next->actorSource)
                     CharacterMaterialWorker::AppendRows(materialSources, next->actorSource->materialSources);
+                if (next->playerSource)
+                    CharacterMaterialWorker::AppendRows(materialSources, next->playerSource->materialSources);
                 std::vector<std::shared_ptr<RigidMesh>> built;
-                for (const auto& mover : movers) {
+                if (includeMovers) for (const auto& mover : movers) {
                     auto& mesh = *mover.mesh;
                     auto blas = mesh.blas;
                     if (!blas) {
@@ -1240,7 +1297,7 @@ namespace DX12Native
                     next->rigidResources.push_back(blas);
                     D3D12_RAYTRACING_INSTANCE_DESC instance{};
                     std::memcpy(instance.Transform, mover.transform.data(), sizeof(instance.Transform));
-                    instance.InstanceID = UINT(instances.size()); instance.InstanceMask = 0xff;
+                    instance.InstanceID = 2u + next->rigidInstances; instance.InstanceMask = 0xff;
                     instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
                     instance.AccelerationStructure = blas->GetGPUVirtualAddress();
                     instances.push_back(instance); ++next->rigidInstances;
@@ -1248,17 +1305,17 @@ namespace DX12Native
                     shadingOrder.push_back(mover.mesh);
                     materialSources.push_back(mover.material);
                 }
-                if (!next->rigidInstances) { Eval::Check(cmd->Close()); return; }
+                if (instances.empty()) { Eval::Check(cmd->Close()); return; }
                 if (materialSources.size() == next->parts + next->rigidInstances) {
-                    // Shading is optional for visibility. A failed allocation or
-                    // deferred material generation must not interrupt the rigid TLAS.
+                    // Keep the material rows in the exact TLAS identity order,
+                    // including actor-only frames and absent player/NPC groups.
                     try {
-                        next->rigidShading = PrepareMoverShading(device.get(), shadingOrder);
-                        if (next->rigidShading) {
-                            next->rigidShadingCount = next->rigidInstances;
-                            next->materials = moverMaterialWorker.Update(backend, frame, scope,
-                                std::make_shared<const CharacterMaterialWorker::Sources>(std::move(materialSources)));
+                        if (next->rigidInstances) {
+                            next->rigidShading = PrepareMoverShading(device.get(), shadingOrder);
+                            if (next->rigidShading) next->rigidShadingCount = next->rigidInstances;
                         }
+                        next->materials = moverMaterialWorker.Update(backend, frame, scope,
+                            std::make_shared<const CharacterMaterialWorker::Sources>(std::move(materialSources)));
                     } catch (const std::exception&) {
                         next->rigidShading = nullptr; next->rigidShadingCount = 0;
                     }
@@ -1266,14 +1323,14 @@ namespace DX12Native
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS top{};
                 top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 top.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
-                top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY; top.NumDescs = kMaxMovers + 1;
+                top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY; top.NumDescs = kMaxMovers + 2;
                 if (!next->acceleration || !next->scratch || !next->instance) {
                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
                     device->GetRaytracingAccelerationStructurePrebuildInfo(&top, &info);
                     if (!info.ResultDataMaxSizeInBytes || !info.ScratchDataSizeInBytes) throw std::runtime_error("Rigid TLAS unsupported");
                     next->acceleration = makeBuffer(info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
                     next->scratch = makeBuffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    next->instance = makeBuffer(uint64_t(kMaxMovers + 1) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+                    next->instance = makeBuffer(uint64_t(kMaxMovers + 2) * sizeof(instances.front()), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
                 }
                 UpdateTable(next->instance.get(), instances);
                 top.NumDescs = UINT(instances.size()); top.InstanceDescs = next->instance->GetGPUVirtualAddress();
@@ -1515,17 +1572,13 @@ namespace DX12Native
         uint64_t moverGeometryRevision = 0;
         uint64_t asyncRigidPacks = 0, inlineRigidPacks = 0, deferredRigidPacks = 0;
         GraphicsBackend owner;
-        std::shared_ptr<ActorRecordJob> actorJob;
-        uint32_t captureFrame = UINT32_MAX, captureScope = 0;
-        uint32_t lastActorCaptureFrame = UINT32_MAX, lastActorCaptureScope = 0;
+        std::array<ActorGroup, 2> actorGroups;
         uint64_t nextPoseRevision = 0, cancelledActorRecords = 0, approximateActorRecords = 0;
         uint64_t actorCaptureAdmissionSkips = 0, rigidCaptureAdmissionSkips = 0, actorCaptureMemorySkips = 0;
         uint64_t rigidMeshHits = 0, rigidMeshMisses = 0, rigidBlasReuses = 0, rigidBlasTransformReuses = 0, rigidRevisionInvalidations = 0;
         uint64_t asyncActorRecords = 0, deferredActorRecords = 0, staleActorRecords = 0, publishedActorRecords = 0;
-        CharacterMaterialWorker materialWorker, moverMaterialWorker;
+        CharacterMaterialWorker moverMaterialWorker;
         VideoMemoryBudget budget;
-        std::array<std::shared_ptr<CharacterCasterFrame>, 3> slots;
-        std::shared_ptr<CharacterCasterFrame> current;
         winrt::com_ptr<ID3D12RootSignature> root;
         winrt::com_ptr<ID3D12PipelineState> pipeline;
         winrt::com_ptr<ID3D12Fence> completion;

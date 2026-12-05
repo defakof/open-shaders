@@ -70,9 +70,11 @@ void DX12NativeScene::DrawSettings()
 	const auto& control = globals::features::dx12Control;
 	if (control.IsFullRTMode() || control.UsesExclusiveMaterials()) {
 		if (control.UsesExclusiveMaterials()) {
-			bool alternate = characterUpdateInterval == 2u;
-			if (ImGui::Checkbox("Update characters every second frame", &alternate))
-				characterUpdateInterval = alternate ? 2u : 1u;
+			bool npc = npcUpdateInterval == 2u, player = playerUpdateInterval == 2u;
+			if (ImGui::Checkbox("Update NPCs every second frame", &npc))
+				npcUpdateInterval = npc ? 2u : 1u;
+			if (ImGui::Checkbox("Update player every second frame", &player))
+				playerUpdateInterval = player ? 2u : 1u;
 			return;
 		}
 		const char* qualities[]{ T("menu.dx12.scene.rt_quality", "Quality"), T("menu.dx12.scene.rt_performance", "Performance") };
@@ -233,7 +235,9 @@ void DX12NativeScene::LoadSettings(json& input)
 	outdoorFullRT = profile.value("OutdoorShadowOffloading", false);
 	debugRTLights.store(profile.value("DebugNativeLights", false), std::memory_order_relaxed);
 	fullRTQuality = DX12Native::SanitizeRTQuality(profile.value("ShadowQualityMode", DX12Native::kShadowQualityQuality));
-	characterUpdateInterval = std::clamp(input.value("CharacterUpdateInterval", 1u), 1u, 2u);
+	const auto legacyCharacterInterval = std::clamp(input.value("CharacterUpdateInterval", 1u), 1u, 2u);
+	npcUpdateInterval = std::clamp(input.value("NPCUpdateInterval", legacyCharacterInterval), 1u, 2u);
+	playerUpdateInterval = std::clamp(input.value("PlayerUpdateInterval", legacyCharacterInterval), 1u, 2u);
 	uint32_t unify = profile.value("RuntimeUnificationRadius", DX12Native::kDefaultRuntimeUnificationRadius);
 	uint32_t exclude = profile.value("PreparedExclusionRadius", DX12Native::kDefaultPreparedExclusionRadius);
 	if (!profile.contains("AdditivePreparedEmission")) {
@@ -254,7 +258,7 @@ void DX12NativeScene::SaveSettings(json& output)
 {
 	output = { { "OutdoorShadowOffloading", outdoorShadowOffloading.load(std::memory_order_relaxed) },
 		{ "DebugNativeLights", debugOffloadLights.load(std::memory_order_relaxed) },
-		{ "CharacterUpdateInterval", characterUpdateInterval },
+		{ "NPCUpdateInterval", npcUpdateInterval }, { "PlayerUpdateInterval", playerUpdateInterval },
 		{ "FullRT", { { "OutdoorShadowOffloading", outdoorFullRT.load(std::memory_order_relaxed) }, { "ShadowQualityMode", fullRTQuality },
 						{ "DebugNativeLights", debugRTLights.load(std::memory_order_relaxed) },
 						{ "RuntimeUnificationRadius", runtimeUnificationRadius.load(std::memory_order_relaxed) },
@@ -270,7 +274,7 @@ void DX12NativeScene::RestoreDefaultSettings()
 	debugOffloadLights.store(false, std::memory_order_relaxed);
 	debugRTLights.store(false, std::memory_order_relaxed);
 	fullRTQuality = DX12Native::kShadowQualityQuality;
-	characterUpdateInterval = 1u;
+	npcUpdateInterval = playerUpdateInterval = 1u;
 	runtimeUnificationRadius.store(DX12Native::kDefaultRuntimeUnificationRadius, std::memory_order_relaxed);
 	preparedExclusionRadius.store(DX12Native::kDefaultPreparedExclusionRadius, std::memory_order_relaxed);
 	additivePreparedEmission.store(true, std::memory_order_relaxed);
@@ -511,7 +515,7 @@ void DX12NativeScene::PreShadowMaps()
 			// the opaque boundary after rigid mover observations.
 			if (!globals::state->isMapMenuOpen && !globals::state->nativeFirstPersonDepth &&
 				!(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
-				characterCasters->PrepareActor(*backend, frame, grid->requested.front().scope, characterUpdateInterval);
+				characterCasters->PrepareActors(*backend, frame, grid->requested.front().scope, npcUpdateInterval, playerUpdateInterval);
 		}
 		if (acceleration.Start(globals::d3d::device, globals::d3d::context))
 			acceleration.Request(std::move(grid));
@@ -910,7 +914,7 @@ void DX12NativeScene::OnOpaqueRasterReady()
 			!(globals::state->permutationData.ExtraShaderDescriptor &
 				static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) &&
 			grid && !grid->requested.empty())
-			characterCasters->Publish(*backend, globals::game::graphicsState->GetFrameCount(), grid->requested.front().scope, characterUpdateInterval, grid->geometryRevision);
+			characterCasters->Publish(*backend, globals::game::graphicsState->GetFrameCount(), grid->requested.front().scope, npcUpdateInterval, playerUpdateInterval, grid->geometryRevision);
 		DispatchFullNativeMaterial(true);
 		DispatchFullNativeIndirect();
 		return;
@@ -3158,7 +3162,7 @@ json DX12NativeScene::GetStatus() const
 			{ "featureLimitedParts", characterMaterials ? characterMaterials->baseOnlyBindings : 0u },
 			{ "failedTextures", characterMaterials ? characterMaterials->failedTextures : 0u },
 			{ "materialTextureBytes", characterMaterials ? characterMaterials->textureBytes : 0ull },
-			{ "updateInterval", characterUpdateInterval }, { "rigidInstances", characters ? characters->rigidInstances : 0u },
+			{ "npcUpdateInterval", npcUpdateInterval }, { "playerUpdateInterval", playerUpdateInterval }, { "rigidInstances", characters ? characters->rigidInstances : 0u },
 			{ "actorAge", characters && characters->Pose() ? frame - characters->Pose()->frame : UINT32_MAX },
 			{ "actorPoseAvailable", characters && characters->Pose() },
 			{ "actorPoseExact", characters && characters->ExactPose(frame) },

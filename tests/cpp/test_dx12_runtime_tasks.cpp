@@ -1042,3 +1042,12 @@ TEST_CASE("Dynamic caster envelopes retain transformed geometry conservatively",
     CHECK_FALSE(uncertain.Valid());
     CHECK(uncertain.Pack().lower[3] == 0.0f);
 }
+
+TEST_CASE("Player and NPC capture intervals can be independent", "[dx12][character]")
+{
+    using namespace DX12Native;
+    CHECK(ActorCaptureDue(101, 100, 1, true));
+    CHECK_FALSE(ActorCaptureDue(101, 100, 2, true));
+    CHECK(ActorCaptureDue(102, 100, 2, true));
+    CHECK_FALSE(ActorRequestCompatible(1, 1, 1, 2));
+}

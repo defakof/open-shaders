@@ -319,7 +319,7 @@ private:
 	std::atomic<bool> debugRTLights{ false };
 	bool WantsLightPreview(DX12::SCMNativeMode mode) const;
 	uint32_t fullRTQuality = DX12Native::kShadowQualityQuality;
-	uint32_t characterUpdateInterval = 1u;
+	uint32_t npcUpdateInterval = 1u, playerUpdateInterval = 1u;
 	std::atomic<uint32_t> runtimeUnificationRadius{ DX12Native::kDefaultRuntimeUnificationRadius };
 	std::atomic<uint32_t> preparedExclusionRadius{ DX12Native::kDefaultPreparedExclusionRadius };
 	std::atomic<bool> additivePreparedEmission{ true };

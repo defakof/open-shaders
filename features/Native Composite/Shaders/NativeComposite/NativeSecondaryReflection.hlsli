@@ -217,19 +217,26 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
 {
     radiance=0;
     if(lightCount>SecondaryMaxLightCount)return false;
-    const bool actor=partCount!=0u&&instance==0u;
+    const bool actor=instance==0u;
+    const bool player=instance==1u;
     uint part, positionOffset=0u, indexOffset=0u;
     if(actor){
-        if(primitive>=triangleCount||vertexCount==0u)return false;
+        if(partCount==0u||primitive>=triangleCount||vertexCount==0u)return false;
         part=CharacterIndices.Load(triangleCount*12u+primitive*4u);
         if(part>=partCount)return false;
+    }else if(player){
+        vertexCount=PlayerVertexCount;
+        if(PlayerPartCount==0u||primitive>=PlayerTriangleCount||vertexCount==0u)return false;
+        const uint localPart=PlayerIndices.Load(PlayerTriangleCount*12u+primitive*4u);
+        if(localPart>=PlayerPartCount)return false;
+        part=partCount+localPart;
     }else{
-        uint mover=instance-(partCount!=0u?1u:0u);
+        uint mover=instance-2u;
         if(mover>=moverCount)return false;
         uint4 row=CharacterMoverGeometry.Load4(mover*16u);
         positionOffset=row.x;indexOffset=row.y;vertexCount=row.z;
         if(vertexCount==0u||primitive>=row.w/3u)return false;
-        part=partCount+mover;
+        part=partCount+PlayerPartCount+mover;
     }
     Binding binding=CharacterBindings[part];
     if(binding.materialIndex==0xffffffffu||(binding.flags&(SurfaceMissingBaseTexturesBinding|512u))!=0u||
@@ -244,6 +251,7 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
     }
     uint3 ix;
     [branch]if(actor)ix=CharacterIndices.Load3(primitive*12u);
+    else if(player)ix=PlayerIndices.Load3(primitive*12u);
     else ix=CharacterMoverGeometry.Load3(indexOffset+primitive*12u);
     if(any(ix>=vertexCount))return false;
     NativeMaterialTriangle triData=(NativeMaterialTriangle)0;
@@ -257,6 +265,13 @@ bool ShadeNativeCharacterSecondary(uint instance,uint primitive,float2 bary,bool
             triData.colors[j]=asfloat(CharacterPositions.Load4(offset+32u));
             triData.tangents[j]=asfloat(CharacterPositions.Load3(offset+48u));
             triData.bitangents[j]=asfloat(CharacterPositions.Load3(offset+60u));
+        }else if(player){
+            triData.positions[j]=asfloat(PlayerPositions.Load3(offset));
+            triData.normals[j]=asfloat(PlayerPositions.Load3(offset+12u));
+            triData.uv[j]=asfloat(PlayerPositions.Load2(offset+24u));
+            triData.colors[j]=asfloat(PlayerPositions.Load4(offset+32u));
+            triData.tangents[j]=asfloat(PlayerPositions.Load3(offset+48u));
+            triData.bitangents[j]=asfloat(PlayerPositions.Load3(offset+60u));
         }else{
             triData.positions[j]=asfloat(CharacterMoverGeometry.Load3(offset));
             triData.normals[j]=asfloat(CharacterMoverGeometry.Load3(offset+12u));

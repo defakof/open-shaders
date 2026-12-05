@@ -174,7 +174,7 @@ namespace DX12Native
         ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 527, 0, 4 + NativePBR::kGpuTextureDescriptorCapacity);
         ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1+kProjectedTextureCapacity,530,0,5+NativePBR::kGpuTextureDescriptorCapacity);
         ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,NativePBR::kGpuTextureDescriptorCapacity,4,1,kCharacterTextureOffset);
-        CD3DX12_ROOT_PARAMETER parameters[25];
+        CD3DX12_ROOT_PARAMETER parameters[28];
         parameters[0].InitAsShaderResourceView(0);
         parameters[1].InitAsDescriptorTable(6, ranges);
         parameters[2].InitAsShaderResourceView(2);
@@ -200,6 +200,9 @@ namespace DX12Native
         parameters[22].InitAsShaderResourceView(0,2);
         parameters[23].InitAsConstants(2,0,2);
         parameters[24].InitAsShaderResourceView(1,2);
+        parameters[25].InitAsShaderResourceView(517,1);
+        parameters[26].InitAsShaderResourceView(518,1);
+        parameters[27].InitAsConstants(3,1,1);
         winrt::com_ptr<ID3D12RootSignature> pr, ir;
         winrt::com_ptr<ID3D12PipelineState> pp, ip;
         winrt::com_ptr<ID3D12Fence> fence;
@@ -370,6 +373,7 @@ namespace DX12Native
             device->CreateShaderResourceView(nullptr,&accelerationView,cpu(kCharacterSceneDescriptor));
             const auto characterView = slot->characters ? slot->characters->Reflections() : CharacterCasterFrame::ReflectionView{};
             const auto* actor = characterView.actor;
+            const auto* player = characterView.player;
             const auto& actorEvaluation = characterView.evaluation ? *characterView.evaluation : sceneEvaluation;
             actorEvaluation.WriteTextureViews(device, cpu(kCharacterTextureOffset));
             const auto projection=slot->screenSpaceReflections && slot->material->projection && slot->material->projectionLookup &&
@@ -450,6 +454,10 @@ namespace DX12Native
             cmd->SetComputeRootShaderResourceView(19,actorEvaluation.records->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(20,actorEvaluation.bindings->GetGPUVirtualAddress());
             cmd->SetComputeRootShaderResourceView(21,characterView.movers?characterView.movers->GetGPUVirtualAddress():materialAddress);
+            cmd->SetComputeRootShaderResourceView(25,player?player->positions->GetGPUVirtualAddress():materialAddress);
+            cmd->SetComputeRootShaderResourceView(26,player?player->indices->GetGPUVirtualAddress():materialAddress);
+            const uint32_t playerCounts[]{player?player->vertices:0u,player?player->triangles:0u,player?player->parts:0u};
+            cmd->SetComputeRoot32BitConstants(27,3,playerCounts,0);
             TransitionProjectionViews(cmd,projection.get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if(timingSample) slot->timing.Begin(cmd);
             cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
