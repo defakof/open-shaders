@@ -799,6 +799,7 @@ namespace DX12Native
             return bytes;
         }
         uint64_t PublishedActorRecords() const { return publishedActorRecords; }
+        uint64_t EarlyActorRecords() const { return earlyActorRecords; }
         uint64_t ActorSnapshotBytes() const {
             uint64_t bytes = 0;
             for (const auto& group : actorGroups) if (group.actorJob) bytes += group.actorJob->snapshotBytes;
@@ -1161,8 +1162,17 @@ namespace DX12Native
         }
 
     public:
-        // Called before shadow rendering to overlap owned-pose preparation
-        // with rasterization. Final admission still occurs at opaque ready.
+        // Submit completed owned pose jobs early; combined caster authority stays at opaque ready.
+        void CollectPreparedActors(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
+        {
+            if (!scope || GraphicsBackend::NativeDeviceLost()) return;
+            const auto prior = publishedActorRecords;
+            CollectActor(backend, frame, scope, playerInterval, actorGroups[1]);
+            CollectActor(backend, frame, scope, npcInterval, actorGroups[0]);
+            earlyActorRecords += publishedActorRecords - prior;
+        }
+
+        // Snapshot owned poses before shadow rendering.
         void PrepareActors(const GraphicsBackend& backend, uint32_t frame, uint32_t scope, uint32_t npcInterval, uint32_t playerInterval)
         {
             // Prefer a fresh player pose when both groups request admission.
@@ -1624,7 +1634,7 @@ namespace DX12Native
         uint64_t nextPoseRevision = 0, cancelledActorRecords = 0, approximateActorRecords = 0;
         uint64_t actorCaptureAdmissionSkips = 0, rigidCaptureAdmissionSkips = 0, actorCaptureMemorySkips = 0;
         uint64_t rigidMeshHits = 0, rigidMeshMisses = 0, rigidBlasReuses = 0, rigidBlasTransformReuses = 0, rigidRevisionInvalidations = 0;
-        uint64_t asyncActorRecords = 0, deferredActorRecords = 0, staleActorRecords = 0, publishedActorRecords = 0;
+        uint64_t asyncActorRecords = 0, deferredActorRecords = 0, staleActorRecords = 0, publishedActorRecords = 0, earlyActorRecords = 0;
         CharacterMaterialWorker moverMaterialWorker;
         VideoMemoryBudget budget;
         winrt::com_ptr<ID3D12RootSignature> root;

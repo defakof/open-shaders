@@ -266,14 +266,19 @@ void DX12NativeScene::PreShadowMaps()
 	}
 	if (backend) {
 		globals::features::nativeLLF.ObserveFrame(grid, scope, frame, backend->d3d12Device.get());
+		if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
+		const bool actorContext = !globals::state->isMapMenuOpen && !globals::state->nativeFirstPersonDepth &&
+			!(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections));
+		if (actorContext) {
+			characterCasters->CollectPreparedActors(*backend, frame, scope, npcUpdateInterval, playerUpdateInterval);
+			characterCasters->PrepareActors(*backend, frame, scope, npcUpdateInterval, playerUpdateInterval);
+		}
 		NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
 		PrepareFullNativeDirect(frame);
 		if (grid)
 			nativeWater.Update(*grid, globals::d3d::device, globals::d3d::context, frame);
-		if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
-		if (!globals::state->isMapMenuOpen && !globals::state->nativeFirstPersonDepth &&
-			!(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)))
-			characterCasters->PrepareActors(*backend, frame, scope, npcUpdateInterval, playerUpdateInterval);
+		if (actorContext)
+			characterCasters->CollectPreparedActors(*backend, frame, scope, npcUpdateInterval, playerUpdateInterval);
 	}
 	if (grid && acceleration.Start(globals::d3d::device, globals::d3d::context))
 		acceleration.Request(std::move(grid));
@@ -488,6 +493,8 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 			return;
 	}
 	if (!opaqueReady) {
+		if (characterCasters && renderOwnerThread.load(std::memory_order_acquire) == GetCurrentThreadId())
+			characterCasters->CollectPreparedActors(*backend, frame, CurrentAttachedScope(), npcUpdateInterval, playerUpdateInterval);
 		PrepareFullNativeDirect(frame);
 		return;
 	}
@@ -2684,6 +2691,7 @@ json DX12NativeScene::GetStatus() const
 			{ "recordedRigidGpuBytes", DX12Native::NativeCharacterCasters::RecordedRigidGpuBytes() },
 			{ "residentRigidBlasBytes", characterCasters ? characterCasters->ResidentRigidBlasBytes() : 0ull },
 			{ "publishedActorRecords", characterCasters ? characterCasters->PublishedActorRecords() : 0ull },
+			{ "earlyActorRecords", characterCasters ? characterCasters->EarlyActorRecords() : 0ull },
 			{ "actorSnapshotBytes", characterCasters ? characterCasters->ActorSnapshotBytes() : 0ull },
 			{ "pendingActorCpuBytes", DX12Native::NativeCharacterCasters::PendingActorBytes() },
 			{ "pendingRigidCpuBytes", DX12Native::NativeCharacterCasters::PendingRigidBytes() },

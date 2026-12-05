@@ -120,7 +120,10 @@ class ArchitectureLintTests(unittest.TestCase):
     def test_native_cube_processing_is_staged_as_dxil(self):
         cmake = (ROOT / "cmake/DX12NativeComposite.cmake").read_text(encoding="utf-8")
         shader = (ROOT / "features/Native Composite/Shaders/NativeComposite/NativeCubemapFilter.hlsl6").read_text(encoding="utf-8")
-        self.assertIn("NativeCubemapHistory NativeCubemapFilter", cmake)
+        manifest = (ROOT / "cmake/NativeDXILManifest.cmake").read_text(encoding="utf-8")
+        self.assertIn("foreach(_shader IN LISTS NATIVE_COMPOSITE_SHADER_NAMES)", cmake)
+        for name in ("NativeCubemapHistory", "NativeCubemapDetectLighting", "NativeCubemapFilter"):
+            self.assertIn(name, manifest.split())
         self.assertIn("set(_full_native_entry historyMain)", cmake)
         self.assertIn("void historyMain(", shader)
         self.assertIn("void main(", shader)
@@ -128,10 +131,13 @@ class ArchitectureLintTests(unittest.TestCase):
     def test_native_payload_is_verified_and_protected_during_shader_only_sync(self):
         verification = (ROOT / "cmake/VerifyAioPayload.cmake").read_text(encoding="utf-8")
         sync = (ROOT / "cmake/SyncShaderDeploy.cmake").read_text(encoding="utf-8")
-        for path in ("DX12NativeScene/CharacterSkinning.dxil", "NativeComposite/NativeCubemapHistory.dxil",
-                     "NativeComposite/NativeCubemapFilter.dxil"):
-            self.assertIn(f'"Shaders/{path}"', verification)
-            self.assertIn(f'"{path}"', sync)
+        manifest = (ROOT / "cmake/NativeDXILManifest.cmake").read_text(encoding="utf-8")
+        self.assertIn('"DX12NativeScene/CharacterSkinning.dxil"', manifest)
+        self.assertIn('"NativeComposite/${_native_shader}.dxil"', manifest)
+        self.assertIn("NativeDXILManifest.cmake", verification)
+        self.assertIn("NativeDXILManifest.cmake", sync)
+        self.assertIn('list(APPEND _required "Shaders/${_native}")', verification)
+        self.assertIn("set(_excluded_shader_relpaths ${NATIVE_DXIL_RELATIVE_PATHS})", sync)
         for name in ("NativeLLF", "NativeIBL", "NativeCubemaps", "NativePBR"):
             self.assertIn(f'"Shaders/Features/{name}.ini"', verification)
         self.assertIn('"Shaders/Common/FullNativeInput.hlsli"', verification)
