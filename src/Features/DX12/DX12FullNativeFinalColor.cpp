@@ -209,6 +209,7 @@ namespace DX12Native
 			submitted = true;
 			const auto ready = ++producerValue;
 			DX::ThrowIfFailed(owner.commandQueue->Signal(producer.get(), ready));
+			slot->producerQueue = owner.commandQueue;
 			slot->readyValue = ready;
 			current = slot;
 			if (slot->frame % 120u == 0u) logger::info("[D01] frame={} final color submitted fence={}", slot->frame, ready);
