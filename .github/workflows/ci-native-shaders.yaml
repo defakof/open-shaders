@@ -61,7 +61,8 @@ jobs:
               run: |
                   $ErrorActionPreference = 'Stop'
                   $build = 'build/native-shader-validation'
-                  $outputs = @('DX12NativeScene/ShadowOffload.dxil', 'DX12NativeScene/ShadowRTQuality.dxil', 'DX12NativeScene/ShadowRTPerformance.dxil', 'NativeComposite/CompositeOffload.dxil', 'NativeComposite/CompositeRTQuality.dxil', 'NativeComposite/CompositeRTPerformance.dxil')
+                  $outputs = @(Get-Content (Join-Path $build 'runtime-dxil.txt'))
+                  if ($outputs.Count -eq 0) { throw 'Native runtime shader manifest is empty' }
                   $before = @{}
                   foreach ($output in $outputs) {
                       $before[$output] = (Get-FileHash (Join-Path $build $output)).Hash

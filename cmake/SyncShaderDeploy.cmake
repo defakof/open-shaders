@@ -22,24 +22,23 @@ set(_excluded_shader_relpaths)
 if(EXCLUDE_NATIVE_DXIL)
     list(
         APPEND _excluded_shader_relpaths
-        "DX12NativeScene/ShadowOffload.dxil"
-        "DX12NativeScene/ShadowRTQuality.dxil"
-        "DX12NativeScene/ShadowRTPerformance.dxil"
-        "DX12NativeScene/ShadowRTQualitySlices.dxil"
-        "DX12NativeScene/ShadowRTPerformanceSlices.dxil"
         "DX12NativeScene/CharacterSkinning.dxil"
-        "NativeComposite/CompositeOffload.dxil"
-        "NativeComposite/CompositeRTQuality.dxil"
-        "NativeComposite/CompositeRTPerformance.dxil"
         "NativeComposite/NativePBRProbe.dxil"
+        "NativeComposite/NativePBRScreenProbeV2.dxil"
         "NativeComposite/NativeSnowCoverageBake.dxil"
-        "NativeComposite/NativePBRScreenProbe.dxil"
-        "NativeComposite/DirectLighting.dxil"
+        "NativeComposite/DirectLightingV2.dxil"
+        "NativeComposite/NativeFogRadiance.dxil"
         "NativeComposite/NativeDiffuseSH.dxil"
-        "NativeComposite/NativeIndirectLighting.dxil"
+        "NativeComposite/NativeIndirectLightingV2.dxil"
         "NativeComposite/NativeCubemapHistory.dxil"
+        "NativeComposite/NativeCubemapDetectLighting.dxil"
         "NativeComposite/NativeCubemapFilter.dxil"
+        "NativeComposite/NativeWaterSSR.dxil"
         "NativeComposite/CompositeFullNative.dxil"
+        "NativeComposite/NativeRCAS.dxil"
+        "NativeComposite/NativeRainComposite.dxil"
+        "NativeComposite/NativeISRefraction.dxil"
+        "NativeComposite/CompositeNativeForward.dxil"
     )
 endif()
 

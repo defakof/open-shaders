@@ -87,7 +87,7 @@ namespace DX12Native
 					}
 				}
 			}
-			if (slot != current) {
+			if (slot != current && slot.use_count() == 1) {
 				slot->material.reset();
 				slot->characters.reset();
 				slot->clusters.reset();

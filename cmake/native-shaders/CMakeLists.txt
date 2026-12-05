@@ -20,6 +20,12 @@ add_custom_target(
     DEPENDS DX12NativeShadowDXIL DX12NativeCompositeDXIL
 )
 
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/runtime-dxil.txt" "")
+foreach(_output IN LISTS _shadow_outputs _native_composite_outputs)
+    file(RELATIVE_PATH _relative "${CMAKE_CURRENT_BINARY_DIR}" "${_output}")
+    file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/runtime-dxil.txt" "${_relative}\n")
+endforeach()
+
 # Compile the v2 producer/consumer storage primitives in isolation. This
 # deliberately does not stage a runtime DXIL file or activate a second pool.
 set(_specialized_test "${NATIVE_SHADER_SOURCE_ROOT}/tests/shaders/NativeSpecializedMaterialValidation.hlsl")
