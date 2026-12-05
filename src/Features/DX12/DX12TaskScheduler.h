@@ -412,6 +412,7 @@ namespace DX12
 		std::array<size_t, kTaskLaneCount> reserved{};
 		std::unordered_map<uint64_t, TaskLane> reservations;
 		uint64_t nextReservation = 0;
+		std::atomic<uint64_t> capacityGeneration{0};
 		std::array<TaskLaneStats, kTaskLaneCount> counters{};
 		size_t cursor = 0;
 		unsigned runners = 0, active = 0, peakActive = 0;

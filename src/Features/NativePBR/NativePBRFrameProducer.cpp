@@ -221,7 +221,7 @@ void NativePBR::FrameProducer::Dispatch(const GraphicsBackend& backend, std::sha
 	probe->Dispatch(backend, std::move(raster), std::move(scene), frame, width, height, true, true, collectCoverage,
 		materialPolicy, extended.warp != 0, extended.shadows != 0,
 		globals::state->GetMaterialMipBias(Util::GetTemporal()), std::move(projected), std::move(rawInputs), quality,
-		globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr, std::move(acquisition), geometryOwner, fresnel, wetness);
+		std::move(acquisition), geometryOwner, fresnel, wetness);
 }
 
 bool NativePBR::FrameProducer::PublishProjection(const GraphicsBackend& backend, DX12Native::MaterialFrameContract::RasterIdentityStamp stamp,

@@ -10,6 +10,7 @@
 #include "Utils/RuntimeTaskGate.h"
 #include "Features/DX12/CharacterPreparationPolicy.h"
 #include "Features/DX12/AccelerationBatchPolicy.h"
+#include "Features/DX12/DX12MaterialSnapshotBudget.h"
 #include "Features/DX12/NativeWorldClusterMask.h"
 #include "Features/DX12/NativeCasterBounds.h"
 #include "Features/DX12/DX12NativeLightRecords.h"
@@ -1137,3 +1138,23 @@ TEST_CASE("Compacted bottom levels pack at aligned offsets only when they commit
 	CHECK(PlanCompaction({}, 256, kPage, kPage).offsets.empty());
 }
 
+
+TEST_CASE("Native material snapshot bytes follow publication ownership", "[dx12][material]")
+{
+    DX12::MaterialSnapshotBudget budget;
+    auto lease=budget.TryAcquire(budget.kLimit-16);
+    REQUIRE(lease);
+    CHECK_FALSE(budget.TryAcquire(17));
+    auto second=budget.TryAcquire(16);
+    REQUIRE(second);
+    CHECK(budget.Bytes()==budget.kLimit);
+    auto consumer=lease;
+    lease.reset();
+    CHECK(budget.Bytes()==budget.kLimit);
+    const auto generation=budget.Generation();
+    consumer.reset();
+    CHECK(budget.Bytes()==16);
+    CHECK(budget.Generation()==generation+1);
+    second.reset();
+    CHECK(budget.Bytes()==0);
+}

@@ -15,7 +15,8 @@
 #include "Features/NativePBR/SpecializedMaterialAbi.h"
 #include "../../../package/Shaders/Common/NativeShadowRT.hlsli"
 #include "Utils/FileSystem.h"
-#include "Utils/RuntimeTaskGate.h"
+#include "DX12TaskScheduler.h"
+#include "DX12MaterialSnapshotBudget.h"
 #include <atomic>
 #include <unordered_map>
 #include <unordered_set>
@@ -154,7 +155,8 @@ namespace DX12Native
 		std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> rasterCatalog;
 		std::vector<Source> rasterSources;
 		uint64_t nextRasterRevision = 0;
-		std::weak_ptr<Util::RuntimeTaskGate> blockedRasterGate;
+		DX12::MaterialSnapshotBudget rasterSnapshotBudget;
+		std::weak_ptr<DX12::TaskScheduler> blockedRasterGate;
 		uint64_t blockedRasterGeneration = 0;
 		uint32_t rasterCacheScope = 0, lastRasterFailure = UINT32_MAX;
 		uint64_t publishedRetirementRevision=0;
@@ -212,7 +214,7 @@ namespace DX12Native
 			return result;
 		}
 
-		void QueueRasterPreparation(const GraphicsBackend& backend, const std::shared_ptr<Util::RuntimeTaskGate>& gate,
+		void QueueRasterPreparation(const GraphicsBackend& backend, const std::shared_ptr<DX12::TaskScheduler>& gate,
 			uint32_t scope, uint32_t frame, std::span<const Source> sources,
 			std::shared_ptr<const Eval> seed, std::shared_ptr<const NativePBR::MaterialCatalogSnapshot> catalog, const AccelerationWorker* geometryOwner)
 		{
@@ -227,7 +229,8 @@ namespace DX12Native
 			}
 			// A saturated scheduler is not a missing material revision. Wait for
 			// its coalesced capacity permission before rebuilding the input batch.
-			if (blockedRasterGate.lock()==gate && blockedRasterGeneration==gate->CapacityGeneration()) return;
+			const auto capacityGeneration = [&] { return gate->CapacityGeneration() + rasterSnapshotBudget.Generation(); };
+			if (blockedRasterGate.lock()==gate && blockedRasterGeneration==capacityGeneration()) return;
 			uint64_t snapshotBytes = 0;
 			std::unordered_set<const DX12::PreparedMaterialSource*> accountedSources;
 			const auto account = [&](std::span<const Source> values) {
@@ -242,21 +245,32 @@ namespace DX12Native
 			const auto ownedRows=MapRasterSources(ownedSources,rasterSources);
 			account(ownedSources);
 			if (rasterCacheScope == scope) account(rasterSources);
-			const auto admission=gate->TryReserveDetailed(Util::RuntimePreparationLane::Material, snapshotBytes);
-			TracyPlot("NativePBR::AdmittedSnapshotBytes", int64_t(gate->SnapshotBytes()));
-			if (!admission.id) {
+			// Reserve queue capacity before materializing the job. The byte lease
+			// is retained by the resulting native material publication.
+			uint64_t reservation=gate->TryReserve(DX12::TaskLane::ScenePrepare);
+			if (!reservation) {
 				blockedRasterGate=gate;
-				blockedRasterGeneration=admission.capacityGeneration;
-				if (admission.status!=Util::RuntimeReservationStatus::AwaitingCapacity) lastRasterFailure=frame;
+				blockedRasterGeneration=capacityGeneration();
 				return;
 			}
-			blockedRasterGate.reset();
-			uint64_t reservation=admission.id;
 			const SKSE::stl::scope_exit cancelReservation([&]() noexcept {
 				if (reservation) (void)gate->CompleteReservation(reservation);
 			});
+			auto snapshotMemory=rasterSnapshotBudget.TryAcquire(snapshotBytes);
+			TracyPlot("NativePBR::AdmittedSnapshotBytes", int64_t(rasterSnapshotBudget.Bytes()));
+			if (!snapshotMemory) {
+				(void)gate->CompleteReservation(reservation);
+				reservation=0;
+				if (snapshotBytes > DX12::MaterialSnapshotBudget::kLimit) lastRasterFailure=frame;
+				else {
+					blockedRasterGate=gate;
+					blockedRasterGeneration=capacityGeneration();
+				}
+				return;
+			}
+			blockedRasterGate.reset();
 			auto job=std::make_shared<RasterPreparation>();
-			job->snapshotMemory = admission.snapshotOwnership;
+			job->snapshotMemory = std::move(snapshotMemory);
 			job->requestedSources.assign(sources.begin(), sources.end());
 			job->scope=scope; job->queuedFrame=frame; job->revision=++nextRasterRevision; job->catalog=std::move(catalog);
 			job->retirementRevision=retirement;
@@ -320,9 +334,12 @@ namespace DX12Native
 			// Even a frame with no acquired material metadata needs an explicit
 			// invalid-material publication, not a failed raster submission.
 			std::weak_ptr<RasterPreparation> weak=job;
-			if (!gate->CompleteReservation(reservation,[weak,device=backend.d3d12Device] {
+			if (!gate->CompleteReservation(reservation,[weak,device=backend.d3d12Device, gate] {
 				const auto retained=weak.lock();
-				if (!retained || !retained->authority->Begin(retained->ticket)) return;
+				if (!retained || !retained->authority->Begin(retained->ticket)) {
+					gate->RecordCancellation(DX12::TaskLane::ScenePrepare);
+					return;
+				}
 				ZoneScopedN("NativePBR::PrepareRasterDependencies");
 				try {
 					const Eval::TextureCache empty;
@@ -345,9 +362,10 @@ namespace DX12Native
 					if (!retained->result) retained->failure="Raster residency budget or recipe preparation unavailable";
 				} catch (const std::exception& e) { retained->failure=e.what(); }
 				catch (...) { retained->failure="Raster material preparation failed"; }
-				if (retained->result)
+				if (retained->result) {
 					(void)retained->authority->Publish(retained->ticket, kCpuPrepared, 0u, retained->result);
-				else
+					gate->RecordPublication(DX12::TaskLane::ScenePrepare);
+				} else
 					(void)retained->authority->Publish(retained->ticket, 0u, 0u, {});
 			})) return;
 			reservation=0;
@@ -859,7 +877,6 @@ namespace DX12Native
 		void Dispatch(const GraphicsBackend& backend,std::shared_ptr<const RasterFrame> raster,
 			std::shared_ptr<const TopLevel> scene,uint32_t frame,uint32_t width,uint32_t height,bool fullResolution,bool continuous=false,bool collectStats=false,uint32_t materialPolicy=0,bool parallaxWarpFixEnabled=false,bool parallaxShadowEnabled=false,float mipBias=0.0f,std::shared_ptr<const ProjectedInputFrame> projection=nullptr,
 			std::shared_ptr<const NativePBR::RawInputFrame> rawInputs=nullptr, uint32_t quality = kShadowQualityQuality,
-			std::shared_ptr<Util::RuntimeTaskGate> taskGate=nullptr,
 			std::shared_ptr<Acquisition::Coordinator> authority=nullptr, const AccelerationWorker* geometryOwner=nullptr, NativePBR::FresnelPolicy fresnel={}, NativePBR::WetnessPolicy wetness={})
 		{
 			if (rasterAuthority != authority) {
@@ -1037,7 +1054,7 @@ namespace DX12Native
 									if (sources[i] && rasterRemap[i]==UINT32_MAX) return true;
 								return false;
 							}())
-						QueueRasterPreparation(backend,taskGate,scope,frame,sources,desiredSeed,catalog,geometryOwner);
+						QueueRasterPreparation(backend,DX12::GetTaskScheduler(),scope,frame,sources,desiredSeed,catalog,geometryOwner);
 					if (trace) {
 						if (selectedRaster && selectedRaster->failedTextures) {
 							for (const auto& [reason,count]:selectedRaster->failureReasons)
