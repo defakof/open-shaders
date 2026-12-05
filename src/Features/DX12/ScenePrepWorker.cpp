@@ -38,6 +38,8 @@
 #include <ankerl/unordered_dense.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <condition_variable>
 #include <stdexcept>
 #include <cmath>
@@ -61,6 +63,9 @@ namespace DX12
 		constexpr uint64_t kMaxTileGeometryBytes = 48ull * 1024 * 1024;
 		constexpr uint64_t kMaxDecodedCacheBytes = 48ull * 1024 * 1024;
 		constexpr uint64_t kMaxCapturedMeshBytes = 96ull * 1024 * 1024;
+		constexpr uint64_t kJobReservation = kMaxCapturedMeshBytes + 3 * kMaxDecodedCacheBytes + kMaxTileGeometryBytes;
+		constexpr uint64_t kSharedModelCacheBytes = 96ull * 1024 * 1024;
+		constexpr size_t kMaxRetiredModelRoots = 8;
 		constexpr size_t kMaxCapturedShapes = 8192;
 		constexpr uint32_t kInteriorReuseLifetimeMs = 2000;
 		constexpr uint32_t kMaxSceneGraphDepth = 32;
@@ -421,7 +426,7 @@ namespace DX12
 			if (a_obj->GetControllers() != nullptr) {
 				uint32_t ignored = 0;
 				RecordRejection(a_out.rejections, ignored, "controlled scene subtree");
-				a_out.missing.emplace_back(-1, "controlled scene subtree");
+				if (a_out.missing.size() < kMaxMissingShapes) a_out.missing.emplace_back(-1, "controlled scene subtree");
 				return;
 			}
 			const auto currentTransform = ComposeAffine(a_parentTransform, FromNiTransform(a_obj->local));
@@ -443,14 +448,21 @@ namespace DX12
 			if (status == GeometryInspectResult::Rejected) {
 				uint32_t ignored = 0;
 				RecordRejection(a_out.rejections, ignored, rejectReason);
-				a_out.missing.emplace_back(int32_t(ordinal), std::string(rejectReason));
+				if (a_out.missing.size() < kMaxMissingShapes) a_out.missing.emplace_back(int32_t(ordinal), std::string(rejectReason));
 				return;
 			}
 			const auto rows = TransformToRows3x4(currentTransform);
 			if (!IsInvertibleTransform3x4(rows)) {
 				uint32_t ignored = 0;
 				RecordRejection(a_out.rejections, ignored, "invalid NIF transform");
-				a_out.missing.emplace_back(int32_t(ordinal), "invalid NIF transform");
+				if (a_out.missing.size() < kMaxMissingShapes) a_out.missing.emplace_back(int32_t(ordinal), "invalid NIF transform");
+				return;
+			}
+			const uint64_t predicted = 128ull + uint64_t(extracted.vertexCount) * sizeof(float3) + uint64_t(extracted.indexCount) * sizeof(uint32_t);
+			if (a_out.bytes >= kMaxDecodedCacheBytes || predicted > kMaxDecodedCacheBytes - a_out.bytes) {
+				uint32_t ignored = 0;
+				RecordRejection(a_out.rejections, ignored, "model extraction byte budget");
+				if (a_out.missing.size() < kMaxMissingShapes) a_out.missing.emplace_back(int32_t(ordinal), "model extraction byte budget");
 				return;
 			}
 			auto mesh = std::make_shared<CachedDecodedMesh>();
@@ -459,7 +471,7 @@ namespace DX12
 					mesh->positions, mesh->indices)) {
 				uint32_t ignored = 0;
 				RecordRejection(a_out.rejections, ignored, "invalid decoded mesh data");
-				a_out.missing.emplace_back(int32_t(ordinal), "invalid decoded mesh data");
+				if (a_out.missing.size() < kMaxMissingShapes) a_out.missing.emplace_back(int32_t(ordinal), "invalid decoded mesh data");
 				return;
 			}
 			mesh->bytes = uint64_t(mesh->positions.size()) * sizeof(float3) +
@@ -717,6 +729,11 @@ namespace DX12
 	struct ScenePrepWorker::State
 	{
 		explicit State(std::shared_ptr<TaskScheduler> executor) : scheduler(std::move(executor)) {}
+		std::array<RE::NiPointer<RE::NiObject>, kMaxRetiredModelRoots> retired;
+		size_t retiredCount = 0;
+		std::vector<std::shared_ptr<Work>> parked;
+		std::unordered_map<std::string, std::shared_ptr<const CachedModelExtraction>> modelCache;
+		uint64_t modelCacheBytes = 0, modelDemands = 0, modelCacheHits = 0, releasedRoots = 0;
 		std::shared_ptr<TaskScheduler> scheduler;
 		mutable std::mutex mutex;
 		std::condition_variable finished;
@@ -741,7 +758,6 @@ namespace DX12
 		const int64_t started = Util::GetQpcTicks();
 		std::atomic<bool> canceled{ false };
 		bool done = false;  // owner->mutex
-		std::vector<RE::NiPointer<RE::NiObject>> retired;
 		std::vector<DecodeInput> decodeInputs;
 		std::atomic<size_t> decodeRemaining{ 0 };
 		std::atomic<bool> decodeFailed{ false };
@@ -751,8 +767,8 @@ namespace DX12
 		double highX = -lowX, highY = -lowY;
 		bool budgetExceeded = false;
 		std::vector<InteriorPreparationBatch::BoundedShape> batchShapes;
-		std::unordered_map<std::string, std::shared_ptr<const CachedModelExtraction>> modelCache;
-		uint64_t modelCacheBytes = 0;
+		std::string lastModelPath;
+		std::shared_ptr<const CachedModelExtraction> lastModel;
 		size_t nextPlacement = 0;
 
 		Work(std::shared_ptr<State> state, ScenePrepRequest input) :
@@ -781,7 +797,7 @@ namespace DX12
 			request.unattachedPlacements.clear();
 			request.interiorBatch.reset();
 			decodeInputs.clear();
-			modelCache.clear();
+			lastModel.reset();
 			batchShapes.clear();
 			emittedIdentities.clear();
 			if (Canceled())
@@ -1053,6 +1069,12 @@ namespace DX12
 				if (const auto it = rawCache.find(sliceKey); it != rawCache.end()) {
 					decoded = it->second;
 				} else {
+					const uint64_t predicted = uint64_t(attached.mesh->vertexCount) * sizeof(float3) + uint64_t(attached.mesh->indices.size()) * sizeof(uint32_t);
+					if (predicted > kMaxDecodedCacheBytes) {
+						RecordRejection(pub.rejectionReasons, pub.failedShapes, "mesh decode byte budget");
+						budgetExceeded = true;
+						continue;
+					}
 					auto fresh = std::make_shared<CachedDecodedMesh>();
 					if (!DecodeRawMeshBuffers(
 							attached.mesh->vertices.data(), attached.mesh->vertexCount, attached.mesh->stride,
@@ -1079,6 +1101,22 @@ namespace DX12
 			ContinueModels();
 		}
 
+		std::string ModelKey(const std::string& path) const
+		{
+			return std::string(request.includeMaterials ? "material:" : "geometry:") + path;
+		}
+
+		std::shared_ptr<const CachedModelExtraction> FindModel(const std::string& path)
+		{
+			if (lastModel && lastModelPath == path) return lastModel;
+			std::scoped_lock lock(owner->mutex);
+			if (Canceled()) return {};
+			const auto found = owner->modelCache.find(ModelKey(path));
+			if (found == owner->modelCache.end()) return {};
+			++owner->modelCacheHits;
+			return found->second;
+		}
+
 		void ContinueModels()
 		{
 			ZoneScopedN("DX12::Preparation::PlaceModels");
@@ -1089,14 +1127,21 @@ namespace DX12
 					Finish();
 					return;
 				}
+				auto& pub = result.publication;
+				if (pub.shapes.size() >= kMaxTileShapes || pub.geometryBytes >= kMaxTileGeometryBytes) {
+					budgetExceeded = true;
+					RecordRejection(pub.rejectionReasons, pub.failedShapes, "tile budget exhausted before model acquisition");
+					Finalize();
+					return;
+				}
 				const auto& placement = request.unattachedPlacements[nextPlacement];
-				const auto cached = modelCache.find(placement.nifPath);
-				if (cached == modelCache.end()) {
+				const auto cached = FindModel(placement.nifPath);
+				if (!cached) {
 					if (!Schedule(TaskLane::SceneModel, [](Work& work) { work.ExtractModel(); }))
 						Fail("Scene model acquisition continuation unavailable");
 					return;
 				}
-				IntegrateModel(placement, cached->second);
+				IntegrateModel(placement, cached);
 				++nextPlacement;
 				++processed;
 			}
@@ -1110,10 +1155,18 @@ namespace DX12
 
 		void ExtractModel()
 		{
-			// Only this lane touches the model database or retained scene graph.
 			const auto& placement = request.unattachedPlacements[nextPlacement];
-			std::shared_ptr<const CachedModelExtraction> extraction;
-			{
+			auto extraction = FindModel(placement.nifPath);
+			if (!extraction) {
+				{
+					std::scoped_lock lock(owner->mutex);
+					// The serial SceneModel lane owns admission; an owner-thread pump resumes parked jobs.
+					if (owner->retiredCount == kMaxRetiredModelRoots) {
+						owner->parked.push_back(shared_from_this());
+						return;
+					}
+					++owner->modelDemands;
+				}
 				auto fresh = std::make_shared<CachedModelExtraction>();
 				RE::BSModelDB::DBTraits::ArgsType args{};
 				args.LODmult = 0;
@@ -1122,36 +1175,48 @@ namespace DX12
 				args.unk9 = false;
 				args.unkA = false;
 				args.postProcess = false;
-				// Reserve before obtaining the retained engine object.
-				if (retired.size() == retired.capacity())
-					retired.reserve(std::max<size_t>(16, retired.capacity() * 2));
-				RE::NiPointer<RE::NiNode> modelRoot;
-				ZoneScopedN("DX12::Preparation::DemandModel");
-				const auto err = RE::BSModelDB::Demand(placement.nifPath.c_str(), modelRoot, args);
-				if (modelRoot)
-					retired.emplace_back(modelRoot.get());
-				if (err != RE::BSResource::ErrorCode::kNone || !modelRoot) {
-					uint32_t ignored = 0;
-					RecordRejection(fresh->rejections, ignored, "NIF unavailable or unsupported");
-					fresh->missing.emplace_back(-1, "NIF unavailable or unsupported");
-				} else {
-					uint32_t ordinal = 0;
-					WalkDemandModelSubtree(modelRoot.get(), AffineTransform{}, ordinal, 0, *fresh, request.includeMaterials);
-					if (fresh->shapes.empty() && fresh->missing.empty()) {
+				{
+					RE::NiPointer<RE::NiNode> modelRoot;
+					// Move the last worker-held reference to the owner queue even if extraction throws.
+					const SKSE::stl::scope_exit retire([&]() noexcept {
+						if (!modelRoot) return;
+						std::scoped_lock lock(owner->mutex);
+						owner->retired[owner->retiredCount++] = RE::NiPointer<RE::NiObject>{modelRoot.get()};
+						modelRoot = RE::NiPointer<RE::NiNode>{};
+					});
+					ZoneScopedN("DX12::Preparation::DemandModel");
+					const auto err = RE::BSModelDB::Demand(placement.nifPath.c_str(), modelRoot, args);
+					if (err != RE::BSResource::ErrorCode::kNone || !modelRoot) {
 						uint32_t ignored = 0;
-						RecordRejection(fresh->rejections, ignored, "no supported opaque rigid triangles");
-						fresh->missing.emplace_back(-1, "no supported opaque rigid triangles");
+						RecordRejection(fresh->rejections, ignored, "NIF unavailable or unsupported");
+						fresh->missing.emplace_back(-1, "NIF unavailable or unsupported");
+					} else {
+						uint32_t ordinal = 0;
+						WalkDemandModelSubtree(modelRoot.get(), AffineTransform{}, ordinal, 0, *fresh, request.includeMaterials);
+						if (fresh->shapes.empty() && fresh->missing.empty()) {
+							uint32_t ignored = 0;
+							RecordRejection(fresh->rejections, ignored, "no supported opaque rigid triangles");
+							fresh->missing.emplace_back(-1, "no supported opaque rigid triangles");
+						}
 					}
 				}
 				extraction = fresh;
 				fresh->bytes += 256ull + placement.nifPath.size() + fresh->missing.size() * 96ull;
-				if (fresh->bytes <= kMaxDecodedCacheBytes - modelCacheBytes) {
-					modelCacheBytes += fresh->bytes;
-					modelCache.emplace(placement.nifPath, extraction);
+				{
+					std::scoped_lock lock(owner->mutex);
+					if (!Canceled() && fresh->bytes <= kSharedModelCacheBytes) {
+						while (!owner->modelCache.empty() && fresh->bytes > kSharedModelCacheBytes - owner->modelCacheBytes) {
+							auto old = owner->modelCache.begin();
+							owner->modelCacheBytes -= old->second->bytes;
+							owner->modelCache.erase(old);
+						}
+						if (owner->modelCache.emplace(ModelKey(placement.nifPath), extraction).second)
+							owner->modelCacheBytes += fresh->bytes;
+					}
 				}
 			}
-			// Destroy local engine references before allowing the continuation
-			// to complete and the owning thread to drain retained references.
+			lastModelPath = placement.nifPath;
+			lastModel = extraction;
 			if (!Schedule(TaskLane::ScenePrepare, [extraction = std::move(extraction)](Work& work) {
 					work.IntegrateModel(work.request.unattachedPlacements[work.nextPlacement], extraction);
 					++work.nextPlacement;
@@ -1244,13 +1309,12 @@ namespace DX12
 	ScenePrepWorker::~ScenePrepWorker()
 	{
 		Cancel();
-		{
+		for (;;) {
+			DrainRetiredObjects();
 			std::unique_lock lock(state->mutex);
-			state->finished.wait(lock, [&] {
-				return std::ranges::all_of(state->jobs, [](const auto& work) { return work->done; });
-			});
+			if (state->jobs.empty() && state->retiredCount == 0 && state->parked.empty()) break;
+			state->finished.wait_for(lock, std::chrono::milliseconds(10));
 		}
-		DrainRetiredObjects();
 	}
 
 	unsigned ScenePrepWorker::Capacity() const
@@ -1270,11 +1334,26 @@ namespace DX12
 			if (!PreparationWorkerAcceptsRequest(Capacity(), state->jobs.size()))
 				return false;
 		}
-		return HasAvailableSystemMemory(kMaxCapturedMeshBytes + 2 * kMaxDecodedCacheBytes + kMaxTileGeometryBytes);
+		return ScenePreparationMemoryBudget::Bytes() <= ScenePreparationMemoryBudget::kLimit - kJobReservation &&
+			HasAvailableSystemMemory(ScenePreparationMemoryBudget::kReserve + kJobReservation);
+	}
+
+	std::shared_ptr<void> ScenePrepWorker::ReserveCapture() const
+	{
+		return ScenePreparationMemoryBudget::TryAcquire(kJobReservation);
+	}
+
+	void ScenePrepWorker::LogMemoryStatus() const
+	{
+		std::scoped_lock lock(state->mutex);
+		logger::info("[NativeMemory] prepJobs={} parked={} retainedRoots={} releasedRoots={} modelDemands={} modelCacheHits={} modelCacheBytes={} modelCacheEntries={} prepReservedBytes={}",
+			state->jobs.size(), state->parked.size(), state->retiredCount, state->releasedRoots, state->modelDemands,
+			state->modelCacheHits, state->modelCacheBytes, state->modelCache.size(), ScenePreparationMemoryBudget::Bytes());
 	}
 
 	bool ScenePrepWorker::Enqueue(ScenePrepRequest a_request)
 	{
+		if (!a_request.preparationMemory) return false;
 		std::scoped_lock lock(state->mutex);
 		if (!PreparationWorkerAcceptsRequest(Capacity(), state->jobs.size()))
 			return false;
@@ -1288,14 +1367,12 @@ namespace DX12
 
 	std::optional<ScenePrepResult> ScenePrepWorker::Take()
 	{
-		std::vector<RE::NiPointer<RE::NiObject>> release;
 		std::optional<ScenePrepResult> result;
 		{
 			std::scoped_lock lock(state->mutex);
 			const auto found = std::ranges::find_if(state->jobs, [](const auto& work) { return work->done && !work->Canceled(); });
 			if (found == state->jobs.end())
 				return {};
-			release.swap((*found)->retired);
 			result = std::move((*found)->result);
 			state->jobs.erase(found);
 		}
@@ -1306,6 +1383,8 @@ namespace DX12
 	{
 		std::scoped_lock lock(state->mutex);
 		state->generation.fetch_add(1, std::memory_order_acq_rel);
+		state->modelCache.clear();
+		state->modelCacheBytes = 0;
 	}
 
 	void ScenePrepWorker::Cancel(SubcellKey key)
@@ -1318,18 +1397,23 @@ namespace DX12
 
 	void ScenePrepWorker::DrainRetiredObjects()
 	{
-		for (;;) {
-			std::vector<RE::NiPointer<RE::NiObject>> release;
+		std::vector<std::shared_ptr<Work>> parked;
+		{
+			std::array<RE::NiPointer<RE::NiObject>, kMaxRetiredModelRoots> release;
 			{
 				std::scoped_lock lock(state->mutex);
-				const auto found = std::ranges::find_if(state->jobs, [](const auto& work) {
-					return work->done && (work->Canceled() || !work->retired.empty());
-				});
-				if (found == state->jobs.end())
-					return;
-				release.swap((*found)->retired);
-				if ((*found)->Canceled())
-					state->jobs.erase(found);
+				release.swap(state->retired);
+				state->releasedRoots += state->retiredCount;
+				state->retiredCount = 0;
+				parked.swap(state->parked);
+				std::erase_if(state->jobs, [](const auto& work) { return work->done && work->Canceled(); });
+			}
+		}  // Engine references are destroyed on the owner thread before resuming demand.
+		for (const auto& work : parked) {
+			if (work->Canceled()) work->Finish();
+			else if (!work->Schedule(TaskLane::SceneModel, [](Work& job) { job.ExtractModel(); })) {
+				std::scoped_lock lock(state->mutex);
+				state->parked.push_back(work);
 			}
 		}
 	}

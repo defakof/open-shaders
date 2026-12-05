@@ -3,7 +3,10 @@
 
 #include "DX12Control.h"
 #include "DX12TaskScheduler.h"
+#include "SystemMemoryBudget.h"
+#include <Psapi.h>
 #include "Features/NativePBR/MaterialCatalog.h"
+#include "Features/NativePBR/NativeTextureSubstitution.h"
 #include "DX12NativeScene.h"
 #include "DX12PreparedMaterialFrame.h"
 #include "Globals.h"
@@ -29,6 +32,7 @@
 namespace DX12
 {
 	constexpr size_t kRetiredTileLimit = 32;
+	constexpr uint64_t kRetiredTileBytes = 192ull * 1024 * 1024;
 	constexpr uint64_t kPredictiveTileBudgetBytes = 12ull * 1024 * 1024;
 	constexpr unsigned kPreparationAttemptLimit = 3;
 	constexpr uint32_t kFirstRetryDelayMs = 500;
@@ -145,7 +149,12 @@ namespace DX12
 			};
 			for (const auto& tile : current->resident) retain(tile);
 			for (const auto& tile : current->predictiveResident) retain(tile);
-			while (recentTiles.size() > kRetiredTileLimit) recentTiles.pop_front();
+			uint64_t retainedBytes = 0;
+			for (const auto& tile : recentTiles) retainedBytes += tile->bytes;
+			while (!recentTiles.empty() && (recentTiles.size() > kRetiredTileLimit || retainedBytes > kRetiredTileBytes)) {
+				retainedBytes -= recentTiles.front()->bytes;
+				recentTiles.pop_front();
+			}
 		}
 		if (current->size != size)
 			pending.clear();
@@ -389,6 +398,14 @@ namespace DX12
 		refresh(next->predictiveResident);
 		if (changed)
 			snapshot.store(std::move(next), std::memory_order_release);
+	}
+
+	uint64_t ResourceGrid::RetiredBytes()
+	{
+		std::scoped_lock lock(mutex);
+		uint64_t bytes = 0;
+		for (const auto& tile : recentTiles) bytes += tile->bytes;
+		return bytes;
 	}
 
 	void ResourceGrid::FlushRetiredCache()
@@ -818,8 +835,10 @@ void DX12Resources::OnSceneTransitionReset(bool opening)
 		return;
 	runtimePublicationEnabled.store(false, std::memory_order_release);
 	CancelPreparationWork();
-	if (preparationActive)
+	if (preparationActive) {
 		grid.DiscardRuntimeShapes();
+		grid.FlushRetiredCache();
+	}
 	loadingGrid.reset();
 	loadingGridSerial = 0;
 	loadingConsolidationAttemptScope = 0;
@@ -1215,6 +1234,8 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 	for (unsigned captured = 0; captured < captureLimit && worker->CanAccept(); ++captured) {
 		if (captured && Util::QpcElapsedUs(captureStarted, Util::GetQpcTicks(), Util::GetQpcFrequency()) >= kLoadingCaptureSliceUs)
 			break;
+		auto preparationMemory = worker->ReserveCapture();
+		if (!preparationMemory) break;
 		const auto key = target.NextRequest();
 		if (!key) {
 			if (inFlight.empty())
@@ -1250,6 +1271,7 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 					scheduler->RecordEngineCapture(Util::QpcElapsedUs(started, Util::GetQpcTicks(), Util::GetQpcFrequency()));
 			}
 			if (task) {
+				task->preparationMemory = std::move(preparationMemory);
 				inFlight.push_back(*key);
 				bool admitted = false;
 				try {
@@ -1289,10 +1311,39 @@ void DX12Resources::PumpPreparation(DX12::ResourceGrid& target, const RE::TESObj
 	}
 }
 
+void DX12Resources::LogPreparationMemory(bool loading)
+{
+	const uint64_t now = GetTickCount64();
+	if (now - lastMemoryLogMs < 1000) return;
+	lastMemoryLogMs = now;
+	PROCESS_MEMORY_COUNTERS_EX process{};
+	process.cb = sizeof(process);
+	PERFORMANCE_INFORMATION system{};
+	system.cb = sizeof(system);
+	const bool processValid = K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process), sizeof(process));
+	const bool systemValid = K32GetPerformanceInfo(&system, sizeof(system));
+	const auto gridBytes = [](const auto& snapshot) {
+		uint64_t bytes = snapshot->runtimeBytes;
+		for (const auto& tile : snapshot->resident) if (tile) bytes += tile->bytes;
+		for (const auto& tile : snapshot->predictiveResident) if (tile) bytes += tile->bytes;
+		return bytes;
+	};
+	logger::info("[NativeMemory] loading={} privateBytes={} workingSetBytes={} systemCommitBytes={} systemCommitLimitBytes={} gridBytes={} retiredTileBytes={} loadingGridBytes={} prepReservedBytes={} textureReservedBytes={}",
+		loading, processValid ? uint64_t(process.PrivateUsage) : 0, processValid ? uint64_t(process.WorkingSetSize) : 0,
+		systemValid ? uint64_t(system.CommitTotal) * system.PageSize : 0, systemValid ? uint64_t(system.CommitLimit) * system.PageSize : 0,
+		gridBytes(grid.Snapshot()), grid.RetiredBytes(), loadingGrid ? gridBytes(loadingGrid->Snapshot()) : 0,
+		DX12::ScenePreparationMemoryBudget::Bytes(), DX12::TextureSystemMemoryBudget::Bytes());
+	if (worker) worker->LogMemoryStatus();
+	logger::info("[NativeMemory] materialAliases={}", NativePBR::NativeTextureSubstitutionStatus().dump());
+}
+
 void DX12Resources::Reset()
 {
 	if (!IsActive() || !IsLoading())
 		return;
+	LogPreparationMemory(true);
+	if (worker) worker->DrainRetiredObjects();
+	NativePBR::PumpNativeTextureSubstitution(nullptr);
 	if (!globals::features::dx12NativeScene.AllowsNativeSceneWork()) {
 		SuspendPreparation();
 		return;
@@ -1324,6 +1375,7 @@ void DX12Resources::Reset()
 		return;
 	if (!loadingGrid) {
 		CancelPreparationWork();
+		if (grid.Snapshot()->requested.front().scope != scope) grid.Clear();
 		loadingGrid = std::make_unique<DX12::ResourceGrid>();
 		loadingGridSerial = serial;
 		loadingConsolidationAttemptScope = 0;
@@ -1349,6 +1401,7 @@ void DX12Resources::PreShadowMaps()
 	}
 	if (IsLoading() || !globals::state || !globals::state->startupMenuInitializationComplete.load(std::memory_order_acquire))
 		return;
+	LogPreparationMemory(false);
 	if (globals::game::ui && globals::game::ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) {
 		SuspendPreparation();
 		return;

@@ -14,8 +14,8 @@ namespace DX12
 		memory.dwLength = sizeof(memory);
 		return GlobalMemoryStatusEx(&memory) && bytes <= memory.ullAvailPhys && bytes <= memory.ullAvailPageFile;
 	}
-    // Global transient texture working set; reservations survive asynchronous GPU copies.
-    class TextureSystemMemoryBudget
+    // Transient working-set leases follow the allocations through asynchronous work.
+    template<uint64_t Limit> class TransientSystemMemoryBudget
     {
         struct Lease
         {
@@ -34,7 +34,7 @@ namespace DX12
             return gate;
         }
     public:
-        static constexpr uint64_t kLimit = 768ull * 1024 * 1024;
+        static constexpr uint64_t kLimit = Limit;
         static constexpr uint64_t kReserve = 1024ull * 1024 * 1024;
         static uint64_t Bytes() { return Used().load(std::memory_order_acquire); }
         static std::shared_ptr<void> TryAcquire(uint64_t bytes)
@@ -52,4 +52,6 @@ namespace DX12
             }
         }
     };
+    using TextureSystemMemoryBudget = TransientSystemMemoryBudget<768ull * 1024 * 1024>;
+    using ScenePreparationMemoryBudget = TransientSystemMemoryBudget<864ull * 1024 * 1024>;
 }

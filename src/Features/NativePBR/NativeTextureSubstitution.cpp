@@ -706,9 +706,9 @@ namespace NativePBR
         } catch (...) {++State().dummyFailures;}
     }
 
-    void PumpNativeTextureSubstitution(ID3D12Device* device)
+    void PumpNativeTextureSubstitution(ID3D12Device*)
     {
-        if(!Active() || !device) return;
+        if(!Active()) return;
         auto& registry=State();
         // Trim ownership on the game/render owner, not a DDS worker.
         std::vector<RE::BSTSmartPointer<RE::BSShaderMaterial>> retired;

@@ -253,6 +253,7 @@ namespace DX12
 		/** @brief Releases every in-memory tile at scene transition. */
 		void Clear();
 		void FlushRetiredCache();  // DRAM only; caller decides transition policy.
+		uint64_t RetiredBytes();
 		/** @brief Cancel a superseded predictive request and allow active work to preempt it. */
 		void CancelPending(std::optional<SubcellKey> key = std::nullopt);
 		/** @brief Retires runtime observations at loading boundaries while retaining prepared geometry. */
@@ -346,6 +347,8 @@ private:
 	uint64_t loadingGridSerial = 0;
 	uint32_t loadingConsolidationAttemptScope = 0;
 	void CancelPreparationWork();
+	void LogPreparationMemory(bool loading);
+	uint64_t lastMemoryLogMs = 0;
 	void PumpPreparation(DX12::ResourceGrid& target, const RE::TESObjectCELL* cell,
 		const RE::TESWorldSpace* world, uint32_t& attemptScope, bool loading);
 	enum class PublicationState

@@ -87,6 +87,7 @@ namespace DX12
 		std::vector<std::pair<std::string, uint32_t>> rejectionReasons;
 		uint32_t failedShapes = 0;
 		uint32_t rejectedLights = 0;
+		std::shared_ptr<void> preparationMemory;
 	};
 
 	struct ScenePrepResult
@@ -118,6 +119,8 @@ namespace DX12
 		ScenePrepWorker& operator=(const ScenePrepWorker&) = delete;
 
 		bool CanAccept() const;
+		std::shared_ptr<void> ReserveCapture() const;
+		void LogMemoryStatus() const;
 		bool Failed() const;
 		unsigned Capacity() const;
 		bool Enqueue(ScenePrepRequest a_request);
