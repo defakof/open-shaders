@@ -97,10 +97,17 @@ namespace DX12Native
 				current->staged.store(true, std::memory_order_release);
 			const bool scopeChanged=current->lastScope!=scope;
 			const auto snowRevision=snowCoverage->Revision();
+			const auto visible = current->published.load(std::memory_order_acquire);
+			const bool texturesChanged = current->includeMaterials && visible && visible->inputs &&
+				visible->scope == scope && visible->inputs->materialRevision == current->materialRevision &&
+				visible->materialEvaluation && visible->materialEvaluation->textureRequestsPending &&
+				visible->materialEvaluation->texturePublicationGeneration != NativeMaterialEvaluation::TexturePublicationGeneration();
 			if (scopeChanged || current->lastRevision != a_grid->geometryRevision ||
 				(current->includeMaterials && (current->lastObservationRevision!=sceneObservationRevision ||
-					current->lastSnowRevision!=snowRevision))) {
-				if (staged || wasStaged || (current->lastScope && current->lastScope != scope))
+					current->lastSnowRevision!=snowRevision || texturesChanged))) {
+				if ((staged || wasStaged || (current->lastScope && current->lastScope != scope)) &&
+					(!texturesChanged || scopeChanged || current->lastRevision != a_grid->geometryRevision ||
+						current->lastObservationRevision != sceneObservationRevision || current->lastSnowRevision != snowRevision))
 					current->published.store(nullptr, std::memory_order_release);
 				current->lastScope = scope;
 				current->lastRevision = a_grid->geometryRevision;

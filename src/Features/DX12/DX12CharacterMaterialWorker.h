@@ -175,7 +175,7 @@ namespace DX12Native
                         // Retry transient budget/allocation deferrals without discarding a usable partial publication.
                         retry = evaluation->failureReasons.contains("DXGI upload budget") ||
                             evaluation->failureReasons.contains("source budget") ||
-                            evaluation->failureReasons.contains("GPU allocation/upload setup");
+                            evaluation->failureReasons.contains("GPU allocation/upload setup") || evaluation->textureRequestsPending;
                         result->generation = generation; result->scope = scope; result->evaluation = std::move(evaluation);
                         if (!batch->uploads.empty()) {
                             auto* device = backend.d3d12Device.get();
@@ -260,7 +260,9 @@ namespace DX12Native
                 state->catalog = catalog; state->scope = scope; state->backend = backend;
                 ++state->generation; state->retryFrame = 0;
             }
-            const bool retry = state->retryFrame && int32_t(frame - state->retryFrame) >= 0;
+            const bool retry = (state->retryFrame && int32_t(frame - state->retryFrame) >= 0) ||
+                (state->last && state->last->evaluation && state->last->evaluation->textureRequestsPending &&
+                    state->last->evaluation->texturePublicationGeneration != Eval::TexturePublicationGeneration());
             const bool uploadPending = state->last && state->last->generation == state->generation && !state->last->Ready();
             if (!state->scheduled && !uploadPending && (state->attempted != state->generation || retry)) {
                 if (const auto gate = DX12::GetTaskScheduler()) {

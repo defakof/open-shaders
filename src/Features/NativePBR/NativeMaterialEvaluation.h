@@ -41,6 +41,11 @@ namespace DX12Native
 			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
 		};
 		using TextureCache = std::unordered_map<std::string, std::shared_ptr<const Texture>>;
+		static std::shared_ptr<const Texture> AcquireSharedTexture(ID3D12Device* device, const std::string& path, bool cube, bool request, std::string& reason);
+		static uint64_t TexturePublicationGeneration();
+		static void ResetSharedTextures();
+		uint64_t texturePublicationGeneration = 0;
+		bool textureRequestsPending = false;
 
 		struct RasterRecipeSource
 		{
@@ -144,7 +149,7 @@ namespace DX12Native
 		}
 
 		static std::optional<Upload> LoadTexture(ID3D12Device* device, const std::string& canonical,
-			uint64_t& remaining, std::string& reason, bool allowBc4, bool& incompatibleBc4, bool cube = false)
+			uint64_t& remaining, std::string& reason, bool allowBc4, bool& incompatibleBc4, bool cube = false, bool copyQueue = false)
 		{
 			const auto reject = [&](std::string why) -> std::optional<Upload> { reason = std::move(why); return {}; };
 			if (canonical.empty() || !canonical.starts_with("textures/")) return reject("invalid canonical path");
@@ -237,7 +242,7 @@ namespace DX12Native
 			texture->archiveBacked = !loose;
 			texture->fileStamp = stamp;
 			const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-			Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+			Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, copyQueue ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
 				nullptr, IID_PPV_ARGS(texture->resource.put())));
 			upload.staging = Buffer(device, stagingBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 			void* mapped = nullptr;
@@ -284,7 +289,7 @@ namespace DX12Native
 
 		static std::shared_ptr<NativeMaterialEvaluation> PrepareForBindings(ID3D12Device* device,
 			const PreparedMaterialFrame& prepared, std::span<const BindingSource> sources, const TextureCache& previous,
-			std::vector<Upload>& uploads, const NativeMaterialEvaluation* seed = nullptr, bool allowEmptyRecipes = false, bool rasterLocal = false)
+			[[maybe_unused]] std::vector<Upload>& uploads, const NativeMaterialEvaluation* seed = nullptr, bool allowEmptyRecipes = false, bool rasterLocal = false)
 		{
 			if ((!allowEmptyRecipes && prepared.recipes.empty()) || prepared.bindings.empty() ||
 				prepared.bindings.size() != sources.size() || prepared.bindings.size() > 65535u * 64u) return {};
@@ -296,8 +301,8 @@ namespace DX12Native
 			// Reserve aligned allocations for tables and descriptor metadata.
 			const uint64_t overhead = tableBytes + 3ull * 65536;
 			if (overhead >= available.effectiveBytes) return {};
-			uint64_t remaining = available.effectiveBytes - overhead;
 			auto result = std::make_shared<NativeMaterialEvaluation>();
+			result->texturePublicationGeneration = TexturePublicationGeneration();
 			result->revision = prepared.materialRevision?prepared.materialRevision:prepared.geometryRevision;
 			result->instanceCount = uint32_t(prepared.bindings.size());
 			const D3D12_DESCRIPTOR_HEAP_DESC heap{ D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -371,7 +376,6 @@ namespace DX12Native
 						}
 						const auto& path = cube?recipe.legacyCubeCanonicalPath:recipe.textures[role].canonicalPath;
 						const auto interpretation=cube?NativePBR::TextureInterpretation::DataLinear:recipe.textures[role].interpretation;
-						if (reuseOnly && !previous.contains(path) && !indices.contains(path)) continue;
 						const bool allowBc4 = !cube && NativePBR::GpuIndependentAcceptsRedOnlyTexture(recipe, static_cast<NativePBR::TextureRole>(role)) &&
 							interpretation == NativePBR::TextureInterpretation::DataLinear;
 						const auto failureKey=path+(cube?"|cube":"|2d");
@@ -416,20 +420,20 @@ namespace DX12Native
 								rejectBc4();
 								continue;
 							}
-							if (reuseOnly && !texture) continue;
 							std::string reason;
 							bool incompatibleBc4 = false;
 							if (!texture) {
-								// Re-query global headroom before each new allocation.
-								const auto current = budget.Query(device, 0);
-								remaining = std::min(remaining, current.effectiveBytes);
-								try {
-									if (auto upload = LoadTexture(device, path, remaining, reason, allowBc4, incompatibleBc4, cube)) {
-										uploads.push_back(std::move(*upload));
-										texture = uploads.back().texture;
-									}
-								} catch (const std::exception&) { reason = "GPU allocation/upload setup"; }
+								texture = AcquireSharedTexture(device, path, cube, !reuseOnly, reason);
+								if (texture) ++result->reusedTextures;
 							}
+							if (reuseOnly && !texture) continue;
+							if (texture && texture->format == DXGI_FORMAT_BC4_UNORM && !allowBc4) {
+								rejectBc4();
+								continue;
+							}
+							if (reason == "native texture pending" || reason == "native texture admission deferred" ||
+									reason == "DXGI upload budget" || reason == "source budget" || reason == "GPU allocation/upload setup")
+								result->textureRequestsPending = true;
 							if (!texture) {
 								if (incompatibleBc4) {
 									rejectBc4();
@@ -809,7 +813,7 @@ namespace DX12Native
 			return result;
 		}
 
-		static void RecordUploads(ID3D12GraphicsCommandList* commands, const std::vector<Upload>& uploads)
+		static void RecordUploads(ID3D12GraphicsCommandList* commands, const std::vector<Upload>& uploads, bool copyQueue = false)
 		{
 			for (const auto& upload : uploads) {
 				for (uint32_t index=0; index<upload.texture->mips*upload.texture->arraySize; ++index) {
@@ -817,9 +821,14 @@ namespace DX12Native
 					const CD3DX12_TEXTURE_COPY_LOCATION source(upload.staging.get(), upload.footprints[index]);
 					commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
 				}
-				const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(upload.texture->resource.get(),
-					D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-				commands->ResourceBarrier(1, &barrier);
+				// COPY queue resources start in COMMON, promote to COPY_DEST and
+				// decay back to COMMON after execution. Consumer SRVs promote only
+				// after the upload fence completes.
+				if (!copyQueue) {
+					const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(upload.texture->resource.get(),
+						D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+					commands->ResourceBarrier(1, &barrier);
+				}
 			}
 		}
 	};

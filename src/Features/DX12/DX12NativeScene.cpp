@@ -2959,6 +2959,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::OnRuntimeDisabled()
 {
+	DX12Native::NativeMaterialEvaluation::ResetSharedTextures();
 	nativeFog.Reset();
 	acquisition->Reset();
 	terrainSnapshotScope = 0;

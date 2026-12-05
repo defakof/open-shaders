@@ -124,3 +124,17 @@ TEST_CASE("Native reservation bounds capture before submission without occupying
     CHECK_FALSE(scheduler.CompleteReservation(reservations.front()));
     CHECK_FALSE(scheduler.TryReserve(TaskLane::Acceleration));
 }
+
+TEST_CASE("Texture residency participates in the dedicated native pool", "[dx12][runtime-task]")
+{
+    using namespace DX12;
+    CHECK(TaskLaneLimit(TaskLane::TextureResidency,1)==1);
+    CHECK(TaskLaneLimit(TaskLane::TextureResidency,8)==4);
+    CHECK(TaskLaneQueueLimit(TaskLane::TextureResidency)>0);
+    TaskScheduler scheduler(2);
+    scheduler.SetLoading(true);
+    std::atomic<bool> ran{false};
+    REQUIRE(scheduler.TrySubmit(TaskLane::TextureResidency,[&]{ran.store(true);}));
+    scheduler.Close();
+    CHECK(ran.load());
+}

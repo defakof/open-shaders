@@ -221,7 +221,9 @@ namespace DX12Native
 			ZoneScopedN("NativePBR::AdmitRasterPreparation");
 			if (!gate || !rasterAuthority || rasterJob) return;
 			const uint64_t retirement=geometryOwner?geometryOwner->MaterialRetirementRevision():0u;
-			if (failedRasterPreparation && failedRasterPreparation->scope == scope &&
+			const bool textureProgress = rasterCache && rasterCache->textureRequestsPending &&
+				rasterCache->texturePublicationGeneration != Eval::TexturePublicationGeneration();
+			if (!textureProgress && failedRasterPreparation && failedRasterPreparation->scope == scope &&
 				failedRasterPreparation->catalog == catalog && failedRasterPreparation->seed == seed &&
 				failedRasterPreparation->retirementRevision==retirement && !rasterRetryPermission.admitted) {
 				const auto mapped = MapRasterSources(sources, failedRasterPreparation->requestedSources);
@@ -1008,7 +1010,8 @@ namespace DX12Native
 						// Asset/format/read failures are not proof that the old revision is current.
 						const bool capacityOnly=!newEval.failureReasons.empty() &&
 							std::ranges::all_of(newEval.failureReasons,[](const auto& item) {
-								return item.first=="descriptor capacity" || item.first=="DXGI upload budget" || item.first=="source budget";
+								return item.first=="descriptor capacity" || item.first=="DXGI upload budget" || item.first=="source budget" ||
+									item.first=="native texture pending" || item.first=="native texture admission deferred";
 							});
 						if (trace && (lostBindings || lostRoleBindings))
 							logger::info("[D14] frame={} candidate={} lostBindings={} lostRoleBindings={} capacityOnly={}",frame,
@@ -1042,7 +1045,8 @@ namespace DX12Native
 						rasterRemap=MapRasterSources(sources,rasterSources);
 					}
 					const bool retryIncomplete=selectedRaster && !preparedJob &&
-						rasterRetryPermission.admitted &&
+						(rasterRetryPermission.admitted || (selectedRaster->textureRequestsPending &&
+							selectedRaster->texturePublicationGeneration != Eval::TexturePublicationGeneration())) &&
 						std::ranges::any_of(rasterRemap,[&](uint32_t row) {
 							return row<selectedRaster->bindingNeedsTextureRetry.size() && selectedRaster->bindingNeedsTextureRetry[row]!=0u;
 						});
