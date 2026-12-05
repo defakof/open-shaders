@@ -84,11 +84,6 @@ namespace NativeCubemaps
         std::unique_ptr<CubeProcessing> processing;
         std::unique_ptr<WaterSSR> waterSSR;
         std::unique_ptr<ForwardEnvironment> forward;
-        uint32_t waterScopeDepth = 0;
-        bool waterScopeInvalid = false;
-        Policy::WaterDrawEvidence waterDraw;
-        uint64_t dryCellSkips=0, noWaterDrawSkips=0;
-        bool waterFrameEligible=false;
         winrt::com_ptr<ID3D11Texture2D> defaultCube;
         bool defaultAttempted=false;
         IBLInput::ReflectionRadianceCapture skyCapture;

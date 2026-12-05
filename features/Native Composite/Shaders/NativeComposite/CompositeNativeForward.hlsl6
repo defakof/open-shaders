@@ -6,7 +6,6 @@ Texture2D<float4> Opaque : register(t0);
 Texture2D<float> OpaqueDepth : register(t1);
 Texture2D<float4> Radiance : register(t2);
 Texture2D<float4> Transmission : register(t3);
-Texture2D<uint2> WaterIdentity : register(t4);
 Texture2D<float4> WaterReflection : register(t5);
 TextureCube<float4> WaterEnvironment : register(t6);
 RaytracingAccelerationStructure WaterScene : register(t7);
@@ -18,7 +17,7 @@ RWTexture2D<float4> Scene : register(u0);
 cbuffer NativeForwardConstants : register(b0)
 {
     uint2 Size;
-    uint Mode; // 0 seed, 1 affine, 2 transfer, 3 raster water, 4 native primary, 5 raster-only uncovered
+    uint Mode; // 0 seed, 1 affine, 2 transfer, 3 native water
     uint ReverseDepth;
     uint LinearLighting;
     uint ACEScg;
@@ -108,25 +107,9 @@ void ComposeWater(uint2 pixel)
     Scene[pixel]=Opaque.Load(int3(pixel,0));
     float depth=OpaqueDepth.Load(int3(pixel,0));
     float3 receiver=0;
-    const bool nativeHit=Mode>=4u&&WorldWaterReceiver(pixel,depth,receiver);
-    // Later raster groups cannot shade the same native surface twice.
-    if(nativeHit&&Mode==5u)return;
-    const bool nativeReceiver=nativeHit&&Mode==4u;
-    bool underwater=false,interior=false;
-    if(nativeReceiver) {
-        underwater=receiver.z>0.0;
-        interior=(WaterSceneFlags&2u)!=0u;
-    }else{
-        const uint2 identity=WaterIdentity.Load(int3(pixel,0));
-        if(identity.x!=1u)return;
-        const float surfaceDepth=Radiance.Load(int3(pixel,0)).x;
-        if(!isfinite(surfaceDepth)||surfaceDepth<0.0||surfaceDepth>1.0)return;
-        // A retained distant raster contribution must not cover closer opaque geometry.
-        if(depth>0.0&&depth<1.0&&(ReverseDepth?depth>surfaceDepth:depth<surfaceDepth))return;
-        if(!WaterReceiver(pixel,surfaceDepth,receiver))return;
-        underwater=((identity.y>>11u)&15u)==8u;
-        interior=(identity.y&32u)!=0u;
-    }
+    if(!WorldWaterReceiver(pixel,depth,receiver))return;
+    const bool underwater=receiver.z>0.0;
+    const bool interior=(WaterSceneFlags&2u)!=0u;
     if(dot(receiver,receiver)<=1e-8)return;
     const float3 v=normalize(-receiver);
     // Match the native DXR/SSR flat-water receiver. Waves are a later extension.
@@ -197,7 +180,7 @@ void main(uint2 pixel : SV_DispatchThreadID)
         if (GroupLinear)
             color = ToGamma(color);
         Scene[pixel] = float4(clamp(color, -65504.0, 65504.0), 1.0);
-    } else if (Mode >= 3u && Mode <= 5u) {
+    } else if (Mode == 3u) {
         ComposeWater(pixel);
     } else if (LinearLighting) {
         Scene[pixel] = float4(clamp(ToWorking(Scene[pixel].rgb), -65504.0, 65504.0), 1.0);

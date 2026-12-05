@@ -250,102 +250,35 @@ void NativeCubemaps::Producer::EndForward()
     if(forward) forward->Unbind();
 }
 
-void NativeCubemaps::Producer::BeginWaterSSR()
-{
-    if (!loaded || globals::features::dx12Control.UsesLegacyReflectionCapture() || !globals::features::dx12Control.WantsMaterialPreparation()) return;
-    if (waterScopeDepth++) {
-        waterScopeInvalid = true;
-        if (waterSSR) waterSSR->End();
-    } else waterScopeInvalid = false;
-}
-void NativeCubemaps::Producer::EndWaterSSR()
-{
-    if (!waterScopeDepth) return;
-    if (--waterScopeDepth == 0) {
-        if (waterSSR) waterSSR->End();
-        waterScopeInvalid = false;
-    }
-}
+void NativeCubemaps::Producer::BeginWaterSSR() {}
+void NativeCubemaps::Producer::EndWaterSSR() {}
 void NativeCubemaps::Producer::EnsureWorldWaterReflection(uint32_t engineFrame,uint32_t pluginFrame,
     std::shared_ptr<const DX12Native::FullNativeFinalColorFrame> opaque)
 {
-    if(!loaded||!opaque||!globals::features::dx12Control.WantsMaterialPreparation()||
-        !globals::features::dx12Control.NativeSSREnabled()||globals::features::dx12Control.UsesLegacyReflectionCapture())return;
+    if(!loaded||!opaque||!globals::features::dx12Control.WantsMaterialPreparation())return;
     const auto water=globals::features::dx12NativeScene.GetPublishedWaterScene(opaque->scope);
-    if(!water)return;
+    if(!water){waterSSR.reset();return;}
+    if(!globals::features::dx12Control.NativeSSREnabled())return;
     if(auto existing=GetWaterReflection(engineFrame,pluginFrame);existing&&existing->waterGeometryRevision==water->geometryRevision)return;
     const auto world=globals::features::dx12NativeScene.GetWorldFrame(engineFrame,pluginFrame);
     const auto* backend=globals::features::dx12NativeScene.GetNativeBackend();
-    if(!world||!backend)return;
+    if(!world||!backend||!opaque->raster||!opaque->raster->cameraValid)return;
+    auto exact=*world;
+    exact.camera=opaque->raster->camera;
+    exact.reverseZ=opaque->raster->reverseZ;
+    exact.width=opaque->width;exact.height=opaque->height;
     if(!waterSSR)waterSSR=std::make_unique<WaterSSR>();
     const auto color=globals::features::linearLighting.GetCommonBufferData();
     const auto encoding=color.enableLinearLighting?
         (color.enableACEScg?DX12Native::EnvironmentEncoding::LinearAP1:DX12Native::EnvironmentEncoding::LinearRec709):
         DX12Native::EnvironmentEncoding::LegacyScene;
-    waterSSR->Draw(*backend,*world,Get(),globals::features::dx12NativeScene.GetFullNativeDirect(engineFrame),
+    waterSSR->Draw(*backend,exact,Get(),globals::features::dx12NativeScene.GetFullNativeDirect(engineFrame),
         std::move(opaque),encoding,!Util::IsInterior()&&globals::game::sky&&!globals::game::sky->flags.any(RE::Sky::Flags::kHideSky),
         globals::features::dx12NativeScene.GetFullNativeQuality(engineFrame),globals::features::dx12Control.NativeWaterReflectionRadius(),nullptr);
 }
-
 void NativeCubemaps::Producer::OnDraw()
 {
-    // Sky acquisition is independent of the water SSR toggle and admission.
     skyCapture.OnDraw();
-    if (!globals::features::dx12Control.WantsMaterialPreparation() ||
-        !globals::features::dx12Control.NativeSSREnabled() || !globals::state ||
-        !globals::game::graphicsState || !globals::state->currentShader ||
-        globals::state->nativeFirstPersonDepth || globals::state->isMapMenuOpen ||
-        (globals::state->permutationData.ExtraShaderDescriptor & uint32_t(State::ExtraShaderDescriptors::IsReflections))) return;
-    const auto* shader = globals::state->currentShader;
-    const auto frame = globals::game::graphicsState->GetFrameCount();
-    const auto pluginFrame = globals::state->frameCount;
-    // Use the same water stencil technique that writes the engine WaterMask.
-    // This is recorded before the image-space reflection pass, without a GPU
-    // query, readback, new render-pass hook or previous-frame visibility guess.
-    if (shader->shaderType.get() == RE::BSShader::Type::Water) {
-        const auto technique = (globals::state->currentPixelDescriptor >> 11u) & 0xFu;
-        if (technique == static_cast<uint32_t>(SIE::ShaderCache::WaterShaderTechniques::Stencil)) {
-            const auto* player = globals::game::player;
-            const auto* cell = player ? player->GetParentCell() : nullptr;
-            if (cell) waterDraw.Observe(frame,pluginFrame,cell->formID);
-        }
-        return;
-    }
-    if (waterScopeDepth != 1 || waterScopeInvalid ||
-        shader->shaderType.get() != RE::BSShader::Type::ImageSpace ||
-        std::string_view(static_cast<const RE::BSImagespaceShader&>(*shader).originalShaderName) != "ISReflectionsRayTracing") return;
-    const auto* player = globals::game::player;
-    const auto* cell = player ? player->GetParentCell() : nullptr;
-    const auto cellID = cell ? cell->formID : 0u;
-    const bool visibleWater = waterDraw.Matches(frame,pluginFrame,cellID);
-    const bool cellEligible = cell && Policy::WaterCellEligible(cellID,cell->IsInteriorCell(),
-        cell->cellFlags.any(RE::TESObjectCELL::Flag::kHasWater),visibleWater);
-    waterFrameEligible = cellEligible && visibleWater;
-    if (!waterFrameEligible) {
-        if (!cellEligible) {
-            ++dryCellSkips;
-            // The destructor retires slots against input and native producer fences.
-            // Dry interiors must not retain water-specific allocations.
-            waterSSR.reset();
-        } else {
-            ++noWaterDrawSkips;
-            if (waterSSR) waterSSR->ResetHistory();
-        }
-        return;
-    }
-    const auto world = globals::features::dx12NativeScene.GetWorldFrame(frame,pluginFrame);
-    const auto* backend=globals::features::dx12NativeScene.GetNativeBackend();
-    if (!world || !backend || !globals::state->customPixelShader) return;
-    if (!waterSSR) waterSSR = std::make_unique<WaterSSR>();
-    const auto color=globals::features::linearLighting.GetCommonBufferData();
-    const auto encoding=color.enableLinearLighting ?
-        (color.enableACEScg?DX12Native::EnvironmentEncoding::LinearAP1:DX12Native::EnvironmentEncoding::LinearRec709):DX12Native::EnvironmentEncoding::LegacyScene;
-    waterSSR->Draw(*backend,*world,Get(),globals::features::dx12NativeScene.GetFullNativeDirect(world->engineFrame),
-        globals::features::upscaling.nativeComposite.GetFullNativeFinalColor(world->engineFrame),encoding,
-        !Util::IsInterior() && globals::game::sky && !globals::game::sky->flags.any(RE::Sky::Flags::kHideSky),
-        globals::features::dx12NativeScene.GetFullNativeQuality(world->engineFrame),
-        globals::features::dx12Control.NativeWaterReflectionRadius(),
-        Util::AsReal(globals::state->customPixelShader->shader));
 }
 
 json NativeCubemaps::Producer::GetDiagnostics()
@@ -360,9 +293,6 @@ json NativeCubemaps::Producer::GetDiagnostics()
         {"skyPublished",publication && bool(publication->sky)}, {"defaultCubeLoaded",bool(defaultCube)}, {"inputAllocationBytes",inputs ? inputs->AllocationBytes() : 0},
         {"inputFailure",inputs ? inputs->Failure() : ""},
         {"processing",processing ? processing->GetDiagnostics() : json::object()},
-        {"waterAdmission",{{"frameEligible",waterFrameEligible},{"observedStencil",waterDraw.observed},
-            {"observedEngineFrame",waterDraw.engineFrame},{"observedPluginFrame",waterDraw.pluginFrame},
-            {"observedCell",waterDraw.cell},{"dryCellSkips",dryCellSkips},{"noWaterDrawSkips",noWaterDrawSkips}}},
         {"waterSSR",waterSSR ? waterSSR->Diagnostics() : json::object()},
         {"forwardEnvironment",forward ? forward->Diagnostics() : json::object()} };
 }
@@ -371,9 +301,7 @@ void NativeCubemaps::Producer::InvalidateGeneration()
 {
     EndForward();
     if(forward) forward->Reset();
-    if(waterSSR) { waterSSR->End(); waterSSR->ResetHistory(); }
-    waterScopeDepth=0; waterScopeInvalid=false;
-    waterDraw={}; waterFrameEligible=false;
+    if(waterSSR) waterSSR->ResetHistory();
     if(processing) processing->Reset();
     if(inputs) inputs->Reset();
     skyCapture.Invalidate(); skyFaces={}; skyStamp={};

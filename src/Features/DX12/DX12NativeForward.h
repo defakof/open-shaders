@@ -57,7 +57,7 @@ namespace DX12Native
     private:
         struct Group
         {
-            std::unique_ptr<WrappedResource> radiance, transmission, waterIdentity;
+            std::unique_ptr<WrappedResource> radiance, transmission;
             bool linear = false, water = false;
         };
         enum class BoundaryKind : uint8_t { Water, BackgroundSampling, Unsupported };
@@ -94,7 +94,7 @@ namespace DX12Native
         };
         struct BlendVariant
         {
-            winrt::com_ptr<ID3D11BlendState> original, modified, waterCapture;
+            winrt::com_ptr<ID3D11BlendState> original, modified;
             uint32_t source = 0, destination = 0, enabled = 0;
             bool supported = false;
         };
@@ -109,7 +109,6 @@ namespace DX12Native
             DXGI_FORMAT format=DXGI_FORMAT_R16G16B16A16_FLOAT);
         Group& OpenGroup(bool linear, bool water=false);
         BlendVariant& GetBlend(ID3D11BlendState* original);
-        BlendVariant& GetWaterBlend(ID3D11BlendState* original);
         void BoundaryAt(BoundaryKind kind);
         void SignalCapture(Slot& slot);
         void RecordComposite(Slot& slot);
