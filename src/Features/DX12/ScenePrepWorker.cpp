@@ -880,6 +880,7 @@ namespace DX12
 			shape->casterSource = a_source;
 			shape->positions = a_positions;
 			shape->indices = a_indices;
+			shape->SealMeshKey();
 			shape->transform = a_transform;
 			shape->material = std::move(a_material);
 			shape->materialObjectEditorId = a_mato;

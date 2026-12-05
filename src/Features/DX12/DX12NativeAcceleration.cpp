@@ -234,7 +234,7 @@ namespace DX12Native
 		using CompactedSize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC;
 		const uint64_t sizeBytes = planned.size() * sizeof(CompactedSize);
 		a_build.compactedSizes = Buffer(sizeBytes, D3D12_HEAP_TYPE_DEFAULT,
-			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"DX12NativeScene::BLASCompactedSizes");
+			D3D12_RESOURCE_STATE_COMMON, L"DX12NativeScene::BLASCompactedSizes");
 		a_build.compactedSizeReadback = Buffer(sizeBytes, D3D12_HEAP_TYPE_READBACK,
 			D3D12_RESOURCE_STATE_COPY_DEST, L"DX12NativeScene::BLASCompactedSizeReadback");
 		Begin(a_build);
@@ -460,6 +460,7 @@ namespace DX12Native
 		top->bottoms.reserve(target->geometry.size());
 
 		std::unordered_set<const ID3D12Resource*> resident;
+		std::unordered_set<const BottomLevel*> retained;
 		for (const auto& input : target->geometry) {
 			if (!input)
 				return false;
@@ -473,7 +474,8 @@ namespace DX12Native
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);
-			top->bottoms.push_back(found->second);
+			if (retained.insert(found->second.get()).second)
+				top->bottoms.push_back(found->second);
 			if (resident.insert(found->second->acceleration.get()).second)
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
@@ -638,13 +640,14 @@ namespace DX12Native
 				if(!published || published->geometryRevision!=a_inputs->geometryRevision || published->inputs->geometry!=a_inputs->geometry)
 					published.reset();
 			}
-			// Compute keys from immutable final geometry on the acceleration worker,
-			// including procedural shapes. A material-only revision need not rehash.
+			// Reuse producer-sealed mesh keys; only legacy or live unsealed geometry needs worker hashing.
 			if (!target || target->geometry != a_inputs->geometry) {
 				std::unordered_map<const DX12::Shape*, Util::ContentHash::Hash128> nextKeys;
 				for (const auto& shape : a_inputs->geometry) {
 					if (!shape) continue;
-					if (const auto found = meshKeys.find(shape.get()); found != meshKeys.end())
+					if (shape->mesh)
+						nextKeys.emplace(shape.get(), *shape->mesh);
+					else if (const auto found = meshKeys.find(shape.get()); found != meshKeys.end())
 						nextKeys.emplace(shape.get(), found->second);
 					else
 						nextKeys.emplace(shape.get(), DX12::MeshKey(std::as_bytes(std::span(shape->positions)), std::as_bytes(std::span(shape->indices))));

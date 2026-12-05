@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Feature.h"
+#include "DX12MeshKey.h"
+#include <optional>
 #include "Features/NativePBR/NativeLegacyMaterialParameters.h"
 #include "NativeCasterSource.h"
 #include "RE/B/BSTEvent.h"
@@ -139,6 +141,8 @@ namespace DX12
 		// Water belongs to a separately published transmissive acceleration scene.
 		bool proceduralWater = false;
 		uint32_t waterFormID = 0;
+		std::optional<Util::ContentHash::Hash128> mesh;
+		void SealMeshKey() { mesh = MeshKey(std::as_bytes(std::span(positions)), std::as_bytes(std::span(indices))); }
 	};
 
 	struct Tile

@@ -208,6 +208,7 @@ namespace DX12Native
 							   [&](uint16_t index) { return index < packet.vertexCount; }))
 				continue;
 			shape->indices.assign(packet.indices.begin(), packet.indices.end());
+			shape->SealMeshKey();
 
 			const auto releaseIfCurrent = [&]() {
 				std::scoped_lock lock(mutex);

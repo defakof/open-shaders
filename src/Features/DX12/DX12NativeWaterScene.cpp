@@ -100,6 +100,7 @@ namespace DX12Native
                         shape->proceduralWater=true;shape->waterFormID=source.formID;
                         shape->positions={{0,0,0},{1,0,0},{0,1,0},{1,1,0}};
                         shape->indices={0,1,2,2,1,3};shape->transform=*transform;
+                        shape->SealMeshKey();
                         next->push_back({rect,source.formID,source.height,std::move(shape)});
                     }
                 }
