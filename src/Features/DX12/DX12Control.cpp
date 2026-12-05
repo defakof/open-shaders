@@ -1,4 +1,5 @@
 #include "DX12Control.h"
+#include "NativeMemoryDiagnostics.h"
 #include "DX12NativeScene.h"
 #include "Features/NativeLLF/NativeLLF.h"
 #include "Features/NativeCubemaps/NativeCubemaps.h"
@@ -137,7 +138,10 @@ void DX12Control::InstallMaterialBackendHooks()
 {
 	if (UsesExclusiveMaterials()) {
 		NativePBR::InstallExclusiveMetadataHooks();
-		NativePBR::InstallNativeTextureSubstitution();
+		logger::info("[Vol2Isolation] D01 disableSubstitution={} D02 disableUpscaling={} D03 disableFrameGeneration={} asyncMemory={}",
+			DX12::MemoryDiagnostics::DisableSubstitution(), DX12::MemoryDiagnostics::DisableUpscaling(),
+			DX12::MemoryDiagnostics::DisableFrameGeneration(), DX12::MemoryDiagnostics::Enabled());
+		if (!DX12::MemoryDiagnostics::DisableSubstitution()) NativePBR::InstallNativeTextureSubstitution();
 	}
 }
 

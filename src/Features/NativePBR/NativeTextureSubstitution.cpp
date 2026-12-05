@@ -1,4 +1,5 @@
 #include "NativeTextureSubstitution.h"
+#include "Features/DX12/NativeMemoryDiagnostics.h"
 #include "Features/DX12/DX12Control.h"
 #include "Globals.h"
 #include "Hooks.h"
@@ -86,7 +87,7 @@ namespace NativePBR
 
         bool Active()
         {
-            return !globals::game::isVR && globals::features::dx12Control.WantsMaterialPreparation();
+            return !DX12::MemoryDiagnostics::DisableSubstitution() && !globals::game::isVR && globals::features::dx12Control.WantsMaterialPreparation();
         }
 
         bool ValidSet(RE::BSTextureSet* set)
@@ -586,6 +587,7 @@ namespace NativePBR
 
     void MarkProtectedTextureProperty(RE::BSShaderProperty& property)
     {
+        if (DX12::MemoryDiagnostics::DisableSubstitution()) return;
         if(!property.HasExtraData(kProtectedProperty)) {
             const std::vector<int32_t> words{1};
             RE::NiPointer<RE::NiIntegersExtraData> data{RE::NiIntegersExtraData::Create(kProtectedProperty,words)};
@@ -598,6 +600,7 @@ namespace NativePBR
 
     void InstallNativeTextureSubstitution()
     {
+        if (DX12::MemoryDiagnostics::DisableSubstitution()) return;
         static std::once_flag once;
         std::call_once(once,[] {
             stl::detour_thunk<NativeDummyTextureRequest>(REL::RelocationID(98986,105640));

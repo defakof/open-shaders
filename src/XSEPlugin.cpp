@@ -3,6 +3,7 @@
 #include "Deferred.h"
 #include "Features/Upscaling.h"
 #include "Features/DX12/DX12Control.h"
+#include "Features/DX12/NativeMemoryDiagnostics.h"
 #include "FrameAnnotations.h"
 #include "Globals.h"
 #include "Hooks.h"
@@ -53,6 +54,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 	while (!REX::W32::IsDebuggerPresent()) {};
 #endif
 	InitializeLog();
+	DX12::MemoryDiagnostics::Start();
 	logger::info("Loaded {} {}", Plugin::NAME, Plugin::VERSION.string());
 	SKSE::Init(a_skse, { .log = false });
 	if (Plugin::BUILD_DESCRIBE != std::format("v{}", Util::GetFormattedVersion(Plugin::VERSION)))

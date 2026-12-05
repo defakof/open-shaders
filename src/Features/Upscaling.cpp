@@ -4,6 +4,7 @@
 
 #include "../I18n/I18n.h"
 #include "DX12/DX12Control.h"
+#include "DX12/NativeMemoryDiagnostics.h"
 #include "DX12/DX12NativeScene.h"
 #include "NativeCubemaps/NativeCubemaps.h"
 #include "Deferred.h"
@@ -116,6 +117,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 {
 	auto& upscaling = globals::features::upscaling;
 
+	DX12::MemoryDiagnostics::SetAdapter(pAdapter);
 	DXGI_ADAPTER_DESC adapterDesc{};
 	if (pAdapter && SUCCEEDED(pAdapter->GetDesc(&adapterDesc))) {
 		globals::state->SetAdapterDescription(adapterDesc.Description);
@@ -139,7 +141,9 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		}
 	}
 
-	bool shouldProxy = !globals::game::isVR;
+	const bool disableFG = globals::features::dx12Control.UsesExclusiveMaterials() && DX12::MemoryDiagnostics::DisableFrameGeneration();
+	bool shouldProxy = !globals::game::isVR && !disableFG;
+	if (disableFG) logger::info("[Vol2Isolation] D03 frame generation proxy disabled at startup");
 	// Exclusive fullscreen owns the swap chain's mode, so the proxy is replaced for windowed only;
 	// frame generation simply does not run there. Neural Rendering does not depend on this: it is
 	// a D3D11 pass with no reference to the proxy, and the gate is the only reason the two differ.
@@ -227,6 +231,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 				pFeatureLevel,
 				ppImmediateContext));
 
+			DX12::MemoryDiagnostics::SetDevice(*ppDevice);
 			upscaling.SetProxyD3D11Device(*ppDevice);
 			upscaling.SetProxyD3D11DeviceContext(*ppImmediateContext);
 
@@ -276,6 +281,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		pFeatureLevel,
 		ppImmediateContext);
 
+	if (SUCCEEDED(ret) && ppDevice) DX12::MemoryDiagnostics::SetDevice(*ppDevice);
 	if (upscaling.IsBackendInitialized()) {
 		upscaling.UpgradeBackendInterface((void**)&(*ppDevice));
 		upscaling.UpgradeBackendInterface((void**)&(*ppSwapChain));
@@ -1692,6 +1698,8 @@ float Upscaling::GetQualityModeRatio(uint qualityMode)
 
 Upscaling::UpscaleMethod Upscaling::GetUpscaleMethod() const
 {
+	if (globals::features::dx12Control.UsesExclusiveMaterials() && DX12::MemoryDiagnostics::DisableUpscaling())
+		return UpscaleMethod::kNONE;
 	// OpenComposite owning upscaling wins over everything (incl. PerfMode); VR-only.
 	if (globals::game::isVR && GetOpenCompositeUpscalingBlocker().active)
 		return UpscaleMethod::kNONE;
