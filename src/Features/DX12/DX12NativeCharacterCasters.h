@@ -875,7 +875,7 @@ namespace DX12Native
                 if (!geometry || geometry->GetAppCulled() || std::ranges::find(seenMovers, geometry) != seenMovers.end())
                     continue;
                 bool read = false;
-                const auto* reference = Util::FindSceneOwner(geometry, false, &read);
+                auto* reference = Util::FindSceneOwner(geometry, false, &read);
                 if (!read || !reference || !reference->IsDynamicForm() || reference->IsActor() || !reference->Is3DLoaded())
                     continue;
                 const auto* cell = reference->GetParentCell();

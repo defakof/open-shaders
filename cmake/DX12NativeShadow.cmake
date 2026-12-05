@@ -1,4 +1,4 @@
-# Native Scene SM6.5 RayQuery. FXC still handles only early DX11 depth capture.
+# Native Scene character skinning DXIL.
 if(NOT DEFINED NATIVE_SHADER_SOURCE_ROOT)
     set(NATIVE_SHADER_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -10,70 +10,8 @@ find_program(
         "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64"
 )
 if(NATIVE_SHADOW_DXC)
-    set(_shadow_source
-        "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12 Native Scene/Shaders/DX12NativeScene/ShadowOffload.hlsl6"
-    )
-    set(_shadow_offload_contract
-        "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders/Common/NativeShadowOffload.hlsli"
-    )
     set(_shadow_dir "${CMAKE_CURRENT_BINARY_DIR}/DX12NativeScene")
-    set(_shadow_dxil "${_shadow_dir}/ShadowOffload.dxil")
-    set(_shadow_contracts
-        "${_shadow_offload_contract}"
-        "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders/Common/NativeShadowRT.hlsli"
-        "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12 Native Scene/Shaders/DX12NativeScene/ShadowTrace.hlsli"
-    )
-    set(_shadow_rt_source
-        "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12 Native Scene/Shaders/DX12NativeScene/ShadowRT.hlsl6"
-    )
-    set(_shadow_outputs "${_shadow_dxil}")
-    foreach(_quality IN ITEMS Quality Performance)
-        if(_quality STREQUAL "Quality")
-            set(_quality_id 1)
-        else()
-            set(_quality_id 3)
-        endif()
-        set(_rt_dxil "${_shadow_dir}/ShadowRT${_quality}.dxil")
-        add_custom_command(
-            OUTPUT "${_rt_dxil}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${_shadow_dir}"
-            COMMAND
-                "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3
-                ${NATIVE_SHADER_VALIDATION_FLAGS} -D
-                NATIVE_RT_QUALITY=${_quality_id} -I
-                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo "${_rt_dxil}"
-                "${_shadow_rt_source}"
-            DEPENDS "${_shadow_rt_source}" ${_shadow_contracts}
-            VERBATIM
-        )
-        list(APPEND _shadow_outputs "${_rt_dxil}")
-        set(_slices_dxil "${_shadow_dir}/ShadowRT${_quality}Slices.dxil")
-        add_custom_command(
-            OUTPUT "${_slices_dxil}"
-            COMMAND ${CMAKE_COMMAND} -E make_directory "${_shadow_dir}"
-            COMMAND
-                "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3
-                ${NATIVE_SHADER_VALIDATION_FLAGS} -D
-                NATIVE_RT_QUALITY=${_quality_id} -D NATIVE_LIGHT_SLICES=1 -I
-                "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo
-                "${_slices_dxil}" "${_shadow_rt_source}"
-            DEPENDS "${_shadow_rt_source}" ${_shadow_contracts}
-            VERBATIM
-        )
-        list(APPEND _shadow_outputs "${_slices_dxil}")
-    endforeach()
-    add_custom_command(
-        OUTPUT "${_shadow_dxil}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${_shadow_dir}"
-        COMMAND
-            "${NATIVE_SHADOW_DXC}" -T cs_6_5 -E main -HV 2021 -O3
-            ${NATIVE_SHADER_VALIDATION_FLAGS} -I
-            "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12 Native Scene/Shaders/DX12NativeScene"
-            -I "${NATIVE_SHADER_SOURCE_ROOT}/package/Shaders" -Fo
-            "${_shadow_dxil}" "${_shadow_source}"
-        DEPENDS "${_shadow_source}" ${_shadow_contracts}
-        VERBATIM
-    )
+    set(_shadow_outputs)
     set(_character_source "${NATIVE_SHADER_SOURCE_ROOT}/features/DX12 Native Scene/Shaders/DX12NativeScene/CharacterSkinning.hlsl6")
     set(_character_dxil "${_shadow_dir}/CharacterSkinning.dxil")
     add_custom_command(
@@ -122,6 +60,6 @@ if(NATIVE_SHADOW_DXC)
 else()
     message(
         WARNING
-        "DXC not found; Native Scene raw shadowmask bytecode unavailable"
+        "DXC not found; Native Scene character skinning bytecode unavailable"
     )
 endif()
