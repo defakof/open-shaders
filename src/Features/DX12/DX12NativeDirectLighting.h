@@ -5,6 +5,7 @@
 #include "DX12NativeCharacterCasters.h"
 #include "DX12Resources.h"
 #include "VideoMemoryBudget.h"
+#include "DX12NativeWorldLightClusters.h"
 
 #include <array>
 #include <memory>
@@ -47,6 +48,8 @@ namespace DX12Native
 		static constexpr uint32_t available = MaterialFrameContract::DirectDiffuse | MaterialFrameContract::DirectSpecular | MaterialFrameContract::Transmission;
 		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material;
 		std::shared_ptr<const CharacterCasterFrame> characters;
+		std::shared_ptr<const WorldLightClusterFrame> clusters;
+		winrt::com_ptr<ID3D12Resource> emptyClusterTable;
 		winrt::com_ptr<ID3D12Resource> samples, visibility, lights, camera, counters, readback, counterInit;
 		winrt::com_ptr<ID3D12DescriptorHeap> descriptors;
 		winrt::com_ptr<ID3D12CommandAllocator> allocator;
@@ -82,7 +85,8 @@ namespace DX12Native
 		void Dispatch(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 			uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled = false,
-			std::shared_ptr<const CharacterCasterFrame> characters = nullptr, uint32_t quality = kShadowQualityQuality);
+			std::shared_ptr<const CharacterCasterFrame> characters = nullptr, uint32_t quality = kShadowQualityQuality,
+			std::shared_ptr<const WorldLightClusterFrame> clusters = nullptr);
 		std::shared_ptr<const DirectLightingFrame> Get(uint32_t frame) const
 		{
 			return current && current->frame == frame && current->readyFence &&

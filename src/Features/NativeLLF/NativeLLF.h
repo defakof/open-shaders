@@ -5,6 +5,7 @@
 #include "Features/LightLimitFix/ParticleInput.h"
 #include "NativeLightMetadataPolicy.h"
 #include "NativeLightSpatialPolicy.h"
+#include "Features/DX12/DX12NativeWorldLightClusters.h"
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -23,6 +24,7 @@ namespace NativeLLF
 		uint64_t geometryRevision = 0;
 		std::vector<DX12Native::DirectPointLight> points;
 		DX12Native::DirectDirectionalLight directional;
+		std::shared_ptr<const DX12Native::WorldLightClusterFrame> clusters;
 		bool available = false;
 	};
 
@@ -39,7 +41,7 @@ namespace NativeLLF
 		json GetDiagnostics() override;
 		void OnSceneTransitionReset(bool opening) override { if (opening) { ResetParticleInput(); ResetSpatialInput(); } }
 		std::optional<ParticleInput::Observation> ObserveParticlePass(RE::BSRenderPass* pass);
-		std::shared_ptr<const DirectInputFrame> CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady);
+		std::shared_ptr<const DirectInputFrame> CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady, ID3D12Device* clusterDevice = nullptr);
 
 	private:
 		struct SpatialWorkerState
@@ -49,6 +51,7 @@ namespace NativeLLF
 			std::atomic<uint64_t> tasks{0}, publications{0}, deferred{0};
 		};
 		std::atomic<std::shared_ptr<SpatialWorkerState>> spatialWorker;
+		DX12Native::WorldLightClusterWorker clusterWorker;
 		struct PreparedCache
 		{
 			std::shared_ptr<const DX12::Grid> grid;

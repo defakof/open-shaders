@@ -825,7 +825,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 		return;
 	const auto lightGrid = grid && !grid->requested.empty() && grid->requested.front().scope == material->scope &&
 		grid->geometryRevision == material->geometryRevision ? grid : nullptr;
-	const auto lights = globals::features::nativeLLF.CollectDirectInputs(lightGrid, material->scope, material->geometryRevision, frame, opaqueReady);
+	const auto lights = globals::features::nativeLLF.CollectDirectInputs(lightGrid, material->scope, material->geometryRevision, frame, opaqueReady, backend->d3d12Device.get());
 	if (!lights) { if (frame % 120u == 0u) logger::warn("[D01] frame={} direct lighting rejected: no light inputs", frame); return; }
 	if (!fullNativeDirect)
 		fullNativeDirect = std::make_unique<DX12Native::DirectLightingTrace>();
@@ -834,7 +834,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	fullNativeDirect->Dispatch(*backend, material, lights->points, lights->available,
 		lights->directional, uint32_t(viewport.x), uint32_t(viewport.y),
 		globals::features::foliageLighting.loaded && globals::features::foliageLighting.GetCommonBufferData().EnableFoliageScattering != 0,
-		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame));
+		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters);
 }
 
 void DX12NativeScene::ResetFullNativeEnvironment()

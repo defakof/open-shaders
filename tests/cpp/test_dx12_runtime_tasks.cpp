@@ -10,6 +10,7 @@
 #include "Utils/RuntimeTaskGate.h"
 #include "Features/DX12/CharacterPreparationPolicy.h"
 #include "Features/DX12/AccelerationBatchPolicy.h"
+#include "Features/DX12/NativeWorldClusterMask.h"
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -998,4 +999,26 @@ TEST_CASE("Static BLAS batch uses aligned disjoint upload and scratch slices", "
     CHECK(batch.slices[1].scratch == 512);
     CHECK_FALSE(batch.Add({ 4096, 4096, 4096 }, 256, 4096, allocation));
     CHECK(batch.overBudget);
+}
+
+TEST_CASE("Native direct light world masks preserve ordered emitter membership", "[dx12][lighting]")
+{
+    using namespace DX12Native::WorldClusters;
+    const std::vector<Sphere> spheres{ { {-1024, 0, 0}, 16 }, { {1024, 0, 0}, 16 } };
+    const auto grid = MakeGrid(spheres);
+    REQUIRE(grid);
+    const auto table = BuildMaskTable(*grid, spheres);
+    REQUIRE(table.size() == kMaskHeaderWords + grid->Count());
+    CHECK(table[0] == 1u);
+    CHECK(table[1] == 2u);
+    CHECK(table[2] == 1u);
+    const auto cell = [&](const Sphere& sphere) {
+        std::array<uint32_t,3> p{};
+        for (uint32_t a=0;a<3;++a) p[a] = uint32_t(std::floor((sphere.center[a]-grid->origin[a])/grid->extent[a]));
+        return p[0]+grid->size[0]*(p[1]+grid->size[1]*p[2]);
+    };
+    CHECK((table[kMaskHeaderWords+cell(spheres[0])] & 1u) != 0u);
+    CHECK((table[kMaskHeaderWords+cell(spheres[0])] & 2u) == 0u);
+    CHECK((table[kMaskHeaderWords+cell(spheres[1])] & 2u) != 0u);
+    CHECK((table[kMaskHeaderWords+cell(spheres[1])] & 1u) == 0u);
 }

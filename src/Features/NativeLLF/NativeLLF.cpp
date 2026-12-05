@@ -114,6 +114,7 @@ std::optional<NativeLLF::Policy::AuthoredLight> NativeLLF::Producer::FindMetadat
 void NativeLLF::Producer::ResetSpatialInput()
 {
 	spatialWorker.store(nullptr, std::memory_order_release);
+	clusterWorker.Reset();
 	preparedCache.store(nullptr, std::memory_order_release);
 	directInputPublication.store(nullptr, std::memory_order_release);
 	directInputCacheHits.store(0, std::memory_order_relaxed);
@@ -375,7 +376,7 @@ void NativeLLF::Producer::CaptureEmitter(const LightLimitFix::ParticleLightInfo&
 	}
 }
 
-std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady)
+std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectDirectInputs(std::shared_ptr<const DX12::Grid> grid, uint32_t scope, uint64_t geometryRevision, uint32_t frame, bool opaqueReady, ID3D12Device* clusterDevice)
 {
 	if (!loaded || !globals::features::dx12Control.WantsMaterialPreparation() || !globals::state || !scope)
 		return {};
@@ -704,6 +705,13 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 	shadowInputCount.store(shadows, std::memory_order_relaxed);
 	nonShadowInputCount.store(uint32_t(directLights.size()) - shadows, std::memory_order_relaxed);
 	result.available = runtimeAvailable || !directLights.empty() || directional.direction.w != 0.0f;
+	if (clusterDevice && !directLights.empty()) {
+		std::vector<DX12Native::WorldClusters::Sphere> spheres;
+		spheres.reserve(directLights.size());
+		for (const auto& light : directLights)
+			spheres.push_back({ { light.position.x, light.position.y, light.position.z }, light.radius });
+		result.clusters = clusterWorker.Update(clusterDevice, scope, std::move(spheres));
+	}
 	// Do not retain an unavailable attempt: later hooks may provide light inputs.
 	if (!result.available) return {};
 	auto published = std::make_shared<const DirectInputFrame>(std::move(result));

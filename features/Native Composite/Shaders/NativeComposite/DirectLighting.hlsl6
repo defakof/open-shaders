@@ -41,6 +41,7 @@ ByteAddressBuffer TerrainShadowRows : register(t523);
 StructuredBuffer<Binding> TerrainShadowBindings : register(t524);
 StructuredBuffer<MaterialRecord> TerrainShadowRecords : register(t525);
 ByteAddressBuffer AuthoredEnvironment : register(t526);
+ByteAddressBuffer WorldLightClusters : register(t527);
 
 cbuffer DirectInputs : register(b0)
 {
@@ -390,6 +391,18 @@ uint Shade(uint2 pixel, float3 world, float3 cameraWorld, out uint rays)
 }
 
 
+void AdmitTileLight(uint i)
+{
+    float4 light = Lights[i * DirectLightRecordVectors];
+    float3 nearest = clamp(light.xyz,TileMin[0],TileMax[0]);
+    float3 delta = light.xyz-nearest;
+    if (dot(delta,delta) <= light.w*light.w) {
+        uint index;
+        InterlockedAdd(TileCount,1u,index);
+        TileLights[index]=i;
+    }
+}
+
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -409,16 +422,42 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
     if (all(TileMin[0] <= TileMax[0])) {
-        [loop] for (uint i=lane; i<min(LightCount,2048u); i+=64u) {
-            float4 light = Lights[i * DirectLightRecordVectors];
-            float3 nearest = clamp(light.xyz,TileMin[0],TileMax[0]);
-            float3 delta = light.xyz-nearest;
-            if (dot(delta,delta) <= light.w*light.w) {
-                uint index;
-                InterlockedAdd(TileCount,1u,index);
-                TileLights[index]=i;
+        bool dense = true;
+        if (WorldLightClusters.Load(0u) != 0u && WorldLightClusters.Load(4u) == LightCount) {
+            const uint words = WorldLightClusters.Load(8u);
+            const float3 origin = asfloat(WorldLightClusters.Load3(16u));
+            const float3 extent = asfloat(WorldLightClusters.Load3(32u));
+            const uint3 dims = WorldLightClusters.Load3(48u);
+            const float3 end = origin + extent * float3(dims);
+            if (any(TileMax[0] < origin) || any(TileMin[0] >= end)) {
+                dense = false;
+            } else {
+                const uint3 lo = uint3(clamp(floor((TileMin[0] - origin) / extent),0.0,float3(dims-1u)));
+                const uint3 hi = uint3(clamp(floor((TileMax[0] - origin) / extent),0.0,float3(dims-1u)));
+                const uint3 span = hi-lo+1u;
+                // Large depth-discontinuous screen tiles cost less as a dense
+                // native scan. Both cases use the same material/shadow shader.
+                if (span.x*span.y*span.z <= 64u && words <= 64u) {
+                    dense = false;
+                    if (lane < words) {
+                        uint mask = 0u;
+                        [loop] for (uint z=lo.z;z<=hi.z;++z)
+                            [loop] for (uint y=lo.y;y<=hi.y;++y)
+                                [loop] for (uint x=lo.x;x<=hi.x;++x) {
+                                    const uint cell=x+dims.x*(y+dims.y*z);
+                                    mask |= WorldLightClusters.Load(64u+4u*(cell*words+lane));
+                                }
+                        [loop] while (mask != 0u) {
+                            const uint i = lane*32u+uint(firstbitlow(mask));
+                            mask &= mask-1u;
+                            if (i < LightCount) AdmitTileLight(i);
+                        }
+                    }
+                }
             }
         }
+        if (dense)
+            [loop] for (uint i=lane; i<min(LightCount,2048u); i+=64u) AdmitTileLight(i);
     }
     GroupMemoryBarrierWithGroupSync();
     if (all(pixel < Size)) {

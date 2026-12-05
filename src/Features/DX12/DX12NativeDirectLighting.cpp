@@ -108,7 +108,7 @@ namespace DX12Native
 		ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 0, NativePBR::kGpuTextureDescriptorCapacity);
 		ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
 		ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 520);
-		CD3DX12_ROOT_PARAMETER parameters[20];
+		CD3DX12_ROOT_PARAMETER parameters[21];
 		parameters[0].InitAsDescriptorTable(1, &ranges[2]);
 		parameters[1].InitAsShaderResourceView(1);
 		parameters[2].InitAsShaderResourceView(2);
@@ -129,6 +129,7 @@ namespace DX12Native
 		parameters[17].InitAsShaderResourceView(524);
 		parameters[18].InitAsShaderResourceView(525);
 		parameters[19].InitAsShaderResourceView(526);
+		parameters[20].InitAsShaderResourceView(527);
 		std::array<CD3DX12_STATIC_SAMPLER_DESC, 4> samplers;
 		for (uint32_t mode = 0; mode < 4; ++mode)
 			samplers[mode] = CD3DX12_STATIC_SAMPLER_DESC(mode, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -156,7 +157,8 @@ namespace DX12Native
 	void DirectLightingTrace::Dispatch(const GraphicsBackend& backend,
 		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 		std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
-		uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled, std::shared_ptr<const CharacterCasterFrame> characters, uint32_t quality)
+		uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled, std::shared_ptr<const CharacterCasterFrame> characters, uint32_t quality,
+		std::shared_ptr<const WorldLightClusterFrame> clusters)
 	{
 		CS_GPU_PASS("NativeLighting::Direct");
 		if (!material || (current && current->material == material)) return;
@@ -220,6 +222,7 @@ namespace DX12Native
 				Eval::Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(replacement->descriptors.put())));
 				replacement->camera = Eval::Buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 				replacement->lights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+				replacement->emptyClusterTable = Eval::Table(device, std::vector<uint32_t>(WorldClusters::kMaskHeaderWords, 0u));
 				replacement->counters = Eval::Buffer(device, kCounterBytes, D3D12_HEAP_TYPE_DEFAULT,
 					D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 				replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -261,6 +264,10 @@ namespace DX12Native
 				}
 			}
 			const uint32_t lightCount = uint32_t(records.size() / kLightRecordVectors);
+			// Clusters index exactly the admitted record order. If validation
+			// removed a source, do not consume its incompatible publication.
+			slot->clusters = clusters && clusters->table && !rejectedCount && clusters->lightCount == lightCount &&
+				clusters->scope == slot->material->scope && clusters->device.get() == device ? std::move(clusters) : nullptr;
 			// Invalid individual emitters do not invalidate otherwise usable receiver tiles.
 			// SelectedDirectLights remains diagnostic; a zero-light result is not full coverage.
 			if (records.empty()) records.resize(kLightRecordVectors);
@@ -337,6 +344,7 @@ namespace DX12Native
 			command->SetComputeRootShaderResourceView(17,slot->material->rasterMaterialEvaluation->bindings->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(18,slot->material->rasterMaterialEvaluation->records->GetGPUVirtualAddress());
 			command->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():unusedAddress);
+			command->SetComputeRootShaderResourceView(20, (slot->clusters ? slot->clusters->table : slot->emptyClusterTable)->GetGPUVirtualAddress());
 			if (!fresh) {
 				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 				command->ResourceBarrier(1, &counterStart);
