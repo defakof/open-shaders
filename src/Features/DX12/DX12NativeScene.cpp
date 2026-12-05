@@ -1,5 +1,6 @@
 #include "DX12NativeScene.h"
 #include "DX12NativeDiagnosticGates.h"
+#include "DX12GpuRetirement.h"
 #include "NativeOrdinaryMaterialReuse.h"
 #include "EngineFixes/LandscapeSeamsFix.h"
 #include "RE/B/BGSMaterialObject.h"
@@ -222,6 +223,7 @@ void DX12NativeScene::OnDepthPrepassReady()
 void DX12NativeScene::PrepareLoadingScene(std::shared_ptr<const DX12::Grid> grid)
 {
 	ApplyPendingLoadingReset();
+	if (DX12Native::GpuRetirementFailed()) return;
 	if (!grid || !globals::features::dx12Resources.IsLoading() || !globals::features::dx12Control.IsActive() || !AllowsNativeSceneWork() ||
 		!globals::d3d::device || !globals::d3d::context ||
 		!std::ranges::any_of(grid->resident, [](const auto& tile) { return tile && !tile->shapes.empty(); }))
@@ -239,6 +241,11 @@ void DX12NativeScene::PreShadowMaps()
 		return;
 	}
 	ApplyPendingLoadingReset();
+	if (DX12Native::GpuRetirementFailed()) {
+		static bool reported=false;
+		if (!std::exchange(reported,true)) logger::error("[NativeDX12] GPU retirement fault; scene preparation suspended until restart");
+		return;
+	}
 	if (globals::features::dx12Resources.IsLoading() || !globals::state || !globals::game::graphicsState ||
 		!globals::state->startupMenuInitializationComplete.load(std::memory_order_acquire) ||
 		(globals::game::ui && globals::game::ui->IsMenuOpen(RE::MainMenu::MENU_NAME))) {
@@ -481,6 +488,7 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	if (fullNativeDirect)
 		fullNativeDirect->Poll(frame);
 	globals::features::nativePBR.Poll(frame);
+	if (DX12Native::GpuRetirementFailed()) return;
 	auto scene = acceleration.GetScene();
 	const auto grid = globals::features::dx12Resources.GetGrid();
 	if (scene && (!grid || grid->requested.empty() || scene->scope != grid->requested.front().scope ||
@@ -519,8 +527,10 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	}
 	const auto material = globals::features::nativePBR.Get(frame);
 	if (frame % 120u == 0u || (DX12Native::DiagnosticGates::FrameMask(frame, globals::state && globals::state->IsDeveloperMode()) & DX12Native::DiagnosticGates::TraceMask)) logger::info("[D01] frame={} NativePBR status {}", frame, globals::features::nativePBR.GetDiagnostics().dump());
-	if (!material)
+	if (!material) {
+		if (frame % 120u == 0u) logger::warn("[NativeDX12] frame={} no coherent material publication; see NativePBR status above",frame);
 		return;
+	}
 	if (fullNativeDirect && fullNativeDirect->Get(frame))
 		return;
 	const auto lightGrid = grid && !grid->requested.empty() && grid->requested.front().scope == material->scope &&

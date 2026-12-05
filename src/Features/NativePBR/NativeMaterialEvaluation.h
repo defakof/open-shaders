@@ -8,6 +8,7 @@
 #include "Features/NativePBR/MaterialInterpretation.h"
 #include "RE/B/BSShaderProperty.h"
 #include "Features/DX12/VideoMemoryBudget.h"
+#include "Features/DX12/SystemMemoryBudget.h"
 #include <DirectXTex.h>
 #include "RE/B/BSResourceNiBinaryStream.h"
 #include <directx/d3dx12.h>
@@ -37,6 +38,7 @@ namespace DX12Native
 		};
 		struct Upload
 		{
+			std::shared_ptr<void> stagingMemory;
 			std::shared_ptr<const Texture> texture;
 			winrt::com_ptr<ID3D12Resource> staging;
 			std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
@@ -165,12 +167,15 @@ namespace DX12Native
 			if (ec && ec != std::errc::no_such_file_or_directory) return reject("file access");
 			uint64_t size = 0;
 			std::filesystem::file_time_type stamp{};
+			std::shared_ptr<void> sourceMemory;
 			std::vector<uint8_t> archiveBytes;
 			constexpr uint64_t maxSource = 128ull * 1024 * 1024;
 			if (loose) {
 				size = std::filesystem::file_size(path, ec);
 				if (ec || !size) return reject("empty or unreadable loose file");
 				if (size > remaining || size > maxSource) return reject("source budget");
+				sourceMemory = DX12::TextureSystemMemoryBudget::TryAcquire(size);
+				if (!sourceMemory) return reject("system texture memory budget");
 				stamp = std::filesystem::last_write_time(path, ec);
 				if (ec) return reject("file timestamp");
 			} else {
@@ -183,6 +188,8 @@ namespace DX12Native
 				size = stream.stream->totalSize;
 				if (!size) return reject("empty archive asset");
 				if (size > remaining || size > maxSource) return reject("source budget");
+				sourceMemory = DX12::TextureSystemMemoryBudget::TryAcquire(size);
+				if (!sourceMemory) return reject("system texture memory budget");
 				archiveBytes.resize(size_t(size));
 				if (!stream.read(archiveBytes.data(), uint32_t(size))) return reject("archive read");
 			}
@@ -220,6 +227,11 @@ namespace DX12Native
 			const auto stagingAllocation = device->GetResourceAllocationInfo(0, 1, &stagingDesc).SizeInBytes;
 			if (stagingAllocation == UINT64_MAX || stagingAllocation > remaining - allocation)
 				return reject("DXGI upload budget");
+			// Padded D3D12 footprints conservatively bound supported DDS decoded rows.
+			auto decodeMemory = DX12::TextureSystemMemoryBudget::TryAcquire(stagingBytes);
+			if (!decodeMemory) return reject("system texture memory budget");
+			upload.stagingMemory = DX12::TextureSystemMemoryBudget::TryAcquire(stagingAllocation);
+			if (!upload.stagingMemory) return reject("system texture memory budget");
 			DirectX::ScratchImage image;
 			const auto decode = loose ? DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NO_LEGACY_EXPANSION, nullptr, image) :
 				DirectX::LoadFromDDSMemory(archiveBytes.data(), archiveBytes.size(), DirectX::DDS_FLAGS_NO_LEGACY_EXPANSION, nullptr, image);
@@ -450,7 +462,7 @@ namespace DX12Native
 								continue;
 							}
 							if (reason == "native texture pending" || reason == "native texture admission deferred" ||
-									reason == "DXGI upload budget" || reason == "source budget" || reason == "GPU allocation/upload setup")
+									reason == "DXGI upload budget" || reason == "source budget" || reason == "system texture memory budget" || reason == "GPU allocation/upload setup")
 								result->textureRequestsPending = true;
 							if (!texture) {
 								if (incompatibleBc4) {

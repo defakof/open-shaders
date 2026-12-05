@@ -79,6 +79,7 @@ namespace DX12Native
             bool submitted = false;
             try {
                 auto* d = registry->device.get();
+                if (GpuRetirementFailed()) { Finish(registry,entry,generation,{},"native GPU retirement failed; restart required"); return; }
                 if (GpuDeviceRemoved(d)) { Finish(registry,entry,generation,{},"native device removed"); return; }
                 bool closing;
                 { std::scoped_lock lock(registry->mutex); closing=registry->closing; }
@@ -112,10 +113,12 @@ namespace DX12Native
                 Eval::RecordUploads(batch->commands.get(),batch->uploads,true);
                 Eval::Check(batch->commands->Close());
                 ID3D12CommandList* lists[]{batch->commands.get()};
+                if (GpuRetirementFailed()) { Finish(registry,entry,generation,{},"native GPU retirement failed; restart required"); return; }
                 batch->queue->ExecuteCommandLists(1,lists);
                 submitted=true;
                 const auto signal=batch->queue->Signal(batch->fence.get(),1);
                 if (FAILED(signal)) {
+                    MarkGpuRetirementFailed();
                     RetireAfterFences(batch,registry->device,{FencePoint(batch->fence.get(),UINT64_MAX)});
                     Finish(registry,entry,generation,{},"native texture copy signal failed");
                     return;
@@ -134,8 +137,10 @@ namespace DX12Native
                     }
                 }
             } catch (...) {
-                if (submitted && batch)
+                if (submitted && batch) {
+                    MarkGpuRetirementFailed();
                     RetireAfterFences(batch,registry->device,{FencePoint(batch->fence.get(),UINT64_MAX)});
+                }
                 Finish(registry,entry,generation,{},"GPU allocation/upload setup");
             }
         }
@@ -179,6 +184,8 @@ namespace DX12Native
         return {{"active",!registry->closing},{"trackedUniqueTextureBytes",uniqueBytes},
             {"registryOnlyTextureBytes",registryOnlyBytes},{"residentAssets",ready},
             {"inFlight",registry->inflight},{"trackedEntries",registry->entries.size()},
+            {"systemTextureReservedBytes",DX12::TextureSystemMemoryBudget::Bytes()},
+            {"systemTextureLimitBytes",DX12::TextureSystemMemoryBudget::kLimit},{"retirementFault",GpuRetirementFailed()},
             {"admitted",registry->admitted},{"completed",registry->completed},
             {"failed",registry->failures},{"readyCacheHits",registry->readyHits},
             {"deduplicatedPending",registry->pendingHits},{"admissionDeferred",registry->deferred},
@@ -245,6 +252,7 @@ namespace DX12Native
             return ready;
         }
         if (!request) return {};
+        if (GpuRetirementFailed()) {reason="native GPU retirement failed; restart required";return {};}
         auto scheduler=DX12::GetTaskScheduler();
         if (!scheduler) {reason="native texture admission deferred";return {};}
         {
@@ -259,11 +267,13 @@ namespace DX12Native
                         (!value->ready || value->ready.use_count()==1);
                 });
             }
+            if (const auto found=registry->entries.find(key);found!=registry->entries.end()) {
+                if (found->second->pending) {++registry->pendingHits;reason="native texture pending";return {};}
+                if (found->second->ready && found->second->ready!=ready) return found->second->ready;
+            }
+            if (registry->inflight>=kMaxInflight || GpuRetirementFailed()) {++registry->deferred;reason="native texture admission deferred";return {};}
             auto& current=registry->entries[key];
             if (!current) current=std::make_shared<Entry>();
-            if (current->pending) {++registry->pendingHits;reason="native texture pending";return {};}
-            if (current->ready && current->ready!=ready) return current->ready;
-            if (registry->inflight>=kMaxInflight) {++registry->deferred;reason="native texture admission deferred";return {};}
             current->ready.reset();
             current->failure.clear();
             current->touched=now;

@@ -4,6 +4,7 @@
 
 #include <Windows.h>
 #include <cstdint>
+#include <atomic>
 #include <d3d12.h>
 #include <functional>
 #include <memory>
@@ -13,6 +14,15 @@
 
 namespace DX12Native
 {
+	// An untrackable submission is a fatal native-session fault, not a retryable allocation failure.
+	inline std::atomic<bool> gpuRetirementFailed{false};
+	inline bool GpuRetirementFailed() { return gpuRetirementFailed.load(std::memory_order_acquire); }
+	inline void MarkGpuRetirementFailed()
+	{
+		if (!gpuRetirementFailed.exchange(true, std::memory_order_acq_rel))
+			OutputDebugStringA("DX12 native retirement failed; new affected submissions suspended until restart\n");
+	}
+
 	// Completion sentinels mean device removal, never successful GPU work.
 	inline bool GpuFenceRetired(ID3D12Fence* fence, uint64_t value)
 	{
@@ -125,7 +135,8 @@ namespace DX12Native
 						continue;
 					}
 
-					// A UINT64_MAX dependency is deliberately held until device removal: it represents submitted work for which no completion marker exists.
+					// A missing completion marker must also stop further affected submissions.
+				if (dependency.value == UINT64_MAX) MarkGpuRetirementFailed();
 					try {
 						if (NotifyOnFence(dependency, [pending] { Continue(pending); }))
 							return;
@@ -139,7 +150,8 @@ namespace DX12Native
 					}
 
 					// Quarantine untrackable submissions for process lifetime if completion cannot be registered safely.
-					OutputDebugStringA("DX12 GPU retirement registration failed; retaining resources until process exit\n");
+					MarkGpuRetirementFailed();
+				OutputDebugStringA("DX12 GPU retirement registration failed; retaining resources until process exit\n");
 					(void)new std::shared_ptr<Retirement>(std::move(pending));
 					return;
 				}

@@ -1,7 +1,5 @@
 #include "NativeTextureSubstitution.h"
-#include "NativeMaterialEvaluation.h"
 #include "Features/DX12/DX12Control.h"
-#include "Features/DX12/DX12TaskScheduler.h"
 #include "Globals.h"
 #include "Hooks.h"
 #include "Util.h"
@@ -38,7 +36,6 @@
 #include <array>
 #include <vector>
 #include <chrono>
-#include <deque>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -53,7 +50,6 @@ namespace NativePBR
         using Clock=std::chrono::steady_clock;
         using Material=RE::BSLightingShaderMaterialBase;
         using Pointer=RE::NiSourceTexturePtr;
-        using Eval=DX12Native::NativeMaterialEvaluation;
 
         // Read the pinned CommonLib intrusive counter without modifying ownership.
         struct MaterialRefCountAccess : RE::BSIntrusiveRefCounted {
@@ -65,7 +61,7 @@ namespace NativePBR
             }
         };
 
-        constexpr size_t kMaxAliasMaterials=32768, kMaxPendingAssets=32768;
+        constexpr size_t kMaxAliasMaterials=32768;
         struct Alias { std::string path; const RE::NiSourceTexture* dummy=nullptr; };
         struct MaterialAliases {
             RE::BSTSmartPointer<RE::BSShaderMaterial> owner;
@@ -73,17 +69,13 @@ namespace NativePBR
             Clock::time_point touched=Clock::now();
             bool protectedConsumer=false;
         };
-        struct PendingAsset { std::string path; bool cube=false; };
         struct Registry {
             std::mutex mutex, dummyMutex;
             std::array<Pointer,4> dummies;
             std::unordered_map<const Material*,MaterialAliases> aliases;
-            std::deque<PendingAsset> pending;
-            std::unordered_set<std::string> pendingKeys, admittedKeys;
             Clock::time_point lastTrim{};
-            std::atomic<bool> pumpScheduled{false};
             std::atomic<uint64_t> preLoad{0},lateSwap{0},water{0},protectedRequests{0},dummyFailures{0},
-                unresolved{0},queued{0},deferred{0},nativeAdmitted{0},protectedMaterials{0},protectedRestored{0},protectedRestoreFailures{0};
+                unresolved{0},protectedMaterials{0},protectedRestored{0},protectedRestoreFailures{0};
         };
         // Engine-owned smart pointers must not be destroyed by DLL static
         // teardown after the game memory manager has stopped.
@@ -279,19 +271,6 @@ namespace NativePBR
             });
         }
 
-        void QueueOriginal(Use use,Kind kind,const std::string& path)
-        {
-            if(!RequestOriginal(use,kind)) return;
-            auto& registry=State();
-            const auto key=path+(kind==Kind::Cube?"|cube":"|2d");
-            std::scoped_lock lock(registry.mutex);
-            if(registry.pendingKeys.contains(key) || registry.admittedKeys.contains(key)) return;
-            if(registry.pending.size()>=kMaxPendingAssets) {++registry.deferred;return;}
-            registry.pendingKeys.insert(key);
-            registry.pending.push_back({path,kind==Kind::Cube});
-            ++registry.queued;
-        }
-
         struct LoadContext
         {
             Use use=Use::Protected;
@@ -349,13 +328,11 @@ namespace NativePBR
             }
         }
 
-        void CommittedSwap(Use use,Kind kind,const std::string& path,bool late)
+        void CommittedSwap(Use use,bool late)
         {
             if(late) ++State().lateSwap; else ++State().preLoad;
             if(use==Use::Water) ++State().water;
-            // The dummy has already replaced the engine reference. Native
-            // original loading is admitted only afterwards from this hook.
-            try {QueueOriginal(use,kind,path);} catch (...) {++State().deferred;}
+            // Actual material bindings request original textures on demand.
         }
 
         bool ReplaceTextureSet(RE::BSTextureSet* set,uint32_t slot,Pointer& out,Material* material)
@@ -368,7 +345,7 @@ namespace NativePBR
             if(!dummy) return false;
             if(!RecordDestination(material,&out,path,dummy.get(),slot)) {++State().unresolved;return false;}
             out=std::move(dummy);
-            CommittedSwap(Use::Lighting,kind,path,false);
+            CommittedSwap(Use::Lighting,false);
             return true;
         }
 
@@ -421,7 +398,7 @@ namespace NativePBR
                         auto dummy=Dummy(kind);
                         if(dummy && RecordDestination(context->material,&out,canonical,dummy.get(),slot)) {
                             out=dummy;
-                            CommittedSwap(context->use,kind,canonical,false);
+                            CommittedSwap(context->use,false);
                             return;
                         }
                     } else if(allowed) ++State().protectedRequests;
@@ -517,7 +494,7 @@ namespace NativePBR
             if(authored) ForgetAlias(material,&field);
             else if(!RememberAlias(material,&field,path,dummy.get())) {++State().unresolved;return;}
             field=std::move(dummy);
-            CommittedSwap(Use::Lighting,kind,path,true);
+            CommittedSwap(Use::Lighting,true);
         }
 
         template<class P> void ReplaceWater(P& field)
@@ -539,7 +516,7 @@ namespace NativePBR
             auto dummy=Dummy(kind);
             if(!dummy) return;
             field=dummy;
-            CommittedSwap(Use::Water,kind,path,true);
+            CommittedSwap(Use::Water,true);
         }
 
         template<class Manager> void ReplaceWaterFlowMap()
@@ -741,63 +718,32 @@ namespace NativePBR
             if(now-registry.lastTrim>=std::chrono::seconds(1)) {
                 registry.lastTrim=now;
                 for(auto it=registry.aliases.begin();it!=registry.aliases.end();) {
-                    if(MaterialRefCountAccess::Read(*it->second.owner)==1 && now-it->second.touched>std::chrono::seconds(10)) {
+                    if(now-it->second.touched>std::chrono::seconds(10) &&
+                        (MaterialRefCountAccess::Read(*it->second.owner)==1 ||
+                            (it->second.fields.empty() && !it->second.protectedConsumer))) {
                         retired.push_back(std::move(it->second.owner));
                         it=registry.aliases.erase(it);
                     } else ++it;
                 }
             }
-            if(registry.pending.empty()) return;
         }
-        if(registry.pumpScheduled.exchange(true,std::memory_order_acq_rel)) return;
-        const auto scheduler=DX12::GetTaskScheduler();
-        if(scheduler) {
-            try {
-                winrt::com_ptr<ID3D12Device> retained; retained.copy_from(device);
-                if(scheduler->TrySubmit(DX12::TaskLane::TextureResidency,[retained] {
-                    auto& registry=State();
-                    const SKSE::stl::scope_exit complete([&]() noexcept {registry.pumpScheduled.store(false,std::memory_order_release);});
-                    for(uint32_t i=0;i<16;++i) {
-                        PendingAsset asset;
-                        {
-                            std::scoped_lock lock(registry.mutex);
-                            if(registry.pending.empty()) break;
-                            asset=std::move(registry.pending.front());registry.pending.pop_front();
-                            registry.pendingKeys.erase(asset.path+(asset.cube?"|cube":"|2d"));
-                        }
-                        std::string reason;
-                        try {
-                            const auto ready=Eval::AcquireSharedTexture(retained.get(),asset.path,asset.cube,true,reason);
-                            if(ready || reason=="native texture pending") {
-                                ++registry.nativeAdmitted;
-                                std::scoped_lock lock(registry.mutex);
-                                if(registry.admittedKeys.size()<kMaxPendingAssets)
-                                    registry.admittedKeys.insert(asset.path+(asset.cube?"|cube":"|2d"));
-                            }
-                            else if(reason=="native texture admission deferred") {
-                                QueueOriginal(Use::Lighting,asset.cube?Kind::Cube:Kind::White,asset.path);
-                                break;
-                            }
-                        } catch (...) {++registry.deferred;}
-                    }
-                })) return;
-            } catch (...) {}
-        }
-        registry.pumpScheduled.store(false,std::memory_order_release);
     }
 
     json NativeTextureSubstitutionStatus()
     {
         auto& registry=State();
         std::scoped_lock lock(registry.mutex);
+        size_t aliasFields=0, registryOnly=0;
+        for(const auto& [_,entry]:registry.aliases) {
+            aliasFields+=entry.fields.size();
+            registryOnly+=MaterialRefCountAccess::Read(*entry.owner)==1;
+        }
         return {{"active",Active()},{"preLoadSwaps",registry.preLoad.load()},{"loadedReferenceSwaps",registry.lateSwap.load()},
             {"proceduralWaterSwaps",registry.water.load()},{"protectedRequests",registry.protectedRequests.load()},
             {"protectedMaterials",registry.protectedMaterials.load()},{"protectedRestored",registry.protectedRestored.load()},
             {"protectedRestoreFailures",registry.protectedRestoreFailures.load()},
             {"dummyLoadFailures",registry.dummyFailures.load()},{"unresolvedIdentity",registry.unresolved.load()},
-            {"retainedAliasMaterials",registry.aliases.size()},{"pendingOriginalAssets",registry.pending.size()},
-            {"queuedOriginalAssets",registry.queued.load()},{"nativeRequestsAdmitted",registry.nativeAdmitted.load()},
-            {"prewarmedAssetKeys",registry.admittedKeys.size()},
-            {"deferredRequests",registry.deferred.load()}};
+            {"retainedAliasMaterials",registry.aliases.size()},{"retainedAliasFields",aliasFields},
+            {"registryOnlyMaterials",registryOnly},{"originalTexturePolicy","geometry demand only"}};
     }
 }

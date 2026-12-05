@@ -96,8 +96,12 @@ namespace DX12Native
 		std::shared_ptr<const DirectLightingFrame> direct, std::shared_ptr<const IndirectLightingFrame> indirect)
 	{
 		CS_GPU_PASS("NativeComposite::Opaque");
-		if (!material || !material->IsCoherent(material->frame, material->width, material->height))
+		if (GpuRetirementFailed()) return;
+		if (!material || !material->IsCoherent(material->frame, material->width, material->height)) {
+			if (globals::state && globals::state->frameCount % 120u == 0u)
+				logger::warn("[NativeComposite] Opaque color has no coherent material publication");
 			return;
+		}
 		const auto validLighting = [&](const auto& lighting) {
 			return lighting && lighting->samples && lighting->readyFence &&
 				lighting->frame == material->frame && lighting->width == material->width &&

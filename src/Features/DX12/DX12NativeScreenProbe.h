@@ -911,6 +911,7 @@ namespace DX12Native
 				}
 				rasterEventGeneration = generation;
 			}
+			if (GpuRetirementFailed()) { failure="Native GPU retirement fault; restart required"; return; }
 			if (fullResolution && std::ranges::all_of(submissions, [](const auto& entry) { return bool(entry); }))
 				WaitForInputRetirement(frame);
 			if (!WantsFrame(frame,continuous)) {
@@ -1016,7 +1017,7 @@ namespace DX12Native
 						// Asset/format/read failures are not proof that the old revision is current.
 						const bool capacityOnly=!newEval.failureReasons.empty() &&
 							std::ranges::all_of(newEval.failureReasons,[](const auto& item) {
-								return item.first=="descriptor capacity" || item.first=="DXGI upload budget" || item.first=="source budget" ||
+								return item.first=="descriptor capacity" || item.first=="DXGI upload budget" || item.first=="source budget" || item.first=="system texture memory budget" ||
 									item.first=="native texture pending" || item.first=="native texture admission deferred";
 							});
 						if (trace && (lostBindings || lostRoleBindings))
