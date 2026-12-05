@@ -156,6 +156,88 @@ namespace DX12Native
 		completion = std::move(newFence);
 	}
 
+	std::shared_ptr<DirectLightingFrame>* DirectLightingTrace::FindSlot(uint32_t width, uint32_t height)
+	{
+		std::shared_ptr<DirectLightingFrame>* empty = nullptr;
+		std::shared_ptr<DirectLightingFrame>* reusable = nullptr;
+		for (auto& slot : slots) {
+			if (!slot) {
+				if (!empty) empty = &slot;
+				continue;
+			}
+			if (slot.use_count() != 1 || !GpuFenceRetired(slot->readyFence.get(), slot->readyValue))
+				continue;
+			if (slot->width == width && slot->height == height)
+				return &slot;
+			if (!reusable) reusable = &slot;
+		}
+		return empty ? empty : reusable;
+	}
+
+	std::shared_ptr<DirectLightingFrame> DirectLightingTrace::AllocateSlot(ID3D12Device* device, uint32_t width, uint32_t height)
+	{
+		const uint64_t bytes = uint64_t(width) * height * kLightingStride;
+		const uint64_t visibilityBytes = uint64_t(width) * height * sizeof(uint32_t);
+		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride)
+			throw std::runtime_error("Invalid direct lighting extent");
+		const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		const uint64_t allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+		const auto visibilityDesc = CD3DX12_RESOURCE_DESC::Buffer(visibilityBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		const uint64_t visibilityAllocation = device->GetResourceAllocationInfo(0, 1, &visibilityDesc).SizeInBytes;
+		if (allocation == UINT64_MAX || visibilityAllocation == UINT64_MAX || visibilityAllocation > UINT64_MAX - 1024 * 1024 || allocation > UINT64_MAX - visibilityAllocation - 1024 * 1024)
+			throw std::runtime_error("Direct lighting allocation unsupported");
+		const uint64_t required = allocation + visibilityAllocation + 1024 * 1024;
+		uint64_t tracked = 0;
+		for (const auto& held : slots) if (held) tracked += held->allocationBytes;
+		const auto budget = videoBudget.Query(device, tracked);
+		if (!budget.localBudget || required > budget.effectiveBytes || tracked > budget.effectiveBytes - required)
+			throw std::runtime_error("Direct lighting deferred by DXGI budget");
+		auto replacement = std::make_shared<DirectLightingFrame>();
+		replacement->allocationBytes = required;
+		replacement->width = width; replacement->height = height; replacement->rowPitch = width * kLightingStride;
+		replacement->samples = Eval::Buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		replacement->samples->SetName(L"NativeLighting::DiffuseSpecular");
+		replacement->visibilityRowPitch = width * sizeof(uint32_t);
+		replacement->visibility = Eval::Buffer(device, visibilityBytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		replacement->visibility->SetName(L"NativeLighting::VisibilityEvidence");
+		D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+		heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+		heapDesc.NumDescriptors = NativePBR::kGpuTextureDescriptorCapacity + 3;
+		heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+		Eval::Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(replacement->descriptors.put())));
+		replacement->camera = Eval::Buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+		replacement->lights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+		replacement->emptyClusterTable = Eval::Table(device, std::vector<uint32_t>(WorldClusters::kMaskHeaderWords, 0u));
+		replacement->counters = Eval::Buffer(device, kCounterBytes, D3D12_HEAP_TYPE_DEFAULT,
+			D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+		replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
+		Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
+		Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
+		Eval::Check(replacement->commands->Close());
+		return replacement;
+	}
+
+	void DirectLightingTrace::Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height)
+	{
+		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride)
+			return;
+		CS_GPU_PASS("NativeLighting::PrepareDirect");
+		Poll(frame);
+		try {
+			Initialize(backend);
+			if (completion->GetCompletedValue() == UINT64_MAX)
+				return;
+			auto* selected = FindSlot(width, height);
+			if (selected && (!*selected || (*selected)->width != width || (*selected)->height != height))
+				*selected = AllocateSlot(backend.d3d12Device.get(), width, height);
+		} catch (const std::exception& error) {
+			failure = error.what();
+		}
+	}
+
 	void DirectLightingTrace::Dispatch(const GraphicsBackend& backend,
 		std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 		std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
@@ -174,9 +256,7 @@ namespace DX12Native
 			return;
 		}
 		const uint32_t width = material->width, height = material->height;
-		const uint64_t bytes = uint64_t(width) * height * kLightingStride;
-		const uint64_t visibilityBytes = uint64_t(width) * height * sizeof(uint32_t);
-		if (!bytes || bytes > UINT32_MAX) return;
+		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride) return;
 
 		std::shared_ptr<DirectLightingFrame>* selected = nullptr;
 		bool submitted = false;
@@ -184,58 +264,15 @@ namespace DX12Native
 			Initialize(backend);
 			if (completion->GetCompletedValue() == UINT64_MAX)
 				throw std::runtime_error("Direct lighting device removed");
-			for (auto& slot : slots) {
-				if (!slot || (slot.use_count() == 1 && GpuFenceRetired(slot->readyFence.get(), slot->readyValue))) {
-					selected = &slot;
-					if (slot && slot->width == width && slot->height == height) break;
-				}
-			}
+			selected = FindSlot(width, height);
 			if (!selected) { failure = "Direct lighting frame pool busy"; return; }
 			auto& slot = *selected;
 			auto* device = backend.d3d12Device.get();
-			const bool fresh = !slot || slot->width != width || slot->height != height;
-			if (fresh) {
-				const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-				const uint64_t allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
-				const auto visibilityDesc = CD3DX12_RESOURCE_DESC::Buffer(visibilityBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-				const uint64_t visibilityAllocation = device->GetResourceAllocationInfo(0, 1, &visibilityDesc).SizeInBytes;
-				if (allocation == UINT64_MAX || visibilityAllocation == UINT64_MAX || visibilityAllocation > UINT64_MAX - 1024 * 1024 || allocation > UINT64_MAX - visibilityAllocation - 1024 * 1024)
-					throw std::runtime_error("Direct lighting allocation unsupported");
-				const uint64_t required = allocation + visibilityAllocation + 1024 * 1024;
-				uint64_t tracked = 0;
-				for (const auto& held : slots) if (held) tracked += held->allocationBytes;
-				const auto budget = videoBudget.Query(device, tracked);
-				if (!budget.localBudget || required > budget.effectiveBytes || tracked > budget.effectiveBytes - required)
-					throw std::runtime_error("Direct lighting deferred by DXGI budget");
-				auto replacement = std::make_shared<DirectLightingFrame>();
-				replacement->allocationBytes = required;
-				replacement->width = width; replacement->height = height; replacement->rowPitch = width * kLightingStride;
-				replacement->samples = Eval::Buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT,
-					D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-				replacement->samples->SetName(L"NativeLighting::DiffuseSpecular");
-				replacement->visibilityRowPitch = width * sizeof(uint32_t);
-				replacement->visibility = Eval::Buffer(device, visibilityBytes, D3D12_HEAP_TYPE_DEFAULT,
-					D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-				replacement->visibility->SetName(L"NativeLighting::VisibilityEvidence");
-				D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
-				heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-				heapDesc.NumDescriptors = NativePBR::kGpuTextureDescriptorCapacity + 3;
-				heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-				Eval::Check(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(replacement->descriptors.put())));
-				replacement->camera = Eval::Buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-				replacement->lights = Eval::Buffer(device, kLightUploadBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-				replacement->emptyClusterTable = Eval::Table(device, std::vector<uint32_t>(WorldClusters::kMaskHeaderWords, 0u));
-				replacement->counters = Eval::Buffer(device, kCounterBytes, D3D12_HEAP_TYPE_DEFAULT,
-					D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-				replacement->readback = Eval::Buffer(device, kCounterBytes+16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-				replacement->counterInit = Eval::Table(device, std::vector<uint32_t>(8, 0));
-				Eval::Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(replacement->allocator.put())));
-				Eval::Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, replacement->allocator.get(), pipeline.get(), IID_PPV_ARGS(replacement->commands.put())));
-				slot = std::move(replacement);
-			} else {
-				Eval::Check(slot->allocator->Reset());
-				Eval::Check(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
-			}
+			if (!slot || slot->width != width || slot->height != height)
+				slot = AllocateSlot(device, width, height);
+			const bool fresh = slot->readyValue == 0;
+			Eval::Check(slot->allocator->Reset());
+			Eval::Check(slot->commands->Reset(slot->allocator.get(), pipeline.get()));
 			slot->readyFence = completion; slot->readyValue = UINT64_MAX; slot->statsPending = false;
 			slot->root = root; slot->pipeline = pipeline;
 			slot->frame = material->frame; slot->quality = SanitizeNativeQuality(quality); slot->material = std::move(material);

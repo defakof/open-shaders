@@ -66,6 +66,8 @@ namespace DX12Native
 	public:
 		~DirectLightingTrace();
 		void Poll(uint32_t frame);
+		/** @brief Prepare a free output slot without consuming material or camera inputs. */
+		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height);
 		void Reset() { current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
 		void Dispatch(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
@@ -90,6 +92,8 @@ namespace DX12Native
 
 	private:
 		void Initialize(const GraphicsBackend& backend);
+		std::shared_ptr<DirectLightingFrame>* FindSlot(uint32_t width, uint32_t height);
+		std::shared_ptr<DirectLightingFrame> AllocateSlot(ID3D12Device* device, uint32_t width, uint32_t height);
 		GraphicsBackend owner;
 		winrt::com_ptr<ID3D12RootSignature> root;
 		winrt::com_ptr<ID3D12PipelineState> pipeline;
