@@ -460,7 +460,6 @@ namespace DX12Native
 		top->bottoms.reserve(target->geometry.size());
 
 		std::unordered_set<const ID3D12Resource*> resident;
-		std::unordered_set<const BottomLevel*> retained;
 		for (const auto& input : target->geometry) {
 			if (!input)
 				return false;
@@ -474,8 +473,8 @@ namespace DX12Native
 			desc.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
 			desc.AccelerationStructure = found->second->acceleration->GetGPUVirtualAddress() + found->second->offset;
 			instances.push_back(desc);
-			if (retained.insert(found->second.get()).second)
-				top->bottoms.push_back(found->second);
+			// Vol2 material and coverage consumers require instance-indexed bottom ownership.
+			top->bottoms.push_back(found->second);
 			if (resident.insert(found->second->acceleration.get()).second)
 				top->blasBytes += found->second->acceleration->GetDesc().Width;
 		}
