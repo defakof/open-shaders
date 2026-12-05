@@ -962,3 +962,25 @@ TEST_CASE("Rejected ordinary draw transfers acquired witness to observation with
 	CHECK(rejected == 1);
 	CHECK(fullObservations == 1);
 }
+
+TEST_CASE("Shared SSE skin stream accepts authored influences and valid triangles", "[dx12][character]")
+{
+    using namespace DX12Native;
+    CHECK(ActorSkinInfluenceAccepted(0.5f, 200, 256));
+    CHECK_FALSE(ActorSkinInfluenceAccepted(0.5f, 256, 256));
+    CHECK_FALSE(ActorSkinInfluenceAccepted(0.0f, 0, 256));
+    CHECK_FALSE(ActorSkinInfluenceAccepted(-0.2f, 0, 256));
+    CHECK(ActorSkinTriangleAccepted(0, 50, 99, 100));
+    CHECK_FALSE(ActorSkinTriangleAccepted(0, 50, 100, 100));
+    CHECK_FALSE(ActorSkinTriangleAccepted(0, 50, 50, 100));
+}
+
+TEST_CASE("Actor refits require stable geometry and periodically rebuild", "[dx12][character]")
+{
+    using namespace DX12Native;
+    CHECK(ActorRefitAllowed(0, true, true));
+    CHECK(ActorRefitAllowed(kMaxActorRefits - 1, true, true));
+    CHECK_FALSE(ActorRefitAllowed(kMaxActorRefits, true, true));
+    CHECK_FALSE(ActorRefitAllowed(0, false, true));
+    CHECK_FALSE(ActorRefitAllowed(0, true, false));
+}

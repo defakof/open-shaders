@@ -4,6 +4,8 @@
 #include "GraphicsBackend.h"
 #include "Globals.h"
 #include "RE/B/BSLightingShaderProperty.h"
+#include "RE/B/BSAtomic.h"
+#include "RE/B/BSDynamicTriShape.h"
 #include "DX12NativeMaterialEvaluation.h"
 #include "DX12CharacterMaterialWorker.h"
 #include "VideoMemoryBudget.h"
@@ -67,7 +69,8 @@ namespace DX12Native
     {
         uint32_t frame = UINT32_MAX, scope = 0, parts = 0, vertices = 0, triangles = 0;
         uint64_t allocationBytes = 0, readyValue = 0;
-        uint32_t allowedAge = 0, rigidInstances = 0;
+        uint32_t allowedAge = 0, rigidInstances = 0, actorRefits = 0;
+        std::vector<uint32_t> topologyIndices;
         // frame is the source pose frame for actors, never the submission
         // frame. Combined frames retain the independent actorSource stamp.
         uint32_t submittedFrame = UINT32_MAX, captureInterval = 1;
@@ -206,17 +209,19 @@ namespace DX12Native
         static bool HasColor(RE::BSGraphics::VertexDesc desc)
         {
             using V = RE::BSGraphics::Vertex;
-            if (!desc.HasFlag(V::VF_COLORS) || desc.GetSize() < 20) return false;
+            const auto minimum = desc.HasFlag(V::VF_VERTEX) ? 16u : 0u;
+            if (!desc.HasFlag(V::VF_COLORS) || desc.GetSize() < minimum + 4u) return false;
             const auto offset = desc.GetAttributeOffset(V::VA_COLOR);
-            return offset >= 16 && offset <= desc.GetSize() - 4;
+            return offset >= minimum && offset <= desc.GetSize() - 4u;
         }
 
         static void CaptureAttributes(RE::BSGraphics::VertexDesc desc, const uint8_t* data, Vertex& vertex)
         {
             using V = RE::BSGraphics::Vertex;
             const auto stride = desc.GetSize();
-            const auto valid = [stride](uint32_t offset) {
-                return stride >= 20 && offset >= 16 && offset <= stride - 4;
+            const auto minimum = desc.HasFlag(V::VF_VERTEX) ? 16u : 0u;
+            const auto valid = [stride, minimum](uint32_t offset) {
+                return stride >= minimum + 4u && offset >= minimum && offset <= stride - 4u;
             };
             if (!desc.HasFlag(V::VF_UV) || !desc.HasFlag(V::VF_NORMAL)) return;
             const auto uvOffset = desc.GetAttributeOffset(V::VA_TEXCOORD0);
@@ -233,12 +238,21 @@ namespace DX12Native
             vertex.normal = { sn(n[0]), sn(n[1]), sn(n[2]) };
             if (desc.HasFlag(V::VF_TANGENT)) {
                 const auto offset = desc.GetAttributeOffset(V::VA_BINORMAL);
-                float bx;
-                std::memcpy(&bx, data + 12, sizeof(bx));
-                if (valid(offset) && std::isfinite(bx)) {
+                if (valid(offset)) {
                     const auto* t = data + offset;
                     vertex.tangent = { sn(t[0]), sn(t[1]), sn(t[2]) };
-                    vertex.bitangent = { bx, sn(n[3]), sn(t[3]) };
+                    const float by = sn(n[3]), bz = sn(t[3]);
+                    float bx = vertex.normal[1] * vertex.tangent[2] - vertex.normal[2] * vertex.tangent[1];
+                    if (minimum == 16u) {
+                        std::memcpy(&bx, data + 12, sizeof(bx));
+                    } else {
+                        // A separate dynamic position stream need not carry the
+                        // packed bitangent X. Preserve the encoded handedness.
+                        const float cy = vertex.normal[2] * vertex.tangent[0] - vertex.normal[0] * vertex.tangent[2];
+                        const float cz = vertex.normal[0] * vertex.tangent[1] - vertex.normal[1] * vertex.tangent[0];
+                        if (cy * by + cz * bz < 0.0f) bx = -bx;
+                    }
+                    if (std::isfinite(bx)) vertex.bitangent = { bx, by, bz };
                 }
             }
             if (desc.HasFlag(V::VF_COLORS)) {
@@ -254,12 +268,14 @@ namespace DX12Native
         {
             RE::BSGraphics::VertexDesc desc{};
             std::vector<uint8_t> vertices;
-            std::vector<uint16_t> indices, boneMap;
+            std::vector<uint16_t> indices;
+            std::vector<std::array<float, 3>> dynamicPositions;
         };
         struct ActorPartSource
         {
-            std::vector<ActorPartitionSource> partitions;
+            ActorPartitionSource stream;
             std::vector<Bone> bones;
+            std::vector<bool> validBones;
             RE::NiBound bound{};
             std::shared_ptr<const DX12::PreparedMaterialSource> material;
             bool skinned = false;
@@ -312,14 +328,14 @@ namespace DX12Native
 
         static bool CapturePart(RE::BSGeometry* geometry, ActorSourceSnapshot& out)
         {
-            if (!geometry || geometry->GetAppCulled() || geometry->AsDynamicTriShape()) return false;
+            if (!geometry || geometry->GetAppCulled()) return false;
             const auto& runtime = geometry->GetGeometryRuntimeData();
             const auto* property = runtime.shaderProperty.get();
             if (runtime.alphaProperty || !property ||
                 property->GetRTTI() != globals::rtti::BSLightingShaderPropertyRTTI.get()) return false;
             using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
             using V = RE::BSGraphics::Vertex;
-            if (!property->flags.any(Flag::kCastShadows) || property->flags.any(Flag::kVertexAlpha) ||
+            if ((!runtime.skinInstance && !property->flags.any(Flag::kCastShadows)) || property->flags.any(Flag::kVertexAlpha) ||
                 property->flags.any(Flag::kScreendoorAlphaFade) || property->flags.any(Flag::kRefraction) ||
                 property->flags.any(Flag::kTreeAnim) || property->flags.any(Flag::kDecal) ||
                 property->flags.any(Flag::kDynamicDecal)) return false;
@@ -331,9 +347,9 @@ namespace DX12Native
             const SKSE::stl::scope_exit rollback([&] {
                 if (reserved && !admitted) out.lease.Release(working);
             });
-            const auto add = [&](size_t vertices, size_t indices, size_t stride, size_t maps) {
+            const auto add = [&](size_t vertices, size_t indices, size_t stride) {
                 count += vertices; indexCount += indices;
-                bytes += uint64_t(vertices) * stride + uint64_t(indices + maps) * sizeof(uint16_t);
+                bytes += uint64_t(vertices) * stride + uint64_t(indices) * sizeof(uint16_t);
             };
             const auto fits = [&] {
                 working = bytes + uint64_t(count) * sizeof(Vertex) * 2u +
@@ -353,55 +369,90 @@ namespace DX12Native
             };
             if (!runtime.skinInstance) {
                 const auto* tri = geometry->AsTriShape();
-                if (!tri || !runtime.rendererData || !runtime.rendererData->rawVertexData ||
+                if (!tri || geometry->AsDynamicTriShape() || !runtime.rendererData || !runtime.rendererData->rawVertexData ||
                     !runtime.rendererData->rawIndexData) return false;
                 auto desc = runtime.vertexDesc;
                 const auto stride = desc.GetSize();
                 const auto counts = tri->GetTrishapeRuntimeData();
                 if (!desc.HasFlag(V::VF_VERTEX) || stride < 16 || stride > 256 || counts.vertexCount > 65535) return false;
                 boneCount = 1;
-                add(counts.vertexCount, size_t(counts.triangleCount) * 3u, stride, 0);
+                add(counts.vertexCount, size_t(counts.triangleCount) * 3u, stride);
                 if (!fits()) return false;
                 auto transform = Rows(geometry->world);
                 if (!Finite(transform)) return false;
                 part.bones.push_back(transform);
-                part.partitions.resize(1);
-                copy(part.partitions.front(), desc, runtime.rendererData->rawVertexData,
+                copy(part.stream, desc, runtime.rendererData->rawVertexData,
                     runtime.rendererData->rawIndexData, count, indexCount);
             } else {
                 part.skinned = true;
                 const auto* skin = runtime.skinInstance.get();
                 const auto* partitions = skin->skinPartition.get();
-                if (!partitions || !skin->skinData || !skin->bones || !skin->numMatrices ||
-                    skin->numMatrices > 256 || skin->numMatrices > skin->skinData->GetBoneCount() ||
+                if (!partitions || !skin->skinData || !skin->bones || !skin->skinData->GetBoneCount() ||
                     !skin->skinData->GetBoneDataAddress(0) || !partitions->numPartitions ||
                     partitions->numPartitions > kMaxPartitions || partitions->partitions.size() < partitions->numPartitions) return false;
-                boneCount = skin->numMatrices;
+                // SSE partitions share the full vertex stream. Packed bone indices
+                // address the authored skin table, not a per-partition bone map.
+                boneCount = std::min<uint32_t>(uint32_t(skin->skinData->GetBoneCount()), 256u);
+                const size_t vertexCount = partitions->vertexCount;
+                if (!vertexCount || vertexCount > 65535 || out.vertices + vertexCount > kMaxVertices ||
+                    out.bones + boneCount > kMaxBones) return false;
+                const RE::NiSkinPartition::Partition* stream = nullptr;
                 for (uint32_t i = 0; i < partitions->numPartitions; ++i) {
                     const auto& src = partitions->partitions[i];
                     auto desc = src.vertexDesc;
                     const auto stride = desc.GetSize();
                     const auto offset = desc.GetAttributeOffset(V::VA_SKINNING);
-                    if (!src.vertices || !src.triangles || src.strips || !src.numBones || !src.bones ||
-                        !src.buffData || !src.buffData->rawVertexData || !src.buffData->rawIndexData ||
-                        !desc.HasFlag(V::VF_VERTEX) || !desc.HasFlag(V::VF_SKINNED) ||
-                        stride < 28 || stride > 256 || offset < 16 || offset > stride - 12) return false;
-                    add(src.vertices, size_t(src.triangles) * 3u, stride, src.numBones);
+                    if (src.buffData && src.buffData->rawVertexData && desc.HasFlag(V::VF_SKINNED) &&
+                        stride >= 12 && stride <= 256 && offset <= stride - 12) {
+                        stream = &src;
+                        break;
+                    }
                 }
-                if (!fits()) return false;
-                part.bones.resize(boneCount);
-                for (size_t i = 0; i < boneCount; ++i) {
-                    if (!skin->bones[i]) return false;
-                    part.bones[i] = Rows(skin->bones[i]->world * skin->skinData->GetBoneDataSkinToBone(uint32_t(i)));
-                    if (!Finite(part.bones[i])) return false;
-                }
-                part.partitions.resize(partitions->numPartitions);
+                if (!stream) return false;
+                auto desc = stream->vertexDesc;
+                const auto stride = desc.GetSize();
+                const auto offset = desc.GetAttributeOffset(V::VA_SKINNING);
+                auto* dynamic = geometry->AsDynamicTriShape();
+                if (!dynamic && (!desc.HasFlag(V::VF_VERTEX) || offset < 16 || stride < 28)) return false;
+                std::vector<std::pair<const uint16_t*, size_t>> triangleStreams;
+                size_t totalIndices = 0;
                 for (uint32_t i = 0; i < partitions->numPartitions; ++i) {
                     const auto& src = partitions->partitions[i];
-                    auto& dest = part.partitions[i];
-                    copy(dest, src.vertexDesc, src.buffData->rawVertexData, src.buffData->rawIndexData,
-                        src.vertices, size_t(src.triangles) * 3u);
-                    dest.boneMap.assign(src.bones, src.bones + src.numBones);
+                    if (!src.triangles || src.strips) continue;
+                    const auto* triangles = src.triList ? src.triList :
+                        (src.buffData ? src.buffData->rawIndexData : nullptr);
+                    if (!triangles) continue;
+                    const size_t n = size_t(src.triangles) * 3u;
+                    if (out.indices + totalIndices + n > kMaxIndices) continue;
+                    triangleStreams.emplace_back(triangles, n);
+                    totalIndices += n;
+                }
+                add(vertexCount, totalIndices, stride);
+                if (dynamic) bytes += uint64_t(vertexCount) * sizeof(std::array<float, 3>);
+                if (!fits()) return false;
+                part.bones.resize(boneCount);
+                part.validBones.resize(boneCount, false);
+                for (size_t i = 0; i < boneCount; ++i) {
+                    if (!skin->bones[i]) continue;
+                    part.bones[i] = Rows(skin->bones[i]->world * skin->skinData->GetBoneDataSkinToBone(uint32_t(i)));
+                    part.validBones[i] = Finite(part.bones[i]);
+                    if (!part.validBones[i]) part.bones[i] = {};
+                }
+                part.stream.desc = desc;
+                part.stream.vertices.resize(vertexCount * stride);
+                std::memcpy(part.stream.vertices.data(), stream->buffData->rawVertexData, part.stream.vertices.size());
+                part.stream.indices.reserve(totalIndices);
+                for (const auto& [triangles, n] : triangleStreams)
+                    part.stream.indices.insert(part.stream.indices.end(), triangles, triangles + n);
+                hasColor = HasColor(desc);
+                if (dynamic) {
+                    part.stream.dynamicPositions.resize(vertexCount);
+                    auto& data = dynamic->GetDynamicTrishapeRuntimeData();
+                    RE::BSSpinLockGuard lock(data.lock);
+                    if (!data.dynamicData || data.dataSize < vertexCount * 16u) return false;
+                    const auto* positions = static_cast<const uint8_t*>(data.dynamicData);
+                    for (size_t i = 0; i < vertexCount; ++i)
+                        std::memcpy(part.stream.dynamicPositions[i].data(), positions + i * 16u, sizeof(std::array<float, 3>));
                 }
             }
             part.material = CaptureCharacterMaterial(*geometry, hasColor);
@@ -429,63 +480,76 @@ namespace DX12Native
 
         static bool DecodePart(const ActorPartSource& part, Snapshot& out)
         {
-            std::vector<Vertex> vertices;
-            std::vector<uint32_t> indices;
+            const auto& stream = part.stream;
+            auto desc = stream.desc;
+            const auto stride = desc.GetSize();
+            if (!stride || stream.vertices.size() % stride) return false;
+            const auto count = stream.vertices.size() / stride;
+            if (!count || (!stream.dynamicPositions.empty() && stream.dynamicPositions.size() != count)) return false;
             const auto boneBase = uint32_t(out.bones.size()), vertexBase = uint32_t(out.vertices.size());
-            for (const auto& partition : part.partitions) {
-                auto desc = partition.desc;
-                const auto stride = desc.GetSize();
-                const auto count = partition.vertices.size() / stride;
-                const auto base = vertexBase + uint32_t(vertices.size());
-                const auto skinOffset = part.skinned ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING) : 0u;
-                vertices.reserve(vertices.size() + count);
-                for (size_t i = 0; i < count; ++i) {
-                    const auto* data = partition.vertices.data() + i * stride;
-                    Vertex v{};
-                    std::memcpy(v.position.data(), data, sizeof(v.position));
-                    if (!Finite(v.position)) return false;
-                    if (part.skinned) {
-                        uint16_t weights[4]{};
-                        std::memcpy(weights, data + skinOffset, sizeof(weights));
-                        const auto* local = data + skinOffset + sizeof(weights);
-                        float total = 0;
-                        for (size_t slot = 0; slot < 4; ++slot) {
-                            v.bones[slot] = boneBase;
-                            if (local[slot] >= partition.boneMap.size()) continue;
-                            const auto bone = partition.boneMap[local[slot]];
-                            if (bone >= part.bones.size()) continue;
-                            const float weight = DirectX::PackedVector::XMConvertHalfToFloat(weights[slot]);
-                            if (!std::isfinite(weight) || weight < 0) return false;
-                            v.weights[slot] = weight;
-                            v.bones[slot] = boneBase + (weight > 0 ? bone : 0);
-                            total += weight;
-                        }
-                        if (!std::isfinite(total) || std::abs(total - 1.0f) > 0.02f) return false;
-                        for (auto& weight : v.weights) weight /= total;
-                    } else {
-                        v.bones = { boneBase, boneBase, boneBase, boneBase };
-                        v.weights = { 1, 0, 0, 0 };
+            const auto skinOffset = part.skinned ? desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_SKINNING) : 0u;
+            std::vector<Vertex> vertices(count);
+            std::vector<bool> validVertices(count, false);
+            std::vector<uint32_t> indices;
+            indices.reserve(stream.indices.size());
+            for (size_t i = 0; i < count; ++i) {
+                const auto* data = stream.vertices.data() + i * stride;
+                Vertex v{};
+                if (!stream.dynamicPositions.empty()) v.position = stream.dynamicPositions[i];
+                else std::memcpy(v.position.data(), data, sizeof(v.position));
+                if (!Finite(v.position)) {
+                    if (!part.skinned) return false;
+                    continue;
+                }
+                if (part.skinned) {
+                    uint16_t weights[4]{};
+                    std::memcpy(weights, data + skinOffset, sizeof(weights));
+                    const auto* authored = data + skinOffset + sizeof(weights);
+                    float total = 0;
+                    for (size_t slot = 0; slot < 4; ++slot) {
+                        const uint32_t bone = authored[slot];
+                        const float weight = DirectX::PackedVector::XMConvertHalfToFloat(weights[slot]);
+                        if (!ActorSkinInfluenceAccepted(weight, bone, uint32_t(part.bones.size())) ||
+                            !part.validBones[bone]) continue;
+                        v.weights[slot] = weight;
+                        v.bones[slot] = boneBase + bone;
+                        total += weight;
                     }
-                    CaptureAttributes(desc, data, v);
-                    vertices.push_back(v);
+                    if (!std::isfinite(total) || total <= 1e-6f) continue;
+                    for (auto& weight : v.weights) weight /= total;
+                } else {
+                    v.bones = { boneBase, boneBase, boneBase, boneBase };
+                    v.weights = { 1, 0, 0, 0 };
                 }
-                for (const auto index : partition.indices) {
-                    if (index >= count) return false;
-                    indices.push_back(base + index);
-                }
+                CaptureAttributes(desc, data, v);
+                vertices[i] = v;
+                validVertices[i] = true;
             }
-            const auto step = std::max<size_t>(1, vertices.size() / 32);
-            for (size_t i = 0; i < vertices.size(); i += step) {
-                const auto& v = vertices[i];
-                std::array<float, 3> p{};
-                for (uint32_t b = 0; b < 4; ++b) {
-                    if (v.weights[b] == 0) continue;
-                    const auto& m = part.bones[v.bones[b] - boneBase];
-                    for (uint32_t row = 0; row < 3; ++row)
-                        p[row] += v.weights[b] * (m[row*4]*v.position[0] + m[row*4+1]*v.position[1] +
-                            m[row*4+2]*v.position[2] + m[row*4+3]);
+            if (stream.indices.size() % 3u) return false;
+            for (size_t i = 0; i < stream.indices.size(); i += 3u) {
+                const uint32_t a = stream.indices[i], b = stream.indices[i + 1], c = stream.indices[i + 2];
+                if (a >= count || b >= count || c >= count) {
+                    if (!part.skinned) return false;
+                    continue;
                 }
-                if (!InsideBound(part.bound, p)) return false;
+                if (part.skinned && (!ActorSkinTriangleAccepted(a, b, c, uint32_t(count)) ||
+                    !validVertices[a] || !validVertices[b] || !validVertices[c])) continue;
+                indices.insert(indices.end(), { vertexBase + a, vertexBase + b, vertexBase + c });
+            }
+            if (indices.empty()) return false;
+            // Do not reject an entire skinned body on a conservative engine
+            // bound or an unused invalid vertex. Every referenced triangle has
+            // valid positions and normalized authored influences.
+            if (!part.skinned) {
+                const auto step = std::max<size_t>(1, vertices.size() / 32);
+                for (size_t i = 0; i < vertices.size(); i += step) {
+                    const auto& v = vertices[i];
+                    const auto& m = part.bones.front();
+                    std::array<float, 3> p{};
+                    for (uint32_t row = 0; row < 3; ++row)
+                        p[row] = m[row*4]*v.position[0] + m[row*4+1]*v.position[1] + m[row*4+2]*v.position[2] + m[row*4+3];
+                    if (!InsideBound(part.bound, p)) return false;
+                }
             }
             out.vertices.insert(out.vertices.end(), vertices.begin(), vertices.end());
             out.bones.insert(out.bones.end(), part.bones.begin(), part.bones.end());
@@ -804,12 +868,14 @@ namespace DX12Native
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottomInput{};
                 bottomInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
                 bottomInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-                bottomInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+                bottomInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 bottomInput.NumDescs = 1; bottomInput.pGeometryDescs = &geometry;
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS topInput{};
                 topInput.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
                 topInput.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-                topInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+                topInput.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
                 topInput.NumDescs = 1;
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO bottomInfo{}, topInfo{};
                 device->GetRaytracingAccelerationStructurePrebuildInfo(&bottomInput, &bottomInfo);
@@ -817,7 +883,8 @@ namespace DX12Native
                 if (!bottomInfo.ResultDataMaxSizeInBytes || !topInfo.ResultDataMaxSizeInBytes ||
                     !bottomInfo.ScratchDataSizeInBytes || !topInfo.ScratchDataSizeInBytes)
                     throw std::runtime_error("Character caster AS unsupported");
-                const uint64_t scratchBytes = std::max(bottomInfo.ScratchDataSizeInBytes, topInfo.ScratchDataSizeInBytes);
+                const uint64_t scratchBytes = std::max({ bottomInfo.ScratchDataSizeInBytes, topInfo.ScratchDataSizeInBytes,
+                    bottomInfo.UpdateScratchDataSizeInBytes, topInfo.UpdateScratchDataSizeInBytes });
                 const uint64_t positionBytes = snapshot.vertices.size() * uint64_t(CharacterCasterFrame::kPosedVertexStride);
                 const uint32_t triangleCount = uint32_t(snapshot.indices.size() / 3);
                 if (snapshot.primitiveParts.size() != triangleCount) throw std::runtime_error("Character primitive mapping mismatch");
@@ -845,6 +912,8 @@ namespace DX12Native
                     fits(selected->scratch, scratchBytes) && fits(selected->positions, positionBytes) &&
                     fits(selected->bind, snapshot.vertices.size() * sizeof(Vertex)) && fits(selected->palette, snapshot.bones.size() * sizeof(Bone)) &&
                     fits(selected->indices, snapshot.indices.size() * sizeof(uint32_t)) && fits(selected->instance, sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+                const bool refit = reuse && bottomInfo.UpdateScratchDataSizeInBytes && topInfo.UpdateScratchDataSizeInBytes &&
+                    ActorRefitAllowed(selected->actorRefits, selected->vertices == snapshot.vertices.size(), selected->topologyIndices == snapshot.indices);
                 // Serialise our two preparation allocation paths across the
                 // DXGI query/allocation window, not across CPU decoding or
                 // command recording. CurrentUsage already includes allocations.
@@ -883,7 +952,7 @@ namespace DX12Native
                 } else {
                     UpdateTable(next->bind.get(), snapshot.vertices);
                     UpdateTable(next->palette.get(), snapshot.bones);
-                    UpdateTable(next->indices.get(), snapshot.indices);
+                    if (!refit) UpdateTable(next->indices.get(), snapshot.indices);
                 }
                 D3D12_RAYTRACING_INSTANCE_DESC instance{};
                 instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
@@ -917,16 +986,27 @@ namespace DX12Native
                 geometry.Triangles.IndexBuffer = next->indices->GetGPUVirtualAddress();
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
                 build.Inputs = bottomInput; build.DestAccelerationStructureData = next->bottom->GetGPUVirtualAddress();
+                if (refit) {
+                    build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                    build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+                }
                 build.ScratchAccelerationStructureData = next->scratch->GetGPUVirtualAddress();
                 cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 const std::array barriers{ CD3DX12_RESOURCE_BARRIER::UAV(next->bottom.get()), CD3DX12_RESOURCE_BARRIER::UAV(next->scratch.get()) };
                 cmd->ResourceBarrier(UINT(barriers.size()), barriers.data());
                 build.Inputs = topInput; build.Inputs.InstanceDescs = next->instance->GetGPUVirtualAddress();
                 build.DestAccelerationStructureData = next->acceleration->GetGPUVirtualAddress();
+                build.SourceAccelerationStructureData = 0;
+                if (refit) {
+                    build.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                    build.SourceAccelerationStructureData = build.DestAccelerationStructureData;
+                }
                 cmd->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
                 const auto ready = CD3DX12_RESOURCE_BARRIER::UAV(next->acceleration.get());
                 cmd->ResourceBarrier(1, &ready);
                 Eval::Check(cmd->Close());
+                if (!refit) next->topologyIndices = std::move(snapshot.indices);
+                next->actorRefits = refit ? next->actorRefits + 1u : 0u;
             return next;
         }
 
