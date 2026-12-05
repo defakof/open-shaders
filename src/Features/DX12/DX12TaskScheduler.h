@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <unordered_map>
 
 namespace DX12
 {
@@ -112,37 +113,43 @@ namespace DX12
 		{
 			if (!task || lane >= TaskLane::Count)
 				return false;
+			std::scoped_lock lock(mutex);
+			return SubmitLocked(lane, std::move(task));
+		}
+
+		// A reservation protects queue admission before copying engine-owned
+		// geometry. It consumes no runner and cannot block runnable tasks.
+		uint64_t TryReserve(TaskLane lane)
+		{
+			if (lane >= TaskLane::Count) return 0;
 			const auto i = static_cast<size_t>(lane);
 			std::scoped_lock lock(mutex);
-			auto& queue = pending[i];
-			auto& stats = counters[i];
-			if (!accepting || queue.size() >= TaskLaneQueueLimit(lane)) {
-				++stats.rejected;
-				return false;
+			if (!accepting || pending[i].size() + reserved[i] >= TaskLaneQueueLimit(lane)) {
+				++counters[i].rejected;
+				return 0;
 			}
 			try {
-				queue.push_back({ std::move(task), tick() });
+				uint64_t id;
+				do { id = ++nextReservation; } while (!id || reservations.contains(id));
+				reservations.emplace(id, lane);
+				++reserved[i];
+				return id;
 			} catch (...) {
-				++stats.rejected;
-				return false;
+				++counters[i].rejected;
+				return 0;
 			}
-			// Start at most one runner per submission. An existing runner takes
-			// another ready task after completion, including fence continuations.
-			if (runners < capacity && HasRunnableLocked()) {
-				++runners;
-				try {
-					pool->detach_task([this] { Run(); });
-				} catch (...) {
-					--runners;
-					if (!runners) {
-						queue.pop_back();
-						++stats.rejected;
-						return false;
-					}
-				}
-			}
-			++stats.submitted;
-			return true;
+		}
+
+		bool CompleteReservation(uint64_t id, Task task = {})
+		{
+			std::scoped_lock lock(mutex);
+			const auto found = reservations.find(id);
+			if (found == reservations.end()) return false;
+			const auto lane = found->second;
+			--reserved[static_cast<size_t>(lane)];
+			reservations.erase(found);
+			if (!task) return true;
+			return SubmitLocked(lane, std::move(task));
 		}
 
 		// Loading changes priority, not the physical worker budget. Both
@@ -201,7 +208,7 @@ namespace DX12
 			result.captureEmaUs = captureEmaUs;
 			const auto now = tick();
 			for (size_t i = 0; i < kTaskLaneCount; ++i) {
-				result.lanes[i].pending = pending[i].size();
+				result.lanes[i].pending = pending[i].size() + reserved[i];
 				result.lanes[i].publicationAgeUs = Elapsed(result.lanes[i].lastPublicationTick, now);
 			}
 			return result;
@@ -216,6 +223,8 @@ namespace DX12
 			{
 				std::scoped_lock lock(mutex);
 				accepting = false;
+				reservations.clear();
+				reserved.fill(0);
 			}
 			if (pool) {
 				pool->wait();
@@ -224,6 +233,40 @@ namespace DX12
 		}
 
 	private:
+		bool SubmitLocked(TaskLane lane, Task task)
+		{
+			const auto i = static_cast<size_t>(lane);
+			auto& queue = pending[i];
+			auto& stats = counters[i];
+			if (!accepting || queue.size() + reserved[i] >= TaskLaneQueueLimit(lane)) {
+				++stats.rejected;
+				return false;
+			}
+			try {
+				queue.push_back({ std::move(task), tick() });
+			} catch (...) {
+				++stats.rejected;
+				return false;
+			}
+			// Start at most one runner per submission. An existing runner takes
+			// another ready task after completion, including fence continuations.
+			if (runners < capacity && HasRunnableLocked()) {
+				++runners;
+				try {
+					pool->detach_task([this] { Run(); });
+				} catch (...) {
+					--runners;
+					if (!runners) {
+						queue.pop_back();
+						++stats.rejected;
+						return false;
+					}
+				}
+			}
+			++stats.submitted;
+			return true;
+		}
+
 		struct Entry
 		{
 			Task task;
@@ -366,6 +409,9 @@ namespace DX12
 		mutable std::mutex mutex;
 		std::mutex closeMutex;
 		std::array<std::deque<Entry>, kTaskLaneCount> pending;
+		std::array<size_t, kTaskLaneCount> reserved{};
+		std::unordered_map<uint64_t, TaskLane> reservations;
+		uint64_t nextReservation = 0;
 		std::array<TaskLaneStats, kTaskLaneCount> counters{};
 		size_t cursor = 0;
 		unsigned runners = 0, active = 0, peakActive = 0;

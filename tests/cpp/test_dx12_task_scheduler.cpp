@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <vector>
 
 TEST_CASE("Native worker capacity rounds fifty percent upward", "[dx12][runtime-task]")
 {
@@ -99,3 +100,27 @@ TEST_CASE("Serial model acquisition cannot occupy other native slots", "[dx12][r
 	CHECK(completed.load() == 2);
 }
 
+
+TEST_CASE("Native reservation bounds capture before submission without occupying a worker", "[dx12][runtime-task]")
+{
+    using namespace DX12;
+    TaskScheduler scheduler(1);
+    std::vector<uint64_t> reservations;
+    for (size_t i = 0; i < TaskLaneQueueLimit(TaskLane::Acceleration); ++i) {
+        const auto id = scheduler.TryReserve(TaskLane::Acceleration);
+        REQUIRE(id);
+        reservations.push_back(id);
+    }
+    CHECK(scheduler.Snapshot().active == 0);
+    CHECK_FALSE(scheduler.TryReserve(TaskLane::Acceleration));
+    CHECK_FALSE(scheduler.TrySubmit(TaskLane::Acceleration, [] {}));
+    CHECK(scheduler.CompleteReservation(reservations.back()));
+    reservations.pop_back();
+    std::atomic<bool> ran{ false };
+    CHECK(scheduler.CompleteReservation(reservations.back(), [&] { ran.store(true); }));
+    reservations.pop_back();
+    scheduler.Close();
+    CHECK(ran.load());
+    CHECK_FALSE(scheduler.CompleteReservation(reservations.front()));
+    CHECK_FALSE(scheduler.TryReserve(TaskLane::Acceleration));
+}

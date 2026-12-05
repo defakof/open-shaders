@@ -8,6 +8,7 @@
 #include "RE/B/BSDynamicTriShape.h"
 #include "DX12NativeMaterialEvaluation.h"
 #include "DX12CharacterMaterialWorker.h"
+#include "DX12TaskScheduler.h"
 #include "VideoMemoryBudget.h"
 #include "SystemMemoryBudget.h"
 #include "CharacterPreparationPolicy.h"
@@ -690,9 +691,9 @@ namespace DX12Native
                 if (workingBytes > kMoverPendingBudget || pendingBytes > kMoverPendingBudget - workingBytes) {
                     ++deferredRigidPacks; return;
                 }
-                const auto gate = globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr;
+                const auto gate = DX12::GetTaskScheduler();
                 if (!gate || !backend.d3d12Device) { ++deferredRigidPacks; return; }
-                const auto reservation = gate->TryReserve(Util::RuntimePreparationLane::Rigid);
+                const auto reservation = gate->TryReserve(DX12::TaskLane::RuntimeGeometry);
                 if (!reservation) { ++deferredRigidPacks; ++rigidCaptureAdmissionSkips; return; }
                 const SKSE::stl::scope_exit cancelReservation([&] { gate->CompleteReservation(reservation); });
                 auto job = std::make_shared<RigidPackJob>();
@@ -1076,7 +1077,7 @@ namespace DX12Native
             // A cancelled running job retains its CPU lease. Do not acquire
             // another expensive pose until that lease is released.
             if (PendingActorBytes()) { ++deferredActorRecords; ++actorCaptureMemorySkips; return; }
-            const auto gate = globals::shaderCache ? globals::shaderCache->GetRuntimeTaskGate() : nullptr;
+            const auto gate = DX12::GetTaskScheduler();
             if (!gate) { ++deferredActorRecords; return; }
             try {
                 Initialize(backend);
@@ -1092,7 +1093,7 @@ namespace DX12Native
                         index = i;
                 }
                 if (index == slots.size()) { ++deferredActorRecords; return; }
-                const auto reservation = gate->TryReserve(Util::RuntimePreparationLane::Character);
+                const auto reservation = gate->TryReserve(DX12::TaskLane::SceneDecode);
                 if (!reservation) { ++deferredActorRecords; ++actorCaptureAdmissionSkips; return; }
                 const SKSE::stl::scope_exit cancelReservation([&] { gate->CompleteReservation(reservation); });
                 auto snapshot = std::make_unique<ActorSourceSnapshot>();
