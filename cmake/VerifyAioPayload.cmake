@@ -33,6 +33,7 @@ set(_required
     "Shaders/NativeComposite/NativePBRProbe.dxil"
     "Shaders/NativeComposite/NativePBRScreenProbeV2.dxil"
     "Shaders/NativeComposite/DirectLightingV2.dxil"
+    "Shaders/NativeComposite/NativeFogRadiance.dxil"
     "Shaders/NativeComposite/NativeDiffuseSH.dxil"
     "Shaders/NativeComposite/NativeIndirectLightingV2.dxil"
     "Shaders/NativeComposite/NativeCubemapHistory.dxil"

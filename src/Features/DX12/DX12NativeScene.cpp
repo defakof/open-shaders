@@ -899,6 +899,25 @@ void DX12NativeScene::CaptureFullNativeEnvironment(ID3D11ShaderResourceView* sce
 		GetFullNativeMaterial(frame), GetFullNativeDirect(frame));
 }
 
+ID3D11ShaderResourceView* DX12NativeScene::BeginNativeFog(const DX12Native::FogRadianceGrid& fogGrid, const Matrix& clipToWorld, const float4& cameraData)
+{
+    if (!globals::features::dx12Control.WantsMaterialPreparation() || !backend || !globals::state ||
+        !globals::game::graphicsState || globals::game::isVR || globals::state->isMapMenuOpen ||
+        globals::features::dx12Resources.IsLoading() || GraphicsBackend::NativeDeviceLost()) return nullptr;
+    const uint32_t frame=globals::game::graphicsState->GetFrameCount();
+    auto grid=globals::features::dx12Resources.GetGrid();
+    auto scene=acceleration.GetScene();
+    if (!grid || grid->requested.empty() || !scene || scene->scope!=grid->requested.front().scope ||
+        scene->geometryRevision!=grid->geometryRevision) return nullptr;
+    const auto inventory=globals::features::nativeLLF.CollectDirectInputs(grid,scene->scope,scene->geometryRevision,frame,false,backend->d3d12Device.get());
+    auto characters=characterCasters?characterCasters->Get(frame,scene->scope):nullptr;
+    if (!characters && characterCasters) characters=characterCasters->Get(frame-1u,scene->scope);
+    const auto& camera=globals::game::frameBufferCached;
+    const DX12Native::FogRadianceInputs inputs{inventory,scene,characters,clipToWorld,camera.GetCameraViewProjUnjittered(0),
+        camera.GetCameraView(0),camera.GetCameraPosAdjust(0),cameraData,frame,globals::features::reverseZ.IsActive()};
+    return nativeFog.Begin(globals::d3d::device,globals::d3d::context,fogGrid,inputs);
+}
+
 void DX12NativeScene::OnOpaqueRasterReady()
 {
 	if (backend && !GraphicsBackend::CheckNativeDeviceHealth(backend->d3d12Device.get(), backend->d3d11Device.get())) return;
@@ -2903,6 +2922,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 {
 	if (!loadingResetPending.exchange(false, std::memory_order_acq_rel))
 		return;
+	nativeFog.Reset();
 	acquisition->Reset();
 	terrainSnapshotScope = 0;
 	iceClassification.Reset();
@@ -2939,6 +2959,7 @@ void DX12NativeScene::ApplyPendingLoadingReset()
 
 void DX12NativeScene::OnRuntimeDisabled()
 {
+	nativeFog.Reset();
 	acquisition->Reset();
 	terrainSnapshotScope = 0;
 	iceClassification.Reset();
@@ -3153,6 +3174,7 @@ json DX12NativeScene::GetStatus() const
 		const auto characters = characterCasters ? characterCasters->Get(frame, draws.stamp.scope) : nullptr;
 		const auto characterView = characters ? characters->Reflections() : DX12Native::CharacterCasterFrame::ReflectionView{};
 		const auto* characterMaterials = characterView.evaluation;
+		status["nativeFogRadiance"] = nativeFog.GetStatus();
 		status["fullNativeCharacterCasters"] = { { "submitted", characters != nullptr },
 			{ "reflectionMaterialsReady", characterMaterials != nullptr },
 			{ "reflectionRigidInstances", characterView.moverCount },

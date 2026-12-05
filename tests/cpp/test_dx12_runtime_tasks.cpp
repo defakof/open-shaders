@@ -13,6 +13,7 @@
 #include "Features/DX12/NativeWorldClusterMask.h"
 #include "Features/DX12/NativeCasterBounds.h"
 #include "Features/DX12/DX12NativeLightRecords.h"
+#include "../../package/Shaders/Common/Vol2NativeFogRadiance.hlsli"
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -1068,4 +1069,14 @@ TEST_CASE("Shared native emitter ABI retains shadow and spotlight metadata", "[d
     CHECK(records[6][3] == 1);
     light.radius = 0;
     CHECK_FALSE(DX12Native::ValidDirectLight(light));
+}
+
+TEST_CASE("Native fog radiance atlas has bounded age and exact RGB addressing", "[dx12][fog]")
+{
+    using namespace DX12Native;
+    CHECK(FogRadianceWords(1,1,1)==51);
+    CHECK(FogRadianceWords(240,135,64)==48+3ull*240*135*64);
+    CHECK(FogRadianceAgeAccepted(10,8));
+    CHECK_FALSE(FogRadianceAgeAccepted(10,7));
+    CHECK(FogRadianceAgeAccepted(0,UINT32_MAX));
 }

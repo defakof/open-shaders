@@ -7,6 +7,8 @@
 #include "Features/IBL.h"
 #include "Features/LODShadows.h"
 #include "Features/LightLimitFix.h"
+#include "Features/DX12/DX12Control.h"
+#include "Features/DX12/DX12NativeScene.h"
 #include "Features/LinearLighting.h"
 #include "Features/Skylighting.h"
 #include "Features/TerrainShadows.h"
@@ -779,6 +781,7 @@ void ExponentialHeightFog::EnsureVolumetricResources()
 
 void ExponentialHeightFog::ReleaseVolumetricResources()
 {
+	globals::features::dx12NativeScene.ResetNativeFog();
 	vBufferA.reset();
 	vBufferAFar.reset();
 	conservativeDepth.reset();
@@ -945,8 +948,10 @@ void ExponentialHeightFog::Prepass()
 
 	ID3D11ShaderResourceView* directionalShadowLightData = globals::deferred && globals::deferred->directionalShadowLights ? globals::deferred->directionalShadowLights->srv.get() : nullptr;
 	auto& lightLimitFix = globals::features::lightLimitFix;
+	const bool nativeLocalFog = globals::features::dx12Control.WantsMaterialPreparation() && !globals::game::isVR;
+	if (!nativeLocalFog) globals::features::dx12NativeScene.ResetNativeFog();
 	const bool hasLocalLightData =
-		lightLimitFix.loaded &&
+		!nativeLocalFog && lightLimitFix.loaded &&
 		lightLimitFix.lights &&
 		lightLimitFix.lightIndexList &&
 		lightLimitFix.lightGrid;
@@ -1011,7 +1016,8 @@ void ExponentialHeightFog::Prepass()
 			(hasSkylighting ? 8u : 0u) |
 			(depthSrv && temporalHistoryValid && hasConservativeDepthHistory ? 16u : 0u) |
 			(hasLocalLightData ? 32u : 0u) |
-			(hasLocalShadowData ? 64u : 0u)
+			(hasLocalShadowData ? 64u : 0u) |
+			(nativeLocalFog ? 128u : 0u)
 	};
 	cb.invGridSizeAndNearFade = float4{
 		1.0f / static_cast<float>(currentGridSize.x),
@@ -1172,6 +1178,13 @@ void ExponentialHeightFog::Prepass()
 			ID3D11UnorderedAccessView* uavs[1]{ p.scattering->uav.get() };
 			context->CSSetShaderResources(0, 5, srvs);
 			context->CSSetShaderResources(35, 3, localLightSrvs);
+			ID3D11ShaderResourceView* nativeFogSrv = nullptr;
+			if (nativeLocalFog && !p.isFar) {
+				nativeFogSrv = globals::features::dx12NativeScene.BeginNativeFog(
+					{p.gridSize.x,p.gridSize.y,p.gridSize.z,cb.gridZParams,frameSettings.volumetricFogScatteringDistribution},
+					cb.clipToWorld[0], cameraData);
+				context->CSSetShaderResources(38,1,&nativeFogSrv);
+			}
 			context->CSSetShaderResources(98, 1, &directionalShadowLightData);
 			context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
 			if (p.lightScatteringCS) {
@@ -1179,6 +1192,11 @@ void ExponentialHeightFog::Prepass()
 				context->Dispatch(groupX, groupY, groupZ);
 			} else {
 				allStagesOk = false;
+			}
+			if (nativeFogSrv) {
+				ID3D11ShaderResourceView* noNativeFog=nullptr;
+				context->CSSetShaderResources(38,1,&noNativeFog);
+				globals::features::dx12NativeScene.EndNativeFog();
 			}
 			uavs[0] = nullptr;
 			context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);

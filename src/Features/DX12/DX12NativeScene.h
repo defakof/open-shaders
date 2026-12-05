@@ -12,6 +12,7 @@
 #include "Features/NativePBR/NativeMaterialMetadata.h"
 #include "DX12NativeScreenProbe.h"
 #include "DX12NativeDirectLighting.h"
+#include "DX12NativeFogRadiance.h"
 #include "DX12NativeIndirectLighting.h"
 #include "DX12NativeRuntimeCapture.h"
 #include "DX12NativeShadowTrace.h"
@@ -108,6 +109,9 @@ struct DX12NativeScene final : OverlayFeature
 	void OnOpaqueRasterReady() override;
 	void ObserveWorldCamera(const globals::FrameBuffer& camera);
 	const GraphicsBackend* GetNativeBackend() const { return backend ? &*backend : nullptr; }
+	ID3D11ShaderResourceView* BeginNativeFog(const DX12Native::FogRadianceGrid& grid, const Matrix& clipToWorld, const float4& cameraData);
+	void EndNativeFog() { nativeFog.End(); }
+	void ResetNativeFog() { nativeFog.Reset(); }
 	std::shared_ptr<const DX12Native::NativeWorldFrame> GetWorldFrame(uint32_t engineFrame, uint32_t pluginFrame) const;
 	void BeginFullNativeRasterInputs();
 	void StampFullNativeIndexedDraw(uint32_t count, uint32_t start, int32_t base, bool indexed = true, uint32_t instances = 1, uint32_t firstInstance = 0, bool gpuCounted = false, bool automatic = false);
@@ -160,6 +164,7 @@ private:
 	std::shared_ptr<DX12Native::Acquisition::Coordinator> acquisition = std::make_shared<DX12Native::Acquisition::Coordinator>(true);
 	std::optional<GraphicsBackend> backend;
 	DX12Native::RasterCapture raster;
+	DX12Native::NativeFogRadiance nativeFog;
 	std::atomic<std::shared_ptr<const DX12Native::NativeWorldFrame>> worldFrame;
 	uint64_t rejectedWorldCameraUploads = 0;
 	void DispatchFullNativeMaterial(bool opaqueReady = false);

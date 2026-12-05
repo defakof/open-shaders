@@ -1,0 +1,117 @@
+#include "Common/Vol2NativeFogRadiance.hlsli"
+#include "Common/NativeRayVisibility.hlsli"
+
+RaytracingAccelerationStructure Scene : register(t0);
+RaytracingAccelerationStructure Characters : register(t1);
+StructuredBuffer<float4> Lights : register(t2);
+ByteAddressBuffer WorldClusters : register(t3);
+#define NATIVE_GEOMETRY_REGISTER t4
+#define NATIVE_RECORD_REGISTER t5
+#define NATIVE_BINDING_REGISTER t6
+#define NATIVE_TEXTURE_REGISTER t7
+#include "NativeMaterialAlpha.hlsli"
+RWTexture2DArray<uint> Radiance : register(u0);
+
+cbuffer FogInputs : register(b0) {
+    row_major float4x4 ClipToWorld, ViewProjection, View;
+    float4 Eye, CameraData, Slices;
+    uint3 GridSize; uint LightCount;
+    uint InstanceCount, HasCharacters, ReverseZ; float PhaseG;
+    float4 DynamicMin, DynamicMax;
+};
+
+void Store(uint offset,uint value) { Radiance[FogRadianceTexel(offset)]=value; }
+
+float3 World(float3 coord) {
+    float depth=(exp2(min(coord.z/max(Slices.z,1e-4),120.0))-Slices.y)/max(Slices.x,1e-20);
+    float z=(CameraData.x-CameraData.w/max(depth,1e-5))/CameraData.z;
+    if(ReverseZ!=0u) z=1.0-z;
+    float2 clip=coord.xy/float2(GridSize.xy)*float2(2,-2)+float2(-1,1);
+    float4 p=mul(ClipToWorld,float4(clip,z,1));
+    return p.xyz/p.w+Eye.xyz;
+}
+
+bool Occluded(float3 world,float3 direction,float distance) {
+    RayDesc ray;
+    ray.Origin=world+direction*0.5;
+    ray.Direction=direction;
+    ray.TMin=0.5;
+    ray.TMax=distance-1.0;
+    if(ray.TMax<=ray.TMin) return false;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(Scene,RAY_FLAG_NONE,0xff,ray);
+    while(q.Proceed()) {
+        if(q.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            AcceptAlpha(q.CandidateInstanceID(),q.CandidatePrimitiveIndex(),q.CandidateTriangleBarycentrics(),InstanceCount))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    if(q.CommittedStatus()!=COMMITTED_NOTHING) return true;
+    return HasCharacters!=0u && NativeRayMayIntersectBounds(ray,DynamicMin,DynamicMax) && IntersectsNativeScene(Characters,ray);
+}
+
+float3 EvaluateLight(uint i,float3 world,float3 view,float cellRadius) {
+    const uint record=i*7u;
+    float4 light=Lights[record], color=Lights[record+1u], params=Lights[record+2u];
+    float3 delta=light.xyz-world;
+    float d2=dot(delta,delta);
+    if(!isfinite(d2)||d2<=0.25||d2>=light.w*light.w||!any(color.rgb>0)) return 0;
+    float distance=sqrt(d2), relative=distance/light.w;
+    float3 direction=delta/distance;
+    float fade=saturate((light.w-distance)*max(params.y,0));
+    float attenuation=params.z!=0 ? fade*fade*(3-2*fade)/max(max(d2,cellRadius*cellRadius)+params.x*params.x,1.0) :
+        1-saturate(relative*relative);
+    if(params.w!=0) {
+        float4 clip=world.x*Lights[record+3]+world.y*Lights[record+4]+world.z*Lights[record+5]+Lights[record+6];
+        if(!all(isfinite(clip))||clip.w<=0) return 0;
+        float2 xy=clip.xy/clip.w; attenuation*=saturate(1-dot(xy,xy));
+    }
+    if(!isfinite(attenuation)||attenuation<=1e-5) return 0;
+    if(color.w==0 && Occluded(world,direction,distance)) return 0;
+    float g=clamp(PhaseG,-0.99,0.99), g2=g*g;
+    float phase=(1-g2)/(12.5663706144*pow(max(1+g2-2*g*dot(direction,-view),1e-5),1.5));
+    return max(color.rgb,0)*attenuation*phase;
+}
+
+[numthreads(8,8,4)]
+void main(uint3 coord:SV_DispatchThreadID) {
+    if(any(coord>=GridSize))return;
+    if(all(coord==0u)) {
+        Store(0,kFogRadianceMagic);Store(1,GridSize.x);Store(2,GridSize.y);Store(3,GridSize.z);
+        Store(4,LightCount);Store(5,asuint(PhaseG));Store(6,0u);Store(7,0u);
+        [unroll]for(uint r=0;r<4;++r) {
+            Store(8+r,asuint(Eye[r]));Store(12+r,asuint(Slices[r]));
+            [unroll]for(uint c=0;c<4;++c) {
+                Store(16+r*4+c,asuint(ViewProjection[r][c]));
+                Store(32+r*4+c,asuint(View[r][c]));
+            }
+        }
+    }
+    float3 world=World(float3(coord)+0.5), view=normalize(world-Eye.xyz);
+    float radius=max(length(World(float3(coord)+1.5)-world),1.0);
+    float3 result=0;
+    if(all(isfinite(world)) && all(isfinite(view)) && isfinite(radius)) {
+        bool dense=true;
+        if(WorldClusters.Load(0)==1u && WorldClusters.Load(4)==LightCount) {
+            const uint words=WorldClusters.Load(8);
+            const float3 origin=asfloat(WorldClusters.Load3(16)),extent=asfloat(WorldClusters.Load3(32));
+            const uint3 dims=WorldClusters.Load3(48);
+            const float3 cell=floor((world-origin)/extent);
+            dense=false;
+            if(all(cell>=0)&&all(cell<float3(dims))) {
+                const uint3 p=uint3(cell);
+                const uint index=p.x+dims.x*(p.y+dims.y*p.z);
+                [loop]for(uint w=0;w<words;++w) {
+                    uint mask=WorldClusters.Load(64+4*(index*words+w));
+                    [loop]while(mask!=0u) {
+                        const uint i=w*32+uint(firstbitlow(mask)); mask&=mask-1;
+                        if(i<LightCount)result+=EvaluateLight(i,world,view,radius);
+                    }
+                }
+            }
+        }
+        if(dense) [loop]for(uint i=0;i<LightCount;++i)result+=EvaluateLight(i,world,view,radius);
+    }
+    if(!all(isfinite(result)))result=0;
+    const uint offset=kFogRadianceHeader+3u*(coord.x+GridSize.x*(coord.y+GridSize.y*coord.z));
+    Store(offset,asuint(result.x));Store(offset+1,asuint(result.y));Store(offset+2,asuint(result.z));
+}

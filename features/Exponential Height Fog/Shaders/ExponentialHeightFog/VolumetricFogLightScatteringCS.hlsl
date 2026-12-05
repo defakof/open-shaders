@@ -6,6 +6,8 @@ Texture3D<float4> LightScatteringHistory : register(t2);
 Texture2D<float> ConservativeDepthTexture : register(t3);
 Texture2D<float> PrevConservativeDepthTexture : register(t4);
 RWTexture3D<float4> LightScattering : register(u0);
+Texture2DArray<uint> NativeFogRadiance : register(t38);
+#include "Common/Vol2NativeFogRadiance.hlsli"
 
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
@@ -326,6 +328,33 @@ float3 AccumulateLocalLightScattering(
 }
 #endif
 
+uint NativeFogRadianceWord(uint word) { return NativeFogRadiance.Load(int4(FogRadianceTexel(word),0)); }
+float4 NativeFogRadianceVector(uint word) {
+    return asfloat(uint4(NativeFogRadianceWord(word),NativeFogRadianceWord(word+1),
+        NativeFogRadianceWord(word+2),NativeFogRadianceWord(word+3)));
+}
+float3 SampleNativeFogRadiance(float3 world) {
+    if(NativeFogRadianceWord(0)!=kFogRadianceMagic)return 0;
+    const uint3 size=uint3(NativeFogRadianceWord(1),NativeFogRadianceWord(2),NativeFogRadianceWord(3));
+    if(any(size==0u))return 0;
+    const float4 eye=NativeFogRadianceVector(8),slices=NativeFogRadianceVector(12);
+    const float4x4 vp=float4x4(NativeFogRadianceVector(16),NativeFogRadianceVector(20),NativeFogRadianceVector(24),NativeFogRadianceVector(28));
+    const float4x4 view=float4x4(NativeFogRadianceVector(32),NativeFogRadianceVector(36),NativeFogRadianceVector(40),NativeFogRadianceVector(44));
+    const float4 relative=float4(world-eye.xyz,1);
+    const float4 clip=mul(vp,relative);
+    if(!all(isfinite(clip))||clip.w<=0)return 0;
+    const float2 uv=clip.xy/clip.w*float2(0.5,-0.5)+0.5;
+    const float depth=mul(view,relative).z;
+    if(!isfinite(depth)||depth<=0)return 0;
+    const float slice=log2(max(depth*slices.x+slices.y,1e-6))*slices.z;
+    const float3 coord=float3(uv*float2(size.xy),slice);
+    if(!all(isfinite(coord))||any(coord<0)||any(coord>=float3(size)))return 0;
+    const uint3 p=uint3(coord);
+    const uint offset=kFogRadianceHeader+3u*(p.x+size.x*(p.y+size.y*p.z));
+    const float3 value=asfloat(uint3(NativeFogRadianceWord(offset),NativeFogRadianceWord(offset+1),NativeFogRadianceWord(offset+2)));
+    return all(isfinite(value)) ? max(value,0)*SharedData::exponentialHeightFogSettings.volumetricLocalLightScatteringIntensity : 0;
+}
+
 float4 ComputeLightScattering(uint3 coord, float3 cellOffset)
 {
 	uint eyeIndex;
@@ -337,13 +366,11 @@ float4 ComputeLightScattering(uint3 coord, float3 cellOffset)
 
 	float3 viewDirection = normalize(positionWS);
 #if !defined(VOLUMETRIC_FOG_FAR_GRID)
-	float3 localScattering = AccumulateLocalLightScattering(
-		coord,
-		cellOffset,
-		positionWS,
-		viewDepth,
-		viewDirection,
-		eyeIndex);
+	float3 localScattering;
+	[branch] if ((VOLUMETRIC_FOG_FLAGS & 128u)!=0u)
+		localScattering=SampleNativeFogRadiance(positionWS+FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
+	else
+		localScattering=AccumulateLocalLightScattering(coord,cellOffset,positionWS,viewDepth,viewDirection,eyeIndex);
 #else
 	float3 localScattering = 0.0f.xxx;
 #endif

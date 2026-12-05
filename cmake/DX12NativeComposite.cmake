@@ -62,7 +62,7 @@ if(NATIVE_SHADOW_DXC)
     file(GLOB _full_native_local_deps CONFIGURE_DEPENDS
         "${_full_native_source_dir}/Native*.hlsli"
     )
-    foreach(_shader IN ITEMS NativePBRProbe NativePBRScreenProbeV2 NativeSnowCoverageBake DirectLightingV2 NativeDiffuseSH NativeIndirectLightingV2 NativeCubemapHistory NativeCubemapDetectLighting NativeCubemapFilter NativeWaterSSR CompositeFullNative NativeRCAS NativeRainComposite NativeISRefraction CompositeNativeForward)
+    foreach(_shader IN ITEMS NativePBRProbe NativePBRScreenProbeV2 NativeSnowCoverageBake DirectLightingV2 NativeFogRadiance NativeDiffuseSH NativeIndirectLightingV2 NativeCubemapHistory NativeCubemapDetectLighting NativeCubemapFilter NativeWaterSSR CompositeFullNative NativeRCAS NativeRainComposite NativeISRefraction CompositeNativeForward)
         set(_full_native_entry main)
         set(_full_native_source "${_full_native_source_dir}/${_shader}.hlsl6")
         set(_full_native_defines)
