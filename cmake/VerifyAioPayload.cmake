@@ -23,23 +23,6 @@ set(_required
     "Shaders/Common/NativeInputMRT.hlsli"
     "Shaders/Common/NativeInputCoverage.hlsli"
     "Shaders/NativeComposite/NativeRasterDrawIdentity.hlsli"
-    "Shaders/DX12NativeScene/CharacterSkinning.dxil"
-    "Shaders/NativeComposite/NativePBRProbe.dxil"
-    "Shaders/NativeComposite/NativePBRScreenProbeV2.dxil"
-    "Shaders/NativeComposite/NativeSnowCoverageBake.dxil"
-    "Shaders/NativeComposite/DirectLightingV2.dxil"
-    "Shaders/NativeComposite/NativeFogRadiance.dxil"
-    "Shaders/NativeComposite/NativeDiffuseSH.dxil"
-    "Shaders/NativeComposite/NativeIndirectLightingV2.dxil"
-    "Shaders/NativeComposite/NativeCubemapHistory.dxil"
-    "Shaders/NativeComposite/NativeCubemapDetectLighting.dxil"
-    "Shaders/NativeComposite/NativeCubemapFilter.dxil"
-    "Shaders/NativeComposite/NativeWaterSSR.dxil"
-    "Shaders/NativeComposite/CompositeFullNative.dxil"
-    "Shaders/NativeComposite/NativeRCAS.dxil"
-    "Shaders/NativeComposite/NativeRainComposite.dxil"
-    "Shaders/NativeComposite/NativeISRefraction.dxil"
-    "Shaders/NativeComposite/CompositeNativeForward.dxil"
     "Shaders/Upscaling/FidelityFX/amd_fidelityfx_framegeneration_dx12.dll"
     "Shaders/Upscaling/FidelityFX/amd_fidelityfx_loader_dx12.dll"
     "Shaders/Upscaling/FidelityFX/amd_fidelityfx_upscaler_dx12.dll"
@@ -58,6 +41,10 @@ set(_required
     "Shaders/Upscaling/StreamlineDX12/sl.pcl.dll"
     "Shaders/Upscaling/StreamlineDX12/sl.reflex.dll"
 )
+include("${CMAKE_CURRENT_LIST_DIR}/NativeDXILManifest.cmake")
+foreach(_native IN LISTS NATIVE_DXIL_RELATIVE_PATHS)
+    list(APPEND _required "Shaders/${_native}")
+endforeach()
 foreach(_path IN LISTS _required)
     set(_full "${AIO_STAGE_DIR}/${_path}")
     if(NOT EXISTS "${_full}" OR IS_DIRECTORY "${_full}")
