@@ -10,6 +10,7 @@
 #include "Features/NativeIBL/NativeIBL.h"
 #include "Features/NativePBR/NativePBRFrameProducer.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/NativeTextureSubstitution.h"
 #include "Features/NativePBR/NativeLegacyMaterialCapture.h"
 #include "Features/NativePBR/ProceduralAppearancePolicy.h"
 #include "Features/NativePBR/MaterialCatalog.h"
@@ -510,6 +511,7 @@ void DX12NativeScene::PreShadowMaps()
 			backend = GraphicsBackend::Create(globals::d3d::device, globals::d3d::context, reason);
 		}
 		if (backend) {
+			NativePBR::PumpNativeTextureSubstitution(backend->d3d12Device.get());
 			if (!characterCasters) characterCasters = std::make_unique<DX12Native::NativeCharacterCasters>();
 			// Acquire the owned pose early, then admit the recorded work at
 			// the opaque boundary after rigid mover observations.
@@ -1523,8 +1525,8 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 			scalars.uvTransform={material->texCoordOffset[0].x,material->texCoordOffset[0].y,material->texCoordScale[0].x,material->texCoordScale[0].y};
 			scalars.textureSetEditorId=source->textures.editorId;
 			scalars.texturePaths=source->textures.paths;
-			if (material->diffuseTexture && material->diffuseTexture->name.c_str() && std::string_view(material->diffuseTexture->name.c_str()).size()<=260u)
-				scalars.texturePaths[0]=material->diffuseTexture->name.c_str();
+			if (const auto path=NativePBR::OriginalMaterialTexturePath(*material,material->diffuseTexture,0); !path.empty() && path.size()<=260u)
+				scalars.texturePaths[0]=path;
 		}
 	} else if (base && base->GetRTTI() == globals::rtti::BSLightingShaderPropertyRTTI.get()) {
 		const auto* property = static_cast<const RE::BSLightingShaderProperty*>(base);
@@ -1589,15 +1591,14 @@ std::shared_ptr<const DX12::PreparedMaterialSource> DX12NativeScene::ObserveRast
 					const auto& variation=globals::features::terrainVariation;
 					scalars.rasterLandscapeVariationFlags=variation.loaded ? (1u|(variation.settings.enableLODTerrainTilingFix?2u:0u)) : 0u;
 					scalars.rasterLandscapeTerrainHelper=globals::features::terrainHelper.loaded && globals::features::terrainHelper.enabled;
-					const auto path = [](const RE::NiSourceTexture* texture) -> std::string {
-						if (!texture) return {};
-						const char* name = texture->name.c_str();
-						return name && std::string_view(name).size() <= 260u ? std::string(name) : std::string{};
+					const auto path=[&](const RE::NiSourceTexturePtr& field,uint32_t slot=NativePBR::DummyTextures::kNoSlot) {
+						auto original=NativePBR::OriginalMaterialTexturePath(*material,field,slot);
+						return original.size()<=260u?original:std::string{};
 					};
-					scalars.rasterLandscapeTextures[0] = { path(material->diffuseTexture.get()), path(material->normalTexture.get()) };
+					scalars.rasterLandscapeTextures[0] = { path(material->diffuseTexture,0), path(material->normalTexture,1) };
 					for (uint32_t layer = 1u; layer < 6u; ++layer)
-						scalars.rasterLandscapeTextures[layer] = { path(landscape->landscapeDiffuseTexture[layer-1u].get()),
-							path(landscape->landscapeNormalTexture[layer-1u].get()) };
+						scalars.rasterLandscapeTextures[layer] = { path(landscape->landscapeDiffuseTexture[layer-1u]),
+							path(landscape->landscapeNormalTexture[layer-1u]) };
 					const auto borrowed = LandscapeSeamsFix::GetInstance().BorrowedTexturePaths(&geometry);
 					for (uint32_t layer = 0; layer < borrowed.size(); ++layer)
 						scalars.rasterLandscapeTextures[6u + layer] = borrowed[layer];
@@ -2815,8 +2816,14 @@ std::function<void()> DX12NativeScene::OnRenderPassBegin(const RE::BSRenderPass*
 		data.nativeRasterMaterialIndex = UINT32_MAX;
 		fullNativeRasterDraws.activeGeometry = fullNativeRasterDraws.activeMaterial = 0;
 		fullNativeRasterDraws.activeSceneInstance = fullNativeRasterDraws.activePrimitiveCount = 0;
-		if (pass && pass->geometry)
+		if (pass && pass->geometry) {
 			ObserveFullNativeRasterDraw(*pass->geometry);
+			// Capture the original material identity first. The subsequent
+			// reference swap never edits TXST names or the engine texture cache.
+			const auto& runtime=pass->geometry->GetGeometryRuntimeData();
+			if (!globals::state->isMapMenuOpen && runtime.shaderProperty && runtime.shaderProperty->material)
+				NativePBR::SubstituteLoadedMaterial(*runtime.shaderProperty->material);
+		}
 		return [this, oldBase, oldCount, oldMaterialIndex, oldGeometry, oldMaterial, oldSceneInstance, oldPrimitiveCount, oldProjection, oldStamp] {
 			fullNativeRasterDraws.activeProjectedInstance =
 				fullNativeRasterDraws.stamp == oldStamp && !fullNativeRasterDraws.finalized ? oldProjection : UINT32_MAX;
@@ -3058,6 +3065,7 @@ json DX12NativeScene::GetStatus() const
 		{ "perLightVisibility", false } };
 	if (globals::features::dx12Control.UsesExclusiveMaterials()) {
 		status["nativeTextureResidency"] = DX12Native::NativeMaterialEvaluation::SharedTextureStatus();
+		status["nativeTextureSubstitution"] = NativePBR::NativeTextureSubstitutionStatus();
 		const auto provenance = NativePBR::GetTextureProvenanceUsage();
 		status["textureProvenance"] = {{"retainedReferences", provenance.retainedReferences},
 			{"accountedBytes", provenance.accountedBytes}, {"retired", provenance.retired}};

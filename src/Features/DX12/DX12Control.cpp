@@ -7,6 +7,7 @@
 #include "Features/ExtendedMaterials.h"
 #include "DX12Resources.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/NativeTextureSubstitution.h"
 #include "TruePBR.h"
 #include "Features/LightLimitFix.h"
 #include "Features/DynamicCubemaps.h"
@@ -157,8 +158,10 @@ void DX12Control::InitializeFeatureBackend()
 
 void DX12Control::InstallMaterialBackendHooks()
 {
-	if (UsesExclusiveMaterials())
+	if (UsesExclusiveMaterials()) {
 		NativePBR::InstallExclusiveMetadataHooks();
+		NativePBR::InstallNativeTextureSubstitution();
+	}
 }
 
 void DX12Control::DrawSimpleSettings(bool developerMode)

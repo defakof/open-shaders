@@ -1,4 +1,5 @@
 #include "NativeMaterialEvaluation.h"
+#include "NativeTextureSubstitutionPolicy.h"
 #include "Features/DX12/DX12TaskScheduler.h"
 #include "Features/DX12/DX12GpuRetirement.h"
 #include "GraphicsBackend.h"
@@ -181,8 +182,7 @@ namespace DX12Native
             {"admitted",registry->admitted},{"completed",registry->completed},
             {"failed",registry->failures},{"readyCacheHits",registry->readyHits},
             {"deduplicatedPending",registry->pendingHits},{"admissionDeferred",registry->deferred},
-            {"evictedEntries",registry->evictions},
-            {"dx11DummySubstitutionActive",false}};
+            {"evictedEntries",registry->evictions}};
     }
 
     void NativeMaterialEvaluation::ResetSharedTextures()
@@ -204,7 +204,7 @@ namespace DX12Native
     std::shared_ptr<const Eval::Texture> NativeMaterialEvaluation::AcquireSharedTexture(ID3D12Device* device,
         const std::string& path,bool cube,bool request,std::string& reason)
     {
-        if (!device || path.empty() || !path.starts_with("textures/") || GpuDeviceRemoved(device)) {
+        if (!device || path.empty() || !path.starts_with("textures/") || NativePBR::DummyTextures::IsDummy(path) || GpuDeviceRemoved(device)) {
             reason="invalid native texture request"; return {};
         }
         auto& service=Residency();

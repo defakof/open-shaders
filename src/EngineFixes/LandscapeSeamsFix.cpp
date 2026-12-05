@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "Features/DX12/DX12Control.h"
 #include "Features/NativePBR/NativeMaterialMetadata.h"
+#include "Features/NativePBR/NativeTextureSubstitution.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "TruePBR.h"
@@ -135,8 +136,12 @@ std::array<std::array<std::string, 2>, LandscapeSeamsFix::MaxExtraLayers> Landsc
 	for (uint32_t i = 0; i < MaxExtraLayers; ++i)
 		for (uint32_t j = 0; j < 2; ++j) {
 			const auto& source = quad->second.resources->extras[i][j];
-			if (source && source->name.c_str() && std::string_view(source->name.c_str()).size() <= 260u)
-				result[i][j] = source->name.c_str();
+			if (source && source->name.c_str() && std::string_view(source->name.c_str()).size() <= 260u) {
+				const auto& snapshot=quad->second.resources->nativeBorrowed[i].textures;
+				if (NativePBR::DummyTextures::IsDummy(source->name.c_str()))
+					result[i][j]=snapshot?snapshot->paths[j]:std::string{};
+				else result[i][j] = source->name.c_str();
+			}
 		}
 	return result;
 }
@@ -422,8 +427,10 @@ std::shared_ptr<LandscapeSeamsFix::Resources> LandscapeSeamsFix::CreateResources
 			native.specular=float(static_cast<uint8_t>(landTexture->specularExponent));
 		}
 		auto& layer = resources->extras[extra];
-		textureSet->SetTexture(DiffuseTexture, layer[0]);
-		textureSet->SetTexture(NormalTexture, layer[1]);
+		if (!NativePBR::SubstituteTerrainTexture(textureSet,uint32_t(DiffuseTexture),layer[0]))
+			textureSet->SetTexture(DiffuseTexture, layer[0]);
+		if (!NativePBR::SubstituteTerrainTexture(textureSet,uint32_t(NormalTexture),layer[1]))
+			textureSet->SetTexture(NormalTexture, layer[1]);
 
 		if (a_healed.pbr) {
 			if (const auto* pbrData = truePBR.GetPBRTextureSetData(textureSet)) {

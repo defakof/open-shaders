@@ -1,5 +1,6 @@
 #pragma once
 #include "NativeLegacyMaterialParameters.h"
+#include "NativeTextureSubstitution.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
 #include "RE/B/BSLightingShaderMaterialEnvmap.h"
 #include "RE/B/BSLightingShaderMaterialEye.h"
@@ -34,13 +35,11 @@ namespace NativePBR
         // exposes it. Do not retain engine pointers or inspect DX11 views.
         const auto cube=[&]<class E>(const E& source) {
             const auto read=[&](const auto& texture) {
-                if(texture) {
-                    const char* path=texture->name.c_str();
-                    if(path && std::string_view(path).size()<=1024u)
-                        result.environmentCubePath=path;
-                }
+                const auto path=OriginalMaterialTexturePath(material,texture,5);
+                if(!path.empty() && path.size()<=1024u) result.environmentCubePath=path;
             };
-            if constexpr(requires { source.envMapTexture->name.c_str(); }) read(source.envMapTexture);
+            if constexpr(requires { source.envTexture->name.c_str(); }) read(source.envTexture);
+            else if constexpr(requires { source.envMapTexture->name.c_str(); }) read(source.envMapTexture);
             else if constexpr(requires { source.envmapTexture->name.c_str(); }) read(source.envmapTexture);
             else if constexpr(requires { source.environmentMapTexture->name.c_str(); }) read(source.environmentMapTexture);
         };
@@ -64,10 +63,8 @@ namespace NativePBR
             const std::array<float,4> values{layer.parallaxLayerThickness,layer.parallaxRefractionScale,
                 layer.parallaxInnerLayerUScale,layer.parallaxInnerLayerVScale};
             if(std::all_of(values.begin(),values.end(),[](float v){return std::isfinite(v);})) result.multilayer=values;
-            if(layer.layerTexture) {
-                if(const char* path=layer.layerTexture->name.c_str(); path && std::string_view(path).size()<=1024u)
-                    result.layerPath=path;
-            }
+            if(const auto path=OriginalMaterialTexturePath(material,layer.layerTexture,6); !path.empty() && path.size()<=1024u)
+                result.layerPath=path;
             // CommonLib versions use different capitalization for this member;
             // only the declared field is read, never an assumed raw offset.
             [&]<class Layer>(const Layer& source) {

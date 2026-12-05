@@ -11,6 +11,7 @@
 #include "Features/DX12/CharacterPreparationPolicy.h"
 #include "Features/DX12/AccelerationBatchPolicy.h"
 #include "Features/DX12/DX12MaterialSnapshotBudget.h"
+#include "Features/NativePBR/NativeTextureSubstitutionPolicy.h"
 #include "Features/DX12/NativeWorldClusterMask.h"
 #include "Features/DX12/NativeCasterBounds.h"
 #include "Features/DX12/DX12NativeLightRecords.h"
@@ -1157,4 +1158,28 @@ TEST_CASE("Native material snapshot bytes follow publication ownership", "[dx12]
     CHECK(budget.Generation()==generation+1);
     second.reset();
     CHECK(budget.Bytes()==0);
+}
+
+TEST_CASE("Full Native dummy substitution preserves protected texture paths and procedural water ownership","[dx12][material]")
+{
+    using namespace NativePBR::DummyTextures;
+    CHECK(Canonical("Data\\Textures\\Architecture\\Wall.DDS")=="textures/architecture/wall.dds");
+    CHECK(Canonical("../bad.dds").empty());
+    const auto material=Canonical("textures/architecture/wall.dds");
+    CHECK(Select(Use::Lighting,material,0,false)==Kind::White);
+    CHECK(Select(Use::Lighting,material,1,false)==Kind::Normal);
+    CHECK(Select(Use::Lighting,material,kUnmappedNormalSlot,false)==Kind::Normal);
+    CHECK(Select(Use::Lighting,material,4,false)==Kind::Black);
+    CHECK(Select(Use::Lighting,material,5,true)==Kind::Cube);
+    CHECK(Select(Use::Protected,material,0,false)==Kind::None);
+    CHECK(Select(Use::Lighting,"textures/effects/spell.dds",0,false)==Kind::None);
+    CHECK(Select(Use::Lighting,"textures/interface/menu.dds",0,false)==Kind::None);
+    CHECK(Select(Use::Water,"textures/water/noise.dds",kNoSlot,false)==Kind::Normal);
+    CHECK(IsDummy(Asset(Kind::White)));
+    CHECK(Select(Use::Lighting,Canonical(Asset(Kind::White)),0,false)==Kind::None);
+    CHECK(RequestOriginal(Use::Lighting,Kind::Normal));
+    CHECK_FALSE(RequestOriginal(Use::Water,Kind::Normal));
+    CHECK(IsDummy("Data\\Textures\\CommunityShaders\\NativePBR\\Dummy_White.dds"));
+    CHECK(IsDummy("communityshaders/nativepbr/dummy_normal.dds"));
+    CHECK(Select(Use::Water,"textures/effects/water_foam.dds",kNoSlot,false)==Kind::Normal);
 }

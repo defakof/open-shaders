@@ -1,4 +1,5 @@
 #include "NativeMaterialMetadata.h"
+#include "NativeTextureSubstitution.h"
 
 #include "Hooks.h"
 #include "RE/B/BSLightingShaderProperty.h"
@@ -226,8 +227,8 @@ namespace NativePBR
 		ReadNifParameters(*source,data.thin,data.fuzz);
 		if (grass->material && grass->material->GetType()==RE::BSShaderMaterial::Type::kLighting) {
 			const auto* generated=static_cast<const RE::BSLightingShaderMaterialBase*>(grass->material);
-			const auto* path=generated->diffuseTexture ? generated->diffuseTexture->name.c_str() : nullptr;
-			if (path && *path && std::string_view(path).size()<=260u) data.textures.paths[0]=path;
+			const auto path=OriginalMaterialTexturePath(*generated,generated->diffuseTexture,0);
+			if (!path.empty() && path.size()<=260u) data.textures.paths[0]=path;
 		}
 		std::vector<int32_t> words{1,std::bit_cast<int32_t>(uint32_t(data.flags)),
 			std::bit_cast<int32_t>(uint32_t(data.flags>>32u)),int32_t(bool(data.thin))|int32_t(bool(data.fuzz))*2};
