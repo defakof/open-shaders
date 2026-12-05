@@ -247,7 +247,7 @@ namespace DX12
 		void Clear();
 		void FlushRetiredCache();  // DRAM only; caller decides transition policy.
 		/** @brief Cancel a superseded predictive request and allow active work to preempt it. */
-		void CancelPending();
+		void CancelPending(std::optional<SubcellKey> key = std::nullopt);
 		/** @brief Retires runtime observations at loading boundaries while retaining prepared geometry. */
 		void DiscardRuntimeShapes();
 		/** @brief Retains an immutable render-consumer snapshot. */
@@ -256,7 +256,7 @@ namespace DX12
 	private:
 		std::mutex mutex;
 		std::atomic<std::shared_ptr<const Grid>> snapshot{ std::make_shared<const Grid>() };
-		std::optional<SubcellKey> pending;
+		std::vector<SubcellKey> pending;
 		std::deque<std::shared_ptr<const Tile>> recentTiles;
 		double previousX = 0, previousY = 0, movementX = 0, movementY = 0;
 		uint32_t previousScope = 0, previousSize = 0;
@@ -370,7 +370,9 @@ private:
 	uint32_t lastVisitedCell = 0, previousVisitedCell = 0, distinctTransitions = 0;
 	int32_t lastExteriorGridX = std::numeric_limits<int32_t>::min();
 	int32_t lastExteriorGridY = std::numeric_limits<int32_t>::min();
-	std::optional<DX12::SubcellKey> inFlight;
+	std::vector<DX12::SubcellKey> inFlight;
+	std::optional<DX12::SubcellKey> consolidationInFlight;
+	uint32_t inFlightSize = 0;
 	std::atomic<std::shared_ptr<const DX12::PreparationStats>> generationStats{
 		std::make_shared<const DX12::PreparationStats>()
 	};

@@ -554,11 +554,11 @@ TEST_CASE("GPU completion never accepts device removal or untracked submissions"
 TEST_CASE("Failed scene preparation workers cannot admit requests", "[dx12][scene-prep]")
 {
 	using DX12::PreparationWorkerAcceptsRequest;
-	CHECK(PreparationWorkerAcceptsRequest(false, false, false, false));
-	CHECK_FALSE(PreparationWorkerAcceptsRequest(true, false, false, false));
-	CHECK_FALSE(PreparationWorkerAcceptsRequest(false, true, false, false));
-	CHECK_FALSE(PreparationWorkerAcceptsRequest(false, false, true, false));
-	CHECK_FALSE(PreparationWorkerAcceptsRequest(false, false, false, true));
+	CHECK_FALSE(PreparationWorkerAcceptsRequest(0, 0));
+	CHECK(PreparationWorkerAcceptsRequest(5, 0));
+	CHECK(PreparationWorkerAcceptsRequest(5, 4));
+	CHECK_FALSE(PreparationWorkerAcceptsRequest(5, 5));
+	CHECK_FALSE(PreparationWorkerAcceptsRequest(5, 6));
 }
 
 TEST_CASE("Scene preparation worker recovery is bounded", "[dx12][scene-prep]")
