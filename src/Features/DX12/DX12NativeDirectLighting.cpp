@@ -60,6 +60,7 @@ namespace DX12Native
 
 	void DirectLightingTrace::Poll(uint32_t frame)
 	{
+		if (pendingRecord && pendingRecord->slot->frame != frame) pendingRecord.reset();
 		if (current && current->frame != frame) current.reset();
 		for (auto& slot : slots) {
 			if (!slot) continue;
@@ -360,10 +361,11 @@ namespace DX12Native
 		std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 		uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled, std::shared_ptr<const CharacterCasterFrame> characters, uint32_t quality,
 		std::shared_ptr<const WorldLightClusterFrame> clusters, std::span<const DirectLightRecord> prepacked,
-		std::shared_ptr<const PublishedDirectLights> published)
+		std::shared_ptr<const PublishedDirectLights> published, bool deferRecording)
 	{
 		CS_GPU_PASS("NativeLighting::Direct");
-		if (!material || (current && current->material == material)) return;
+		if (!material || (current && current->material == material) ||
+			(pendingRecord && pendingRecord->slot->material == material)) return;
 		Poll(material->frame);
 		dispatchedLights = 0;
 		if (!inputsAvailable) { failure = "Waiting for native light inputs"; return; }
@@ -377,7 +379,6 @@ namespace DX12Native
 		if (!width || !height || uint64_t(width) * height > UINT32_MAX / kLightingStride) return;
 
 		std::shared_ptr<DirectLightingFrame>* selected = nullptr;
-		bool submitted = false;
 		try {
 			Initialize(backend);
 			if (completion->GetCompletedValue() == UINT64_MAX)
@@ -400,7 +401,7 @@ namespace DX12Native
 				RecordFixedBindings(*slot, device);
 			}
 			slot->fixedBindingsRecorded = false;
-			slot->readyFence = completion; slot->readyValue = UINT64_MAX; slot->statsPending = false;
+			slot->readyFence = completion; slot->statsPending = false;
 			slot->root = root; slot->pipeline = pipeline;
 			slot->frame = material->frame; slot->quality = SanitizeNativeQuality(quality); slot->material = std::move(material);
 			const bool collectStats = slot->frame % 120u == 0u;
@@ -489,82 +490,145 @@ namespace DX12Native
 			device->CreateShaderResourceView(nullptr, &as, {cpu.ptr + SIZE_T(cap + 1) * step});
 			as.RaytracingAccelerationStructure.Location = slot->characters ? slot->characters->acceleration->GetGPUVirtualAddress() : 0;
 			device->CreateShaderResourceView(nullptr, &as, {cpu.ptr + SIZE_T(cap + 2) * step});
-			auto* command = slot->commands.get();
-			command->SetComputeRootShaderResourceView(1, slot->material->samples->GetGPUVirtualAddress());
-			command->SetComputeRootShaderResourceView(2, slot->lights->GetGPUVirtualAddress());
-			command->SetComputeRootUnorderedAccessView(4, slot->samples->GetGPUVirtualAddress());
-			const auto unusedAddress = slot->material->samples->GetGPUVirtualAddress();
-			command->SetComputeRootShaderResourceView(6, scene ? scene->shadingGeometry->buffer->GetGPUVirtualAddress() : unusedAddress);
-			command->SetComputeRootShaderResourceView(7, scene ? scene->materialEvaluation->records->GetGPUVirtualAddress() : unusedAddress);
-			command->SetComputeRootShaderResourceView(8, scene ? scene->materialEvaluation->bindings->GetGPUVirtualAddress() : unusedAddress);
-			command->SetComputeRootShaderResourceView(10, slot->material->materialLobes->GetGPUVirtualAddress());
-			command->SetComputeRootUnorderedAccessView(12, slot->visibility->GetGPUVirtualAddress());
-			const auto specialized=slot->material->HasSpecialized();
-			command->SetComputeRootShaderResourceView(13, slot->material->specializedDirectory->GetGPUVirtualAddress());
-			command->SetComputeRootShaderResourceView(14, slot->material->specializedPool->GetGPUVirtualAddress());
-			const uint32_t specializedConstants[]{slot->material->specializedCapacity,specialized?1u:0u};
-			command->SetComputeRoot32BitConstants(15,2,specializedConstants,0);
-			command->SetComputeRootShaderResourceView(16,slot->material->rasterMaterialEvaluation->rasterLandscapeRows->GetGPUVirtualAddress());
-			command->SetComputeRootShaderResourceView(17,slot->material->rasterMaterialEvaluation->bindings->GetGPUVirtualAddress());
-			command->SetComputeRootShaderResourceView(18,slot->material->rasterMaterialEvaluation->records->GetGPUVirtualAddress());
-			command->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():unusedAddress);
-			command->SetComputeRootShaderResourceView(20, (slot->clusters ? slot->clusters->table : slot->emptyClusterTable)->GetGPUVirtualAddress());
-			const auto dynamicBounds = slot->characters ? slot->characters->bounds.Pack() : CasterBounds::Packed{};
-			static_assert(sizeof(dynamicBounds) == 8 * sizeof(uint32_t));
-			command->SetComputeRoot32BitConstants(21, 8, &dynamicBounds, 0);
-			if (collectStats) {
-				const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-				command->ResourceBarrier(1, &counterStart);
-				command->CopyBufferRegion(slot->counters.get(), 0, slot->counterInit.get(), 0, kCounterBytes);
-				const auto counterUav = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				command->ResourceBarrier(1, &counterUav);
+			auto work = std::make_shared<RecordWork>();
+			work->slot = slot;
+			work->allocator = std::move(slot->allocator);
+			work->commands = std::move(slot->commands);
+			work->fresh = fresh; work->collectStats = collectStats;
+			pendingRecord = work;
+			bool queued = false;
+			if (deferRecording) {
+				try {
+					if (const auto scheduler = DX12::GetTaskScheduler())
+						queued = scheduler->TrySubmit(DX12::TaskLane::SurfaceVisibility, [work] { TryRecord(work); });
+				} catch (...) {}
 			}
-			const auto depthStart = CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-			command->ResourceBarrier(1, &depthStart);
-			if (!fresh) {
-				const auto outputStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->samples.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				command->ResourceBarrier(1, &outputStart);
-				const auto visibilityStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->visibility.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				command->ResourceBarrier(1, &visibilityStart);
+			if (!queued) SubmitPending(slot->frame);
+		} catch (const std::exception& error) {
+			failure = error.what();
+			if (selected) selected->reset();
+		}
+	}
+
+	void DirectLightingTrace::TryRecord(const std::shared_ptr<RecordWork>& work) noexcept
+	{
+		auto expected = RecordState::Queued;
+		if (!work->state.compare_exchange_strong(expected, RecordState::Recording, std::memory_order_acq_rel)) return;
+		try {
+			RecordDispatch(work->slot, work->commands.get(), work->fresh, work->collectStats);
+			work->state.store(RecordState::Ready, std::memory_order_release);
+		} catch (...) {
+			work->state.store(RecordState::Failed, std::memory_order_release);
+		}
+	}
+
+	void DirectLightingTrace::RecordDispatch(const std::shared_ptr<DirectLightingFrame>& slot,
+		ID3D12GraphicsCommandList* command, bool fresh, bool collectStats)
+	{
+		const auto* scene = slot->staticVisibilityAvailable ? slot->material->scene.get() : nullptr;
+		auto* depthResource = slot->material->raster->depth->resource.get();
+		const auto width = slot->width, height = slot->height;
+		command->SetComputeRootShaderResourceView(1, slot->material->samples->GetGPUVirtualAddress());
+		command->SetComputeRootShaderResourceView(2, slot->lights->GetGPUVirtualAddress());
+		command->SetComputeRootUnorderedAccessView(4, slot->samples->GetGPUVirtualAddress());
+		const auto unusedAddress = slot->material->samples->GetGPUVirtualAddress();
+		command->SetComputeRootShaderResourceView(6, scene ? scene->shadingGeometry->buffer->GetGPUVirtualAddress() : unusedAddress);
+		command->SetComputeRootShaderResourceView(7, scene ? scene->materialEvaluation->records->GetGPUVirtualAddress() : unusedAddress);
+		command->SetComputeRootShaderResourceView(8, scene ? scene->materialEvaluation->bindings->GetGPUVirtualAddress() : unusedAddress);
+		command->SetComputeRootShaderResourceView(10, slot->material->materialLobes->GetGPUVirtualAddress());
+		command->SetComputeRootUnorderedAccessView(12, slot->visibility->GetGPUVirtualAddress());
+		const auto specialized=slot->material->HasSpecialized();
+		command->SetComputeRootShaderResourceView(13, slot->material->specializedDirectory->GetGPUVirtualAddress());
+		command->SetComputeRootShaderResourceView(14, slot->material->specializedPool->GetGPUVirtualAddress());
+		const uint32_t specializedConstants[]{slot->material->specializedCapacity,specialized?1u:0u};
+		command->SetComputeRoot32BitConstants(15,2,specializedConstants,0);
+		command->SetComputeRootShaderResourceView(16,slot->material->rasterMaterialEvaluation->rasterLandscapeRows->GetGPUVirtualAddress());
+		command->SetComputeRootShaderResourceView(17,slot->material->rasterMaterialEvaluation->bindings->GetGPUVirtualAddress());
+		command->SetComputeRootShaderResourceView(18,slot->material->rasterMaterialEvaluation->records->GetGPUVirtualAddress());
+		command->SetComputeRootShaderResourceView(19,slot->material->HasAuthoredEnvironment()?slot->material->authoredEnvironment->GetGPUVirtualAddress():unusedAddress);
+		command->SetComputeRootShaderResourceView(20, (slot->clusters ? slot->clusters->table : slot->emptyClusterTable)->GetGPUVirtualAddress());
+		const auto dynamicBounds = slot->characters ? slot->characters->bounds.Pack() : CasterBounds::Packed{};
+		static_assert(sizeof(dynamicBounds) == 8 * sizeof(uint32_t));
+		command->SetComputeRoot32BitConstants(21, 8, &dynamicBounds, 0);
+		if (collectStats) {
+			const auto counterStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+			command->ResourceBarrier(1, &counterStart);
+			command->CopyBufferRegion(slot->counters.get(), 0, slot->counterInit.get(), 0, kCounterBytes);
+			const auto counterUav = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			command->ResourceBarrier(1, &counterUav);
+		}
+		const auto depthStart = CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		command->ResourceBarrier(1, &depthStart);
+		if (!fresh) {
+			const auto outputStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->samples.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			command->ResourceBarrier(1, &outputStart);
+			const auto visibilityStart = CD3DX12_RESOURCE_BARRIER::Transition(slot->visibility.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			command->ResourceBarrier(1, &visibilityStart);
+		}
+		if(slot->timingSample) slot->timing.Begin(command);
+		command->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+		if(slot->timingSample) slot->timing.End(command,slot->readback.get(),kCounterBytes);
+		const std::array end{
+			CD3DX12_RESOURCE_BARRIER::Transition(slot->samples.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+			CD3DX12_RESOURCE_BARRIER::Transition(slot->visibility.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+			CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)
+		};
+		command->ResourceBarrier(UINT(end.size()), end.data());
+		if (collectStats) {
+			const auto counterEnd = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			command->ResourceBarrier(1, &counterEnd);
+			command->CopyBufferRegion(slot->readback.get(), 0, slot->counters.get(), 0, kCounterBytes);
+			const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			command->ResourceBarrier(1, &restore);
+		}
+		Eval::Check(command->Close());
+	}
+
+	void DirectLightingTrace::SubmitPending(uint32_t frame)
+	{
+		if (!pendingRecord || pendingRecord->slot->frame != frame) return;
+		CS_GPU_PASS("NativeLighting::SubmitDirect");
+		auto work = std::exchange(pendingRecord, nullptr);
+		auto& slot = work->slot;
+		bool submitted = false;
+		try {
+			const bool tryInline = work->state.load(std::memory_order_acquire) == RecordState::Queued;
+			if (tryInline) TryRecord(work);
+			const auto state = work->state.load(std::memory_order_acquire);
+			if (state == RecordState::Ready) {
+				slot->allocator = std::move(work->allocator);
+				slot->commands = std::move(work->commands);
+				if (tryInline) ++stats.inlineRecords;
+				else ++stats.asyncRecords;
+			} else {
+				++stats.duplicateRecords;
+				CreateCommands(*slot, owner.d3d12Device.get());
+				RecordFixedBindings(*slot, owner.d3d12Device.get());
+				slot->fixedBindingsRecorded = false;
+				RecordDispatch(slot, slot->commands.get(), work->fresh, work->collectStats);
 			}
-			if(slot->timingSample) slot->timing.Begin(command);
-			command->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
-			if(slot->timingSample) slot->timing.End(command,slot->readback.get(),kCounterBytes);
-			const std::array end{
-				CD3DX12_RESOURCE_BARRIER::Transition(slot->samples.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-				CD3DX12_RESOURCE_BARRIER::Transition(slot->visibility.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
-				CD3DX12_RESOURCE_BARRIER::Transition(depthResource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)
-			};
-			command->ResourceBarrier(UINT(end.size()), end.data());
-			if (collectStats) {
-				const auto counterEnd = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-				command->ResourceBarrier(1, &counterEnd);
-				command->CopyBufferRegion(slot->readback.get(), 0, slot->counters.get(), 0, kCounterBytes);
-				const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(slot->counters.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-				command->ResourceBarrier(1, &restore);
-			}
-			Eval::Check(command->Close());
-			Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->material->producerQueue.get(), slot->material->producerFence.get(), slot->material->producerValue));
-			if (slot->characters) Eval::Check(WaitForPublishedFence(backend.commandQueue.get(), slot->characters->producerQueue.get(), slot->characters->readyFence.get(), slot->characters->readyValue));
-			ID3D12CommandList* lists[]{ command };
-			backend.commandQueue->ExecuteCommandLists(1, lists);
+			Eval::Check(WaitForPublishedFence(owner.commandQueue.get(), slot->material->producerQueue.get(), slot->material->producerFence.get(), slot->material->producerValue));
+			if (slot->characters) Eval::Check(WaitForPublishedFence(owner.commandQueue.get(), slot->characters->producerQueue.get(), slot->characters->readyFence.get(), slot->characters->readyValue));
+			ID3D12CommandList* lists[]{ slot->commands.get() };
+			slot->readyValue = UINT64_MAX;
+			owner.commandQueue->ExecuteCommandLists(1, lists);
 			submitted = true;
 			const uint64_t value = nextFence + 1;
-			Eval::Check(backend.commandQueue->Signal(completion.get(), value));
-			nextFence = value; slot->producerQueue = backend.commandQueue; slot->readyValue = value; slot->statsPending = collectStats;
+			Eval::Check(owner.commandQueue->Signal(completion.get(), value));
+			nextFence = value; slot->producerQueue = owner.commandQueue; slot->readyValue = value; slot->statsPending = work->collectStats;
 			current = slot;
-			dispatchedLights = lightCount;
+			dispatchedLights = slot->lightCount;
 			failure.clear();
 		} catch (const std::exception& error) {
 			failure = error.what();
-			if (!selected || !*selected) return;
 			if (submitted) {
 				const uint64_t value = nextFence + 1;
-				if (SUCCEEDED(backend.commandQueue->Signal(completion.get(), value))) {
-					nextFence = value; (*selected)->readyValue = value;
+				if (SUCCEEDED(owner.commandQueue->Signal(completion.get(), value))) {
+					nextFence = value; slot->readyValue = value;
 				}
 			} else {
-				selected->reset();
+				for (auto& held : slots)
+					if (held == slot) { held.reset(); break; }
 			}
 		}
 	}

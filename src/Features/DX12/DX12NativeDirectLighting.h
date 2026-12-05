@@ -84,14 +84,16 @@ namespace DX12Native
 		void Poll(uint32_t frame);
 		/** @brief Prepare a free output slot without consuming material or camera inputs. */
 		void Prepare(const GraphicsBackend& backend, uint32_t frame, uint32_t width, uint32_t height);
-		void Reset() { pendingPreparation.reset(); pendingReuse.reset(); current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
+		void Reset() { pendingPreparation.reset(); pendingReuse.reset(); pendingRecord.reset(); current.reset(); for (auto& slot : slots) if (slot) slot->statsPending = false; Poll(UINT32_MAX); stats = {}; dispatchedLights = 0; failure.clear(); }
 		void Dispatch(const GraphicsBackend& backend, std::shared_ptr<const NativeScreenProbe::MaterialFrame> material,
 			std::span<const DirectPointLight> lights, bool inputsAvailable, const DirectDirectionalLight& directional,
 			uint32_t viewportWidth, uint32_t viewportHeight, bool foliageScatteringEnabled = false,
 			std::shared_ptr<const CharacterCasterFrame> characters = nullptr, uint32_t quality = kShadowQualityQuality,
 			std::shared_ptr<const WorldLightClusterFrame> clusters = nullptr,
 			std::span<const DirectLightRecord> prepacked = {},
-			std::shared_ptr<const PublishedDirectLights> published = {});
+			std::shared_ptr<const PublishedDirectLights> published = {}, bool deferRecording = false);
+		/** @brief Submit the current material-dependent dispatch before its first consumer. */
+		void SubmitPending(uint32_t frame);
 		std::shared_ptr<const DirectLightingFrame> Get(uint32_t frame) const
 		{
 			return current && current->frame == frame && current->readyFence &&
@@ -103,6 +105,7 @@ namespace DX12Native
 			uint32_t frame = 0;
 			std::array<uint32_t, 8> counts{};
 			uint32_t timingFrame=0;
+			uint64_t asyncRecords=0, inlineRecords=0, duplicateRecords=0;
 			double gpuMilliseconds=-1.0;
 		};
 		const Stats& GetStats() const { return stats; }
@@ -119,6 +122,17 @@ namespace DX12Native
 		};
 		std::shared_ptr<PreparedCommands> pendingPreparation;
 		std::shared_ptr<ReusableCommands> pendingReuse;
+		enum class RecordState : uint8_t { Queued, Recording, Ready, Failed };
+		struct RecordWork {
+			std::atomic<RecordState> state{ RecordState::Queued };
+			std::shared_ptr<DirectLightingFrame> slot;
+			winrt::com_ptr<ID3D12CommandAllocator> allocator;
+			winrt::com_ptr<ID3D12GraphicsCommandList> commands;
+			bool fresh = false, collectStats = false;
+		};
+		std::shared_ptr<RecordWork> pendingRecord;
+		static void TryRecord(const std::shared_ptr<RecordWork>& work) noexcept;
+		static void RecordDispatch(const std::shared_ptr<DirectLightingFrame>& slot, ID3D12GraphicsCommandList* command, bool fresh, bool collectStats);
 		void QueueReuse(const std::shared_ptr<DirectLightingFrame>& slot);
 		void AdoptReuse();
 		static void CreateCommands(DirectLightingFrame& slot, ID3D12Device* device);

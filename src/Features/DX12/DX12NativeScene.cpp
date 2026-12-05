@@ -500,7 +500,8 @@ void DX12NativeScene::DispatchFullNativeMaterial(bool opaqueReady)
 	fullNativeDirect->Dispatch(*backend, material, lights->points, lights->available,
 		lights->directional, uint32_t(viewport.x), uint32_t(viewport.y),
 		globals::features::foliageLighting.loaded && globals::features::foliageLighting.GetCommonBufferData().EnableFoliageScattering != 0,
-		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters, lights->packedPoints, lights->packedUpload);
+		characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame), lights->clusters, lights->packedPoints, lights->packedUpload,
+		!globals::features::dx12Control.UsesLegacyReflectionCapture() && globals::features::nativeCubemaps.loaded && globals::features::nativeIBL.loaded);
 }
 
 void DX12NativeScene::ResetFullNativeEnvironment()
@@ -538,10 +539,12 @@ void DX12NativeScene::DispatchFullNativeIndirect()
 		const auto stamp = globals::features::nativeCubemaps.Prepare(material->scope, frame, environmentChanged);
 		if (environmentChanged)
 			globals::features::nativeIBL.InvalidateGeneration();
+		if (fullNativeDirect) fullNativeDirect->SubmitPending(frame);
 		globals::features::nativeIBL.Dispatch(*backend, material, globals::features::nativeCubemaps.Get(), stamp,
 			characterCasters ? characterCasters->Get(frame, material->scope) : nullptr, GetFullNativeQuality(frame),
 			globals::features::dx12Control.NativeSSREnabled() ? GetFullNativeDirect(frame) : nullptr);
 	}
+	if (fullNativeDirect) fullNativeDirect->SubmitPending(frame);
 	globals::features::upscaling.nativeComposite.ComposeFullNative(*backend, material, GetFullNativeDirect(frame), GetFullNativeIndirect(frame));
 }
 
@@ -2666,7 +2669,8 @@ json DX12NativeScene::GetStatus() const
 		const auto& stats = fullNativeDirect->GetStats();
 		status["nativeDirectLighting"] = { { "lights", fullNativeDirect->DispatchedLights() },
 			{ "failure", fullNativeDirect->Failure() }, { "gpuMilliseconds", stats.gpuMilliseconds },
-			{ "timingFrame", stats.timingFrame }, { "counterFrame", stats.frame }, { "counts", stats.counts } };
+			{ "timingFrame", stats.timingFrame }, { "counterFrame", stats.frame }, { "counts", stats.counts },
+			{ "asyncRecords", stats.asyncRecords }, { "inlineRecords", stats.inlineRecords }, { "duplicateRecords", stats.duplicateRecords } };
 	}
 	return status;
 }
