@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NativeWorldClusterPolicy.h"
+#include "NativeLightHierarchyPolicy.h"
 #include <bit>
 #include <limits>
 
@@ -46,5 +47,61 @@ namespace DX12Native::WorldClusters
                     }
         }
         return output;
+    }
+
+    // Append a stackless preorder hierarchy and a disjoint frontier of
+    // subtrees, one traversal per lane. Header words previously reserved
+    // remain offsets in uint32 words, not bytes.
+    inline bool AppendHierarchy(std::vector<uint32_t>& table, const LightHierarchy::Publication& publication)
+    {
+        if (table.size()<kMaskHeaderWords || table.size()>UINT32_MAX) return false;
+        struct Frontier { const LightHierarchy::Subtree* tree; uint32_t node; };
+        std::vector<Frontier> frontier;
+        for (const auto& tree : {publication.prepared,publication.dynamic})
+            if (tree && !tree->nodes.empty()) frontier.push_back({tree.get(),0u});
+        if (frontier.empty()) return false;
+        // Split the largest remaining subtree until every lane has work or
+        // all subtrees are leaves. Preorder makes each range contiguous.
+        while (frontier.size()<64) {
+            size_t best=frontier.size(); uint32_t largest=0;
+            for (size_t i=0;i<frontier.size();++i) {
+                const auto& f=frontier[i]; const auto& node=f.tree->nodes[f.node];
+                if (!node.Leaf() && node.right-node.left>largest) {
+                    largest=node.right-node.left; best=i;
+                }
+            }
+            if (best==frontier.size()) break;
+            const auto f=frontier[best]; const auto& node=f.tree->nodes[f.node];
+            frontier[best]={f.tree,node.left};
+            frontier.insert(frontier.begin()+best+1,{f.tree,node.right});
+        }
+        std::vector<uint32_t> packed;
+        std::vector<std::array<uint32_t,2>> ranges;
+        const auto append=[&](auto&& self,const LightHierarchy::Subtree& tree,uint32_t index)->void {
+            const auto& node=tree.nodes[index];
+            const size_t start=packed.size();
+            for(float v:node.lower) packed.push_back(std::bit_cast<uint32_t>(v));
+            packed.push_back(std::bit_cast<uint32_t>(node.radius));
+            for(float v:node.upper) packed.push_back(std::bit_cast<uint32_t>(v));
+            packed.push_back(0);
+            if(node.Leaf()) packed[start+7]=0x80000000u|node.inventoryIndex;
+            else {
+                self(self,tree,node.left); self(self,tree,node.right);
+                packed[start+7]=uint32_t(packed.size()/8u);
+            }
+        };
+        for(const auto& f:frontier) {
+            const uint32_t first=uint32_t(packed.size()/8u);
+            append(append,*f.tree,f.node);
+            ranges.push_back({first,uint32_t(packed.size()/8u)});
+        }
+        if(table.size()+ranges.size()*2ull+packed.size()>UINT32_MAX/4u)return false;
+        table[3]=uint32_t(table.size());
+        table[7]=uint32_t(ranges.size());
+        for(const auto& range:ranges)table.insert(table.end(),range.begin(),range.end());
+        table[11]=uint32_t(table.size());
+        table[15]=uint32_t(packed.size()/8u);
+        table.insert(table.end(),packed.begin(),packed.end());
+        return true;
     }
 }

@@ -1080,3 +1080,40 @@ TEST_CASE("Native fog radiance atlas has bounded age and exact RGB addressing", 
     CHECK_FALSE(FogRadianceAgeAccepted(10,7));
     CHECK(FogRadianceAgeAccepted(0,UINT32_MAX));
 }
+
+TEST_CASE("Native light hierarchy preserves all emitter indices across separate prepared and dynamic roots", "[dx12][lighting]")
+{
+    using namespace DX12Native;
+    using namespace WorldClusters;
+    std::vector<LightHierarchy::Emitter> lights;
+    std::vector<Sphere> spheres;
+    for(uint32_t i=0;i<96;++i) {
+        Sphere sphere{{float(i*128),float((i%3)*256),0},32};
+        spheres.push_back(sphere);
+        lights.push_back({sphere.center,sphere.radius,1.0f,i,uint64_t(i)+1});
+    }
+    const auto first=LightHierarchy::Publish(1,1,lights,48);
+    lights.back().center[0]+=16;
+    const auto second=LightHierarchy::Publish(1,2,lights,48,&first);
+    CHECK(second.prepared==first.prepared);
+    CHECK(second.dynamic!=first.dynamic);
+    const auto grid=MakeGrid(spheres);
+    REQUIRE(grid);
+    auto table=BuildMaskTable(*grid,spheres);
+    REQUIRE(AppendHierarchy(table,first));
+    REQUIRE(table[7]<=64);
+    REQUIRE(table[15]>0);
+    std::vector<bool> visited(lights.size());
+    for(uint32_t lane=0;lane<table[7];++lane) {
+        const auto start=table[table[3]+2*lane],end=table[table[3]+2*lane+1];
+        for(uint32_t node=start;node<end;++node) {
+            const auto token=table[table[11]+8*node+7];
+            if(!(token&0x80000000u))continue;
+            const auto index=token&0x7fffffffu;
+            REQUIRE(index<visited.size());
+            CHECK_FALSE(visited[index]);
+            visited[index]=true;
+        }
+    }
+    CHECK(std::ranges::all_of(visited,[](bool v){return v;}));
+}

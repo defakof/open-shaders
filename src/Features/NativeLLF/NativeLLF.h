@@ -24,7 +24,7 @@ namespace NativeLLF
 		uint64_t geometryRevision = 0;
 		std::vector<DX12Native::DirectPointLight> points;
 		std::vector<DX12Native::DirectLightRecord> packedPoints;
-		uint32_t rejectedPoints = 0;
+		uint32_t rejectedPoints = 0, preparedCount = 0;
 		DX12Native::DirectDirectionalLight directional;
 		std::shared_ptr<const DX12Native::WorldLightClusterFrame> clusters;
 		bool available = false;

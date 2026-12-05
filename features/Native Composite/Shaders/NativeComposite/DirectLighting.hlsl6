@@ -407,6 +407,35 @@ void AdmitTileLight(uint i)
     }
 }
 
+bool AdmitHierarchy(uint lane)
+{
+    const uint frontier=WorldLightClusters.Load(28u);
+    const uint ranges=WorldLightClusters.Load(12u);
+    const uint nodes=WorldLightClusters.Load(44u);
+    const uint count=WorldLightClusters.Load(60u);
+    if(frontier==0u||frontier>64u||ranges==0u||nodes==0u||count==0u)return false;
+    if(lane>=frontier)return true;
+    const uint2 range=WorldLightClusters.Load2(4u*(ranges+2u*lane));
+    uint index=range.x;
+    [loop]while(index<range.y && index<count) {
+        const uint address=4u*(nodes+8u*index);
+        const float4 lower=asfloat(WorldLightClusters.Load4(address));
+        const uint4 upperToken=WorldLightClusters.Load4(address+16u);
+        const float3 upper=asfloat(upperToken.xyz);
+        const uint token=upperToken.w;
+        const float3 delta=max(max(lower.xyz-TileMax[0],TileMin[0]-upper),0.0);
+        const float distanceSquared=dot(delta,delta);
+        const float radius=lower.w+max(2.0,abs(lower.w)*1e-5);
+        const bool overlap=!isfinite(distanceSquared)||!isfinite(radius)||distanceSquared<=radius*radius;
+        if((token&0x80000000u)!=0u) {
+            const uint i=token&0x7fffffffu;
+            if(overlap&&i<LightCount)AdmitTileLight(i);
+            ++index;
+        }else index=overlap?index+1u:token;
+    }
+    return true;
+}
+
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
@@ -460,6 +489,11 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
                 }
             }
         }
+        // Broad/depth-discontinuous tiles traverse the deterministic native
+        // hierarchy instead of scanning unrelated emitters. No stochastic
+        // selection, weighting, or change in the lighting equation.
+        if (dense && LightCount>=64u && WorldLightClusters.Load(0u)==1u && WorldLightClusters.Load(4u)==LightCount)
+            dense=!AdmitHierarchy(lane);
         if (dense)
             [loop] for (uint i=lane; i<min(LightCount,2048u); i+=64u) AdmitTileLight(i);
     }

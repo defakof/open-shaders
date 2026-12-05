@@ -13,7 +13,8 @@ namespace DX12Native
 {
     struct WorldLightClusterFrame
     {
-        uint32_t scope = 0, lightCount = 0;
+        uint32_t scope = 0, lightCount = 0, preparedCount = 0;
+        std::shared_ptr<const LightHierarchy::Publication> hierarchy;
         std::vector<WorldClusters::Sphere> envelopes;
         winrt::com_ptr<ID3D12Device> device;
         winrt::com_ptr<ID3D12Resource> table;
@@ -34,8 +35,9 @@ namespace DX12Native
         void Reset() { state.store(nullptr, std::memory_order_release); }
 
         std::shared_ptr<const WorldLightClusterFrame> Update(ID3D12Device* device, uint32_t scope,
-            std::vector<WorldClusters::Sphere> observed)
+            std::vector<WorldClusters::Sphere> observed, uint32_t preparedCount)
         {
+            preparedCount=std::min(preparedCount,uint32_t(observed.size()));
             if (!device || !scope || observed.empty() || observed.size() > WorldClusters::kMaskMaxLights ||
                 GraphicsBackend::NativeDeviceLost() || !std::ranges::all_of(observed, WorldClusters::Valid)) return {};
             auto current = state.load(std::memory_order_acquire);
@@ -47,24 +49,36 @@ namespace DX12Native
             }
             auto previous = current->latest.load(std::memory_order_acquire);
             if (previous && (previous->scope != scope || previous->device.get() != device)) previous.reset();
-            if (previous && WorldClusters::EnvelopesCover(previous->envelopes, observed)) return previous;
+            if (previous && previous->preparedCount==preparedCount && WorldClusters::EnvelopesCover(previous->envelopes, observed)) return previous;
             const auto scheduler = DX12::GetTaskScheduler();
             if (!scheduler || current->busy.exchange(true, std::memory_order_acq_rel)) return {};
             try {
                 winrt::com_ptr<ID3D12Device> retained;
                 retained.copy_from(device);
                 if (scheduler->TrySubmit(DX12::TaskLane::Clusters, [current, scheduler, previous = std::move(previous),
-                    device = std::move(retained), scope, observed = std::move(observed)]() {
+                    device = std::move(retained), scope, preparedCount, observed = std::move(observed)]() {
                     try {
                         if (!GraphicsBackend::NativeDeviceLost()) {
                             auto next = std::make_shared<WorldLightClusterFrame>();
                             next->scope = scope; next->lightCount = uint32_t(observed.size()); next->device = device;
+                            next->preparedCount=preparedCount;
                             const std::span<const WorldClusters::Sphere> prior = previous ?
                                 std::span<const WorldClusters::Sphere>(previous->envelopes) : std::span<const WorldClusters::Sphere>{};
                             if (WorldClusters::UpdateEnvelopes(observed, prior, next->envelopes)) {
                                 if (const auto grid = WorldClusters::MakeGrid(next->envelopes)) {
                                     auto words = WorldClusters::BuildMaskTable(*grid, next->envelopes);
                                     if (!words.empty()) {
+                                        std::vector<LightHierarchy::Emitter> emitters;
+                                        emitters.reserve(next->envelopes.size());
+                                        for(uint32_t i=0;i<next->envelopes.size();++i) {
+                                            const auto& sphere=next->envelopes[i];
+                                            emitters.push_back({sphere.center,sphere.radius,1.0f,i,uint64_t(i)+1u});
+                                        }
+                                        const auto* priorHierarchy=previous?previous->hierarchy.get():nullptr;
+                                        next->hierarchy=std::make_shared<const LightHierarchy::Publication>(
+                                            LightHierarchy::Publish(scope,priorHierarchy?priorHierarchy->revision+1u:1u,
+                                                emitters,preparedCount,priorHierarchy));
+                                        WorldClusters::AppendHierarchy(words,*next->hierarchy);
                                         const auto desc = CD3DX12_RESOURCE_DESC::Buffer(uint64_t(words.size()) * sizeof(uint32_t));
                                         const auto allocation = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
                                         VideoMemoryBudget budget;

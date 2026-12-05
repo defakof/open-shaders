@@ -663,6 +663,7 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 	spatialInputCount.store(uint32_t(ordinaryCount), std::memory_order_relaxed);
 	const auto publication = UpdateSpatialInput(std::move(signature));
 	spatialPlanApplied.store(bool(publication), std::memory_order_relaxed);
+	const size_t preparedPrefix = preparedExact.size()+spatialPrepared.size();
 	directLights = std::move(preparedExact);
 	if (publication) {
 		auto merged = SpatialPolicy::ApplyGrouping<DX12Native::DirectPointLight>(publication->grouping, spatialPrepared, spatialRuntime);
@@ -738,6 +739,8 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 	nonShadowInputCount.store(uint32_t(directLights.size()) - shadows, std::memory_order_relaxed);
 	// Validate once before publishing indices. Invalid prepared spot placeholders
 	// cannot disable the world-cluster publication for otherwise valid lights.
+	const auto prefix=std::min(preparedPrefix,nonParticleCount);
+	result.preparedCount=uint32_t(std::count_if(directLights.begin(),directLights.begin()+prefix,DX12Native::ValidDirectLight));
 	result.rejectedPoints = uint32_t(std::erase_if(directLights, [](const auto& light) { return !DX12Native::ValidDirectLight(light); }));
 	result.packedPoints.reserve(directLights.size() * DX12Native::kDirectLightRecordVectors);
 	for (const auto& light : directLights)
@@ -748,7 +751,7 @@ std::shared_ptr<const NativeLLF::DirectInputFrame> NativeLLF::Producer::CollectD
 		spheres.reserve(directLights.size());
 		for (const auto& light : directLights)
 			spheres.push_back({ { light.position.x, light.position.y, light.position.z }, light.radius });
-		result.clusters = clusterWorker.Update(clusterDevice, scope, std::move(spheres));
+		result.clusters = clusterWorker.Update(clusterDevice, scope, std::move(spheres), result.preparedCount);
 	}
 	// Do not retain an unavailable attempt: later hooks may provide light inputs.
 	if (!result.available) return {};
