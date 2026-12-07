@@ -13,6 +13,7 @@
 
 #include "Features/CSEditor.h"
 #include "Features/DX12/DX12Control.h"
+#include "Features/DX12/DX12NativeComposite.h"
 #include "Features/DX12/DX12NativeScene.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
@@ -563,6 +564,14 @@ void Deferred::DeferredPasses()
 		context->CSSetSamplers(0, ARRAYSIZE(samplers), samplers);
 
 		context->CSSetShader(nullptr, nullptr, 0);
+	}
+
+	if (globals::features::dx12Control.IsFullNative() && !globals::game::isVR &&
+		globals::state->inWorld && !globals::state->isMapMenuOpen &&
+		!(globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections))) {
+		const auto extent = Util::ConvertToDynamic(globals::state->screenSize);
+		DX12Native::NativeComposite::Get().CompositeOpaque(Util::AsReal(main.texture),
+			static_cast<uint32_t>(extent.x), static_cast<uint32_t>(extent.y));
 	}
 
 	if (dynamicCubemaps.loaded)

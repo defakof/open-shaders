@@ -36,7 +36,11 @@ if(NATIVE_SHADOW_DXC)
         elseif(_name STREQUAL "BuildLightClusters")
             set(_contracts "${_native_common_dir}/NativeClusterLayout.hlsli")
         endif()
-        set(_source "${_native_source_dir}/${_source_name}.hlsl6")
+        if(_name STREQUAL "NativeCompositePassThrough")
+            set(_source "${NATIVE_SHADER_SOURCE_ROOT}/features/Native Composite/Shaders/NativeComposite/Composite.hlsl6")
+        else()
+            set(_source "${_native_source_dir}/${_source_name}.hlsl6")
+        endif()
         set(_dxil "${_shadow_dir}/${_name}.dxil")
         add_custom_command(
             OUTPUT "${_dxil}"
