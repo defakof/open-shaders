@@ -1256,11 +1256,13 @@ namespace NativeLLF
 		{
 			ZoneScopedN("NativeLLF::AssignVisibilitySlots");
 			const auto& previous = owner->previous;
+#ifdef TRACY_ENABLE
 			const auto proximityCount = std::ranges::count_if(frame->sources, [](const Source& source) {
 				return source.proximityShadowCaster;
 			});
-			uint32_t residentStaticCount = 0;
 			TracyPlot("NativeLLF.proximityShadowcasters", int64_t(proximityCount));
+#endif
+			uint32_t residentStaticCount = 0;
 			frame->shadowLights.reserve(frame->sources.size());
 			frame->shadowEmitters.reserve(frame->sources.size());
 			for (uint32_t i = 0; i < frame->sources.size(); ++i) {

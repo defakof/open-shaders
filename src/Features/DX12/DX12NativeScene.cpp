@@ -651,8 +651,10 @@ void DX12NativeScene::DispatchNativeVisibility(bool finalConsumer)
 		return;
 	}
 	// Reject an obsolete camera or changed pre-consumer mover inventory.
+#ifdef TRACY_ENABLE
 	if (shadows.Get(frame) && !moversChanged)
 		TracyPlot("NativeLLF.visibilityCameraMismatch", int64_t(1));
+#endif
 	if (boundCurrent)
 		RetireNativeVisibility();
 	shadows.Discard(frame);
