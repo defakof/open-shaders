@@ -7,11 +7,32 @@
 #include "State.h"
 #include "Utils/UI.h"
 
+void DX12Control::DrawModeSelector()
+{
+	const char* modes[] = {
+		T("menu.dx12.mode.off", "Off"),
+		T("menu.dx12.mode.rt_shadows", "RT Shadows"),
+		T("menu.dx12.mode.full_native", "Full Native")
+	};
+	if (ImGui::BeginCombo(T("menu.dx12.mode.selector", "Mode (restart required)"), modes[settings.Mode])) {
+		for (int i = 0; i < IM_ARRAYSIZE(modes); ++i) {
+			const bool selected = settings.Mode == i;
+			if (ImGui::Selectable(modes[i], selected))
+				settings.Mode = i;
+			if (i == static_cast<int>(RendererMode::RTShadows) && ImGui::IsItemHovered())
+				ImGui::SetTooltip("%s", T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"));
+			if (selected)
+				ImGui::SetItemDefaultFocus();
+		}
+		ImGui::EndCombo();
+	}
+	if (HasAnyPendingRestart())
+		ImGui::TextDisabled("%s", T("menu.dx12.master.restart_boot_state", "A game restart is required; DX12 Resources retains its boot state until then."));
+	ImGui::Separator();
+}
+
 void DX12Control::DrawSimpleSettings()
 {
-	ImGui::Checkbox(T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"), &settings.Enabled);
-	if (settings.Enabled != bootActive.load(std::memory_order_acquire))
-		ImGui::TextDisabled(T("menu.dx12.master.restart_boot_state", "A game restart is required; DX12 Resources retains its boot state until then."));
 	if (!IsActive())
 		return;
 
@@ -21,6 +42,7 @@ void DX12Control::DrawSimpleSettings()
 
 void DX12Control::DrawSettings()
 {
+	DrawModeSelector();
 	const bool developerMode = globals::state && globals::state->IsDeveloperMode();
 	if (!Util::BeginPillTabBar("##DX12Tabs"))
 		return;
@@ -47,18 +69,24 @@ void DX12Control::DrawSettings()
 
 void DX12Control::LoadSettings(json& input)
 {
-	const Settings defaults{};
-	settings.Enabled = input.value("Enabled", defaults.Enabled);
+	const auto mode = input.find("Mode");
+	if (mode != input.end() && mode->is_number_integer() && *mode >= static_cast<int>(RendererMode::Off) && *mode <= static_cast<int>(RendererMode::FullNative))
+		settings.Mode = mode->get<int>();
+	else
+		settings.Mode = static_cast<int>(input.value("Enabled", true) ? RendererMode::RTShadows : RendererMode::Off);
 	if (!bootCaptured) {
-		nativeLLFOwnership.store(settings.Enabled && !globals::game::isVR, std::memory_order_release);
-		bootActive.store(settings.Enabled, std::memory_order_release);
+		const auto selected = static_cast<RendererMode>(settings.Mode);
+		const bool enabled = selected != RendererMode::Off;
+		bootMode.store(selected, std::memory_order_release);
+		nativeLLFOwnership.store(enabled && !globals::game::isVR, std::memory_order_release);
+		bootActive.store(enabled, std::memory_order_release);
 		bootCaptured = true;
 	}
 }
 
 void DX12Control::SaveSettings(json& output)
 {
-	output = { { "Enabled", settings.Enabled } };
+	output = { { "Mode", settings.Mode }, { "Enabled", settings.Mode != static_cast<int>(RendererMode::Off) } };
 }
 
 void DX12Control::RestoreDefaultSettings()
