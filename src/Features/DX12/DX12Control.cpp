@@ -14,18 +14,9 @@ void DX12Control::DrawModeSelector()
 		T("menu.dx12.mode.rt_shadows", "RT Shadows"),
 		T("menu.dx12.mode.full_native", "Full Native")
 	};
-	if (ImGui::BeginCombo(T("menu.dx12.mode.selector", "Mode (restart required)"), modes[settings.Mode])) {
-		for (int i = 0; i < IM_ARRAYSIZE(modes); ++i) {
-			const bool selected = settings.Mode == i;
-			if (ImGui::Selectable(modes[i], selected))
-				settings.Mode = i;
-			if (i == static_cast<int>(RendererMode::RTShadows) && ImGui::IsItemHovered())
-				ImGui::SetTooltip("%s", T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"));
-			if (selected)
-				ImGui::SetItemDefaultFocus();
-		}
-		ImGui::EndCombo();
-	}
+	ImGui::Combo(T("menu.dx12.mode.selector", "Mode (restart required)"), &settings.Mode, modes, IM_ARRAYSIZE(modes));
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("%s", T("menu.dx12.master.enable", "Enable native DX12 features (restart required)"));
 	if (HasAnyPendingRestart())
 		ImGui::TextDisabled("%s", T("menu.dx12.master.restart_boot_state", "A game restart is required; DX12 Resources retains its boot state until then."));
 	ImGui::Separator();
